@@ -122,14 +122,14 @@ impl Resources {
             crate::views::ViewKind::Camera(camera) => *camera,
             crate::views::ViewKind::Image {render,..} => render.camera,
         };
-        // Ray generation alone does not change the guide meaning. Only the
-        // active view's detector/throughput can invalidate surface RGB guides;
-        // an unrelated camera program must not disable them for this view.
+        // RGB ray weights modulate radiance, but the first-hit albedo and
+        // normal still describe the sampled surface. A custom sensor or
+        // wavelength response can change the meaning of the RGB channels.
         let camera_program=s.camera_programs.iter().find(|p|p.node==camera);
         // The staged path records camera endpoints even when the medium scatters.
         let camera_guides = !s.has_media || s.path.is_some();
         let use_guides = camera_guides && camera_program
-            .is_none_or(|p|p.unit_weight && !p.spectral && !p.sensor);
+            .is_none_or(|p|!p.spectral && !p.sensor);
         let spectral=s.spectral || camera_program.is_some_and(|p|p.spectral);
         let guides = (denoiser.is_some() || reconstruct).then(|| targets.denoising_guides.as_ref()
             .context("OIDN guide buffer missing")).transpose()?;

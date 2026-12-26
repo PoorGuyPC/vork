@@ -1,3 +1,6 @@
+#[path = "../../test_support.rs"]
+mod test_support;
+
 use super::*;
 use serde_json::Value;
 use std::path::Path;
@@ -413,7 +416,7 @@ fn missing_media_tools_identify_the_dependency() -> Result<()> {
     if std::env::var_os(CHILD).is_none() {
         let empty = tempfile::tempdir()?;
         let executable = empty.path().join(format!("test{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(std::env::current_exe()?, &executable)?;
+        test_support::copy_executable(std::env::current_exe()?, &executable)?;
         let status = Command::new(executable)
             .args(["--exact", "tests::missing_media_tools_identify_the_dependency"])
             .env(CHILD, "1")

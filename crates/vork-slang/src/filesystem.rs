@@ -1178,8 +1178,7 @@ mod tests {
             (std::env::current_exe()?, executable.clone()),
             (adapter()?, work.0.join("vork-slang-filesystem")),
         ] {
-            let copied = Command::new("cp").arg(source).arg(destination).status()?;
-            ensure!(copied.success(), "copy test executable: {copied}");
+            crate::test_support::copy_executable(source, destination)?;
         }
         let result = Command::new(executable)
             .args([

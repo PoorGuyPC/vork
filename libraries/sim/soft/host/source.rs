@@ -160,8 +160,8 @@ pub(super) fn resolve(
 ) -> Result<ResolvedBody> {
     let gravity = parse_gravity(options)?;
     let (nodes, base) = match scene {
-        Source::Document(scene, _, base) => (scene["nodes"].clone(), *base),
-        Source::Typed(scene, _, base) => (serde_json::to_value(&scene.nodes)?, *base),
+        Source::Document(scene, _, base, _) => (scene["nodes"].clone(), *base),
+        Source::Typed(scene, _, base, _) => (serde_json::to_value(&scene.nodes)?, *base),
         Source::Names(_) => bail!("body lookup requires scene nodes"),
     };
     let mut candidates = Vec::new();

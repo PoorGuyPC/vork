@@ -108,6 +108,7 @@ mod geometry_chain;
 mod geometry_sampling;
 #[path = "compute/geometry_reference.rs"]
 mod geometry_reference;
+pub use geometry_reference::imported::simulation_parts;
 mod geometry_stage_source;
 mod geometry_topology;
 mod graph;
@@ -3764,19 +3765,7 @@ pub fn validate_sim_builder_staged(
         builder,
         &scene,
         response,
-        &|missing, t0| {
-            let cpu = crate::ask::evaluation::CpuScene::new(
-                Arc::new(scene.clone()),
-                base,
-                Default::default(),
-                None,
-            )?;
-            let pose = cpu.sample(&vork_time::Request::from(t0))?;
-            missing
-                .iter()
-                .map(|&node| Ok((node.to_owned(), pose.worlds[cpu.node(node)?])))
-                .collect()
-        },
+        &|missing, t0| geometry_reference::imported::collider_poses(&scene, base, missing, t0),
         &mut |warning| {
             crate::warnings::scoped_diagnostic(warning.code, warning.payload, warning.message);
         },

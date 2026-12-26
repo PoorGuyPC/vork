@@ -287,11 +287,14 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
     let mut decomp_cache: std::collections::HashMap<(bool, String, usize, u64, usize), Vec<Vec<glam::DVec3>>> =
         std::collections::HashMap::new();
     if !decomp_requests.is_empty() {
-        let _ = assembly.source.mesh_scene_with_geometries(
+        let _ = assembly.source.collider_scene_with_geometries(
             decomp_nodes.into_iter(),
             decomp_geoms.into_iter(),
-            &["POSITION"],
-            |scene, words| {
+            |scene, words, _, deforming| {
+                // Hulls use local vertices. The sampler supplies placement each tick.
+                if let Some(name) = deforming.iter().min() {
+                    anyhow::bail!("convex_decomposition collider {name} needs fixed local geometry; use a static proxy");
+                }
                 for &(is_node, ref name, max_hulls, concavity, resolution) in &decomp_requests {
                     let key = (is_node, name.clone(), max_hulls, concavity.to_bits(), resolution);
                     if decomp_cache.contains_key(&key) {
@@ -431,7 +434,10 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         let names = meshes.clone().map(|collider| {
             collider["node"].as_str().context("bind triangle_mesh to a fixed mesh node")
         });
-        let baked = assembly.source.collider_scene(names, |scene, words| {
+        let baked = assembly.source.collider_scene(names, |scene, words, moving| {
+            if let Some(name) = moving.iter().min() {
+                anyhow::bail!("triangle_mesh collider {name} must be fixed; use a static triangle proxy");
+            }
             let scene = super::mesh::ColliderScene::new(scene)?;
             for collider in meshes.by_ref() {
                 let base = columns.len(column!("position"));

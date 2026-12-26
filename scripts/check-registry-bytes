@@ -39,6 +39,13 @@ with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-engine-*.tgz')
     member = t.getmember('package/' + binary)
     assert binary not in actual and member.isfile()
     assert a.platform == 'windows-x64' or member.mode & 0o111
+    for f in t.getmembers():
+        if f.isfile() and f.name.startswith('package/vork-media/'):
+            name = f.name.removeprefix('package/')
+            assert name not in actual, name
+            if name in ('vork-media/ffmpeg', 'vork-media/ffprobe'):
+                assert f.mode & 0o111, name
+            actual[name] = hashlib.file_digest(t.extractfile(f), 'sha256').hexdigest()
     actual[binary] = hashlib.file_digest(t.extractfile(member), 'sha256').hexdigest()
 assert actual == expected, 'npm changed runtime bytes or file set'
 if a.native_npm_only:

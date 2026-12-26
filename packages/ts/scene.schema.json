@@ -1565,14 +1565,14 @@
     },
     "GeometryArrayBinding": {
       "additionalProperties": false,
-      "description": "Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.",
+      "description": "Read-only evaluated geometry array of named meshes or GLB asset/part addresses, sampled by the compute clock.",
       "properties": {
         "geometries": {
           "items": {
             "type": "string"
           },
           "type": "array",
-          "x-help": "mesh-node names; read-only geometry array at the program's canonical sample time",
+          "x-help": "mesh-node names or GLB asset/part addresses; read-only geometry array at the program's canonical sample time",
           "x-help-path": "material.geometries.geometries",
           "x-source": "vork geometry chain"
         }
@@ -1584,11 +1584,11 @@
     },
     "GeometryBinding": {
       "additionalProperties": false,
-      "description": "Read-only evaluated geometry of a named mesh object, sampled by the compute clock.",
+      "description": "Read-only evaluated geometry of a named mesh or GLB asset/part, sampled by the compute clock.",
       "properties": {
         "geometry": {
           "type": "string",
-          "x-help": "mesh-node name; read-only geometry at the program's canonical sample time",
+          "x-help": "mesh-node name or GLB asset/part; read-only geometry at the program's canonical sample time",
           "x-help-path": "material.geometry.geometry",
           "x-source": "vork geometry chain"
         }
@@ -7611,7 +7611,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.5/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.6/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

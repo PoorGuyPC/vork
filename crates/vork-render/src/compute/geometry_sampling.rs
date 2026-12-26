@@ -18,8 +18,7 @@ struct Job {
     palette_word: Option<u32>,
     reference_slot: Option<usize>,
     reference_copy: Option<(wgpu::Buffer, u64, u64)>,
-    scatter: wgpu::ComputePipeline,
-    scatter_bind: wgpu::BindGroup,
+    scatter: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
 }
 
 #[repr(C)]
@@ -271,6 +270,7 @@ pub(crate) struct Inputs {
 
 #[derive(Default)]
 pub(crate) struct ChangedNodes {
+    imported: BTreeSet<usize>,
     transforms: BTreeSet<usize>,
     morphs: BTreeSet<usize>,
     materials: BTreeSet<(String, String)>,
@@ -279,6 +279,8 @@ pub(crate) struct ChangedNodes {
 pub(crate) type PoseChanges = BTreeMap<vork_time::exact::Rational, ChangedNodes>;
 
 pub(crate) struct ColliderNodes {
+    reference: usize,
+    embedded: BTreeSet<(usize, usize)>,
     dependencies: BTreeSet<usize>,
     mesh: usize,
     pose_roots: Vec<usize>,
@@ -309,8 +311,10 @@ fn sampled_translation(root: &install::MeshRoot, nodes: &values::SampledNodes<'_
 
 impl Inputs {
     pub(crate) fn collider_nodes(&self, name: &str) -> Result<ColliderNodes> {
-        let mesh = self.nodes.iter().position(|node| node.node.name == name)
+        let (reference, target) = self.reference.as_ref()
+            .and_then(|table| table.references.iter().enumerate().find(|(_, r)| r.name == name))
             .with_context(|| format!("unknown collider node {name}"))?;
+        let mesh = target.root.node;
         ensure!(!self.jobs.iter().any(|job| job.root.node == mesh && job.timed_displacement),
             "unsupported collider motion on {name}: animated procedural displacement has no swept bound; bind an undisplaced collision mesh");
         let mut roots = vec![mesh];
@@ -338,20 +342,22 @@ impl Inputs {
                 }
             }
         }
-        Ok(ColliderNodes { dependencies, mesh, pose_roots: roots, materials })
+        let mut embedded: BTreeSet<_> = dependencies.iter().filter_map(|&i| {
+            self.nodes[i].embedded.map(|(asset,node,_,_)| (asset,node))
+        }).collect();
+        if let Some((asset, child, skin)) = target.imported {
+            embedded.extend(self.assets[asset].mesh_dependencies(child, skin).into_iter().map(|i| (asset, i)));
+        }
+        Ok(ColliderNodes { reference, embedded, dependencies, mesh, pose_roots: roots, materials })
     }
 
     pub(crate) fn collider_events(&self, nodes: &ColliderNodes, cache: &mut PoseChanges,
         lo: &vork_time::exact::Rational, hi: &vork_time::exact::Rational)
         -> Result<BTreeMap<vork_time::exact::Rational,bool>> {
-        let embedded = nodes.dependencies.iter().filter_map(|&i| {
-            self.nodes[i].embedded.map(|(asset,node,_,_)| (asset,node))
-        }).collect();
-        let reference = self.reference.as_ref().and_then(|table|
-            table.references.iter().find(|r| r.root.node == nodes.mesh))
+        let reference = self.reference.as_ref().and_then(|table| table.references.get(nodes.reference))
             .context("missing collider geometry reference")?;
         let offset = vork_time::exact::ieee(reference.root.time_offset)?;
-        let mut events = self.animation.collider_events(&nodes.dependencies, &embedded, &nodes.materials,
+        let mut events = self.animation.collider_events(&nodes.dependencies, &nodes.embedded, &nodes.materials,
             &(lo + &offset), &(hi + &offset))?;
         for (time, reset) in &mut events {
             if !*reset { continue; }
@@ -360,7 +366,8 @@ impl Inputs {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(self.changed_pose_inputs(time)?),
             };
-            *reset = changes.morphs.contains(&nodes.mesh)
+            *reset = changes.imported.contains(&nodes.reference)
+                || changes.morphs.contains(&nodes.mesh)
                 || changes.materials.iter().any(|(material, input)|
                     nodes.materials.get(material).is_some_and(|fields| fields.contains(input)))
                 || nodes.pose_roots.iter().any(|i| changes.transforms.contains(i));
@@ -385,7 +392,16 @@ impl Inputs {
         if let Some(table) = &self.reference {
             let before_nodes = values::SampledNodes::new(&self.nodes, &before);
             let after_nodes = values::SampledNodes::new(&self.nodes, &after);
-            for reference in &table.references {
+            for (index, reference) in table.references.iter().enumerate() {
+                if let Some((asset, child, skin)) = reference.imported {
+                    let source = &self.assets[asset];
+                    let a = source.scene_pose(&before_samples, &self.animation, &left, &before_nodes[source.owner].node);
+                    let b = source.scene_pose(&after_samples, &self.animation, &right, &after_nodes[source.owner].node);
+                    if a.weights[child] != b.weights[child]
+                        || source.matrices(&a, child, skin) != source.matrices(&b, child, skin) {
+                        changes.imported.insert(index);
+                    }
+                }
                 if ColliderFrame::sample(&reference.root, &before_nodes, &left) != ColliderFrame::sample(&reference.root, &after_nodes, &right) {
                     changes.transforms.insert(reference.root.node);
                 }
@@ -405,8 +421,8 @@ impl Inputs {
 
     pub(crate) fn animated_collider(&self, nodes:&ColliderNodes)->bool {
         nodes.dependencies.iter().any(|&i| self.nodes[i].dynamic)
+            || nodes.embedded.iter().any(|&(asset, _)| self.assets[asset].animated())
     }
-    pub(crate) fn reference_name(&self, root:&install::MeshRoot)->&str { &self.nodes[root.node].node.name }
     /// Evaluate the scene once at the requested clock and sample every collider
     /// frame from that pose. Geometry references and trajectory keys use the
     /// same local-to-world composition, including the translation residual.
@@ -420,7 +436,17 @@ impl Inputs {
         values::sample_pose_inputs(&self.nodes, &self.assets, &self.animation, &self.targets,
             at, &mut samples, &mut values, &mut worlds)?;
         let nodes = values::SampledNodes::new(&self.nodes, &values);
-        Ok(consume(&|root| ColliderFrame::sample(root, &nodes, &worlds)))
+        Ok(consume(&|root| {
+            if let Some((asset, child)) = root.imported_pose {
+                let source = &self.assets[asset];
+                let pose = source.scene_pose(&samples, &self.animation, &worlds, &nodes[source.owner].node);
+                let mut placed = root.clone();
+                placed.local *= pose.worlds[child];
+                ColliderFrame::sample(&placed, &nodes, &worlds)
+            } else {
+                ColliderFrame::sample(root, &nodes, &worlds)
+            }
+        }))
     }
 
     pub(crate) fn page(&self, object: u32, page: u32) -> Option<&wgpu::Buffer> {
@@ -603,6 +629,105 @@ impl Inputs {
         }
         let mut encoder = r.device.create_command_encoder(&Default::default());
         let mut installed = BTreeSet::new();
+        let limit = u64::from(r.device.limits().max_storage_buffer_binding_size)
+            .min(r.device.limits().max_buffer_size);
+        let buffer = |label, size, usage| {
+            crate::gpu_memory::buffer(
+                &r.device,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        let output_buffer = |geometry_bytes: u64| -> Result<wgpu::Buffer> {
+            ensure!(
+                geometry_bytes * 2 <= limit,
+                crate::gpu_memory::device_limit("canonical predecessor", format_args!("{} bytes",geometry_bytes*2), format_args!("{limit} bytes"), "split geometry into smaller objects")
+            );
+            Ok(buffer(
+                "canonical native geometry",
+                geometry_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ))
+        };
+        let bind_deform = |deform: Deform, source: Option<&crate::geometry_stage_source::Source>, output: &wgpu::Buffer| -> Result<Native> {
+            let param_bytes =
+                ((4 + deform.joints * 16 + deform.targets).div_ceil(4) * 16) as u64;
+            ensure!(
+                param_bytes <= limit,
+                crate::gpu_memory::device_limit("canonical skin palette", format_args!("{param_bytes} bytes"), format_args!("{limit} bytes"), "split the skin into smaller objects")
+            );
+            let params = buffer(
+                "canonical predecessor palette",
+                param_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let unused = buffer(
+                "unused predecessor history",
+                16,
+                wgpu::BufferUsages::STORAGE,
+            );
+            let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("canonical predecessor deformation"),
+                layout: &result.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    entry(
+                        0,
+                        source
+                            .as_ref()
+                            .map_or(&deform.source, |source| &source.buffer)
+                            .as_entire_binding(),
+                    ),
+                    entry(1, deform.influences.as_entire_binding()),
+                    entry(2, deform.morphs.as_entire_binding()),
+                    entry(3, params.as_entire_binding()),
+                    entry(4, output.as_entire_binding()),
+                    entry(5, params.as_entire_binding()),
+                    entry(6, unused.as_entire_binding()),
+                ],
+            });
+            Ok(Native {
+                deform,
+                params,
+                bind,
+            })
+        };
+        // Imported primitives already own the exact GPU deformation streams used
+        // for drawing. Publish each into its range of the common reference row.
+        if let Some(table) = &result.reference {
+            for reference in &table.references {
+                let root = &reference.root;
+                if !matches!(nodes[root.node].node.kind, NodeKind::Asset { .. }) { continue; }
+                let child = draws.iter().find(|d| d.object == reference.object)
+                    .context("missing imported reference draw")?.gltf_node.0;
+                let mut first = 0u64;
+                let mut seen = BTreeSet::new();
+                for draw in draws.iter().filter(|d| roots[d.object as usize].node == root.node && d.gltf_node.0 == child) {
+                    if !seen.insert(draw.object) { continue; }
+                    let Some(deform) = &draw.deform else { continue };
+                    let bytes = u64::from(deform.count) * DeformedVertex::BYTES;
+                    if deform.skin.is_some() || deform.targets > 0 {
+                        let output = output_buffer(bytes)?;
+                        result.jobs.push(Job {
+                            root: root.clone(),
+                            native: Some(bind_deform(deform.clone(), None, &output)?),
+                            normals: None, displacement: None, timed_displacement: false,
+                            displacement_first: false, source: None, count: deform.count,
+                            palette_word: deform.skin.map(|_| reference.palette_word),
+                            reference_slot: Some(reference.slot),
+                            reference_copy: Some((output, u64::from(reference.vertex_word)*4 + first, bytes)),
+                            scatter: None,
+                        });
+                    }
+                    first += bytes;
+                }
+                ensure!(first == 0 || first == u64::from(reference.count)*DeformedVertex::BYTES,
+                    "imported deformation rows disagree with geometry reference");
+            }
+        }
         for draw in selected {
             if !installed.insert(draw.object) {
                 continue;
@@ -721,28 +846,7 @@ impl Inputs {
                 None
             };
             let geometry_bytes = count as u64 * DeformedVertex::BYTES;
-            let limit = u64::from(r.device.limits().max_storage_buffer_binding_size)
-                .min(r.device.limits().max_buffer_size);
-            ensure!(
-                geometry_bytes * 2 <= limit,
-                crate::gpu_memory::device_limit("canonical predecessor", format_args!("{} bytes",geometry_bytes*2), format_args!("{limit} bytes"), "split geometry into smaller objects")
-            );
-            let buffer = |label, size, usage| {
-                crate::gpu_memory::buffer(
-                    &r.device,
-                    &wgpu::BufferDescriptor {
-                        label: Some(label),
-                        size,
-                        usage,
-                        mapped_at_creation: false,
-                    },
-                )
-            };
-            let output = buffer(
-                "canonical native geometry",
-                geometry_bytes,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            );
+            let output = output_buffer(geometry_bytes)?;
             let displacement_first = Kind::before(order, Kind::Displace, Kind::Deform);
             let mut normals = None;
             let displaced = if displaced {
@@ -799,46 +903,7 @@ impl Inputs {
                 None
             };
             let native = if let Some(deform) = deform {
-                let param_bytes =
-                    ((4 + deform.joints * 16 + deform.targets).div_ceil(4) * 16) as u64;
-                ensure!(
-                    param_bytes <= limit,
-                    crate::gpu_memory::device_limit("canonical skin palette", format_args!("{param_bytes} bytes"), format_args!("{limit} bytes"), "split the skin into smaller objects")
-                );
-                let params = buffer(
-                    "canonical predecessor palette",
-                    param_bytes,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                );
-                let unused = buffer(
-                    "unused predecessor history",
-                    16,
-                    wgpu::BufferUsages::STORAGE,
-                );
-                let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("canonical predecessor deformation"),
-                    layout: &result.pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        entry(
-                            0,
-                            source
-                                .as_ref()
-                                .map_or(&deform.source, |source| &source.buffer)
-                                .as_entire_binding(),
-                        ),
-                        entry(1, deform.influences.as_entire_binding()),
-                        entry(2, deform.morphs.as_entire_binding()),
-                        entry(3, params.as_entire_binding()),
-                        entry(4, output.as_entire_binding()),
-                        entry(5, params.as_entire_binding()),
-                        entry(6, unused.as_entire_binding()),
-                    ],
-                });
-                Some(Native {
-                    deform,
-                    params,
-                    bind,
-                })
+                Some(bind_deform(deform, source.as_ref(), &output)?)
             } else {
                 None
             };
@@ -957,8 +1022,7 @@ impl Inputs {
                 displacement_first,
                 source,
                 count: count as u32,
-                scatter,
-                scatter_bind,
+                scatter: Some((scatter, scatter_bind)),
             });
         }
         crate::command_finish::Segments::submit(&r.queue, encoder);
@@ -1006,7 +1070,11 @@ impl Inputs {
             let mut deform_hash = job
                 .reference_slot
                 .filter(|slot| self.area_jobs.iter().any(|area| area.slot == *slot))
-                .map(|_| blake3::Hasher::new());
+                .map(|slot| {
+                    let mut hash = blake3::Hasher::new();
+                    if let Some(previous) = deform_hashes.get(&slot) { hash.update(previous.as_bytes()); }
+                    hash
+                });
             let mut samples = self.animation.samples();
             let mut values = values::sample_storage(&self.nodes);
             let mut worlds: Vec<_> = self.nodes.iter().map(|node| node.world).collect();
@@ -1096,14 +1164,22 @@ impl Inputs {
                 if let Some(source) = &job.source {
                     source.encode(encoder);
                 }
-                let native = data.deform.native.as_ref().unwrap();
-                let node = values[native.mesh]
-                    .as_ref()
-                    .unwrap_or(&self.nodes[native.mesh]);
-                let NodeKind::Mesh { morph_weights, .. } = &node.node.kind else {
-                    unreachable!()
+                let (matrices, weights) = if let Some(asset) = data.deform.asset {
+                    let asset = &self.assets[asset];
+                    let owner = values[asset.owner].as_ref().unwrap_or(&self.nodes[asset.owner]);
+                    let pose = asset.scene_pose(&samples, &self.animation, &worlds, &owner.node);
+                    let matrices = if data.deform.skin.is_some() {
+                        asset.matrices(&pose, data.deform.node, data.deform.skin)
+                    } else {
+                        vec![Mat4::IDENTITY]
+                    };
+                    (matrices, pose.weights[data.deform.node].clone())
+                } else {
+                    let native = data.deform.native.as_ref().context("missing native palette")?;
+                    let node = values[native.mesh].as_ref().unwrap_or(&self.nodes[native.mesh]);
+                    let NodeKind::Mesh { morph_weights, .. } = &node.node.kind else { unreachable!() };
+                    native.palette(&worlds, morph_weights)
                 };
-                let (matrices, weights) = native.palette(&worlds, morph_weights);
                 let mut words = passes::deform::header(&data.deform).to_vec();
                 let palette_size = matrices.len() as u64 * 64;
                 let palette_start = words.len() as u64 * 4;
@@ -1144,10 +1220,10 @@ impl Inputs {
             if !job.displacement_first {
                 displace(encoder)?;
             }
-            {
+            if let Some((scatter, bind)) = &job.scatter {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&job.scatter);
-                pass.set_bind_group(0, &job.scatter_bind, &[]);
+                pass.set_pipeline(scatter);
+                pass.set_bind_group(0, bind, &[]);
                 pass.dispatch_workgroups(job.count.div_ceil(64), 1, 1);
             }
             if let (Some(table), Some((source, offset, bytes))) =

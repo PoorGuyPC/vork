@@ -166,8 +166,8 @@ Material {
   coverage.object_index: array of object IDs selected before the four-rank cutoff; ID 0 selects background
   double_sided: bool = true
   extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted
-  geometries.geometries: mesh-node names; read-only geometry array at the program's canonical sample time
-  geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time
+  geometries.geometries: mesh-node names or GLB asset/part addresses; read-only geometry array at the program's canonical sample time
+  geometry.geometry: mesh-node name or GLB asset/part; read-only geometry at the program's canonical sample time
   graph: {nodes,surface}; excludes program and inputs
   inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}} = {}
   lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped
@@ -213,7 +213,7 @@ Scene geometry: {std: NAME, ...options}; omit name: the table key or inline posi
 
 <!-- generated-shapes:end -->
 <!-- member scene.$schema -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.5/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.6/packages/ts/scene.schema.json"
 The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 <!-- /member -->
 

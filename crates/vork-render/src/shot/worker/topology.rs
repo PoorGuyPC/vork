@@ -71,7 +71,7 @@ impl Edit {
         let Some(rays) = world.rays.as_ref() else { return Ok(None) };
         if source.attributes.values().chain(source.indices.iter()).any(|name| world.scene.generated_buffer_words.contains_key(name)
             || next.generated_buffer_words.contains_key(name)) { return Ok(None); }
-        let mut data = buffers::SceneBuffers { data: Default::default(), grids: Default::default() };
+        let mut data = buffers::SceneBuffers { parts: Default::default(), data: Default::default(), grids: Default::default() };
         let mut captured = Vec::new();
         for column in source.attributes.values().chain(source.indices.iter()) {
             // Unchanged file-backed columns must come from the published version.

@@ -10,7 +10,7 @@ import struct
 import subprocess
 import tempfile
 
-from render_png import check_composed_usd_frame
+from render_png import check_composed_usd_frame, read_png
 from release_platforms import archive_name, sha256_file
 from package_native import verify_native_executables
 
@@ -21,6 +21,29 @@ def checksum_entries(manifest, filename):
         if len(fields) == 2 and fields[1] in (filename, "*" + filename):
             entries.append(fields[0].lower())
     return entries
+
+
+def check_mac_footage(binary, root, env, repo):
+    # Keep the shell installer's bin/vork symlink and exclude Homebrew tools.
+    if not binary.is_symlink():
+        raise ValueError('expected the installed bin/vork symlink')
+    empty = root / 'no-media-tools'
+    empty.mkdir()
+    shutil.copyfile(repo / 'crates/vork-render/tests/fixtures/small-movie.mp4', root / 'clip.mp4')
+    scene = root / 'footage.json'
+    scene.write_text(json.dumps({
+        'version': 2, 'composition': {'space': '2d', 'viewBox': [0, 0, 16, 16]},
+        'render': {'resolution': [16, 16], 'fps': 24, 'duration': 1},
+        'images': {'clip': {'file': 'clip.mp4'}},
+        'nodes': [{'type': 'path', 'd': 'M0 0h16v16h-16Z', 'fill': {'image': 'clip'}}],
+    }))
+    frame = root / 'footage.png'
+    subprocess.run([binary, 'render', scene, '--at', '0', '--out', frame],
+                   cwd=root, env=dict(env, PATH=str(empty)), check=True)
+    # The first frame of small-movie is solid red.
+    pixels = read_png(frame, (16, 16))
+    if not all(r > max(g, b) for r, g, b in pixels):
+        raise ValueError('installed renderer did not display the red video frame')
 
 
 def check_take_export(binary, root, env):
@@ -156,10 +179,12 @@ with tempfile.TemporaryDirectory(prefix='vork-release-', ignore_cleanup_errors=(
         subprocess.run(['sh', str(installer / 'install.sh')], env=env, check=True)
         package = root / 'installed/lib/vork'
         binary = root / 'installed/bin/vork'
-    if a.starter_only:
-        if host.system() == 'Darwin' and not a.unsigned:
+    if host.system() == 'Darwin' and (a.starter_only or not (a.skip_render or a.usd_only)):
+        if a.starter_only and not a.unsigned:
             subprocess.run(['codesign', '--verify', '--strict', '--check-notarization',
                             package / 'vork'], check=True)
+        check_mac_footage(binary, root, env, repo)
+    if a.starter_only:
         frame = root / 'starter.png'
         subprocess.run([binary, 'render', repo / 'crates/vork-scene/src/starter.json',
                         '--at', '0', '--profile', 'std/final', '--set', 'resolution=[128,96]',

@@ -133,7 +133,13 @@ interface ISubsurfaceSegments {
     static const bool propagated;
     static bool segment(float3 p,inout float3 d,inout bool escaped,inout float previous_distance,out float limit,out float3 transfer);
 };
-SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 normal,Closure c,float3 incident,float entry_ratio,bool arrival_sensor,float3 prefix_basis,PathSampler sampler,inout uint rng,uint mask,bool entry_front=true,float4 owner_sphere=float4(0.,0.,0.,REG_FP32_MAX)) {
+struct WalkContinuation {
+    float3 position, direction, weight, spectral;
+    float previous, stretch, sampled, angular, max_radius, distance;
+    bool escaped, guided;
+};
+SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 normal,Closure c,float3 incident,float entry_ratio,bool arrival_sensor,float3 prefix_basis,PathSampler sampler,inout uint rng,uint mask,uint slice,uint slices,inout WalkContinuation state,out bool suspended,bool entry_front=true,float4 owner_sphere=float4(0.,0.,0.,REG_FP32_MAX)) {
+    suspended=false;
     SubsurfaceWalk result={};result.boundary.t=-1.;
     let color=clamp(c.subsurface_color,float3(0.),float3(1.));
     let deferred=any(prefix_basis>float3(0.));
@@ -144,7 +150,7 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     // Exact zero-MFP limits form a local spectral component. Sample that
     // component separately; never replace tiny authored lengths by a floor.
     let local_probability=(3.-count)/3.;
-    if (path_random(rng)<local_probability) {
+    if (slice==0u && path_random(rng)<local_probability) {
         if(deferred) result.spectral_weight=(float3(1.)-active)*sampled_color/local_probability;
         result.local=true;result.weight=(float3(1.)-active)*color/local_probability;return result;
     }
@@ -155,12 +161,15 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     let g=clamp(c.subsurface_scatter_anisotropy,-1.+REG_FP32_EPSILON,1.-REG_FP32_EPSILON);
     let albedo=float3(subsurface_single_albedo(color.x,g),subsurface_single_albedo(color.y,g),subsurface_single_albedo(color.z,g));
     let spectral_albedo=deferred ? subsurface_single_albedo(sampled_color,g) : 0.;
-    if (dot(-incident,c.geometry_normal)<=0.) return result;
-    c.specular_roughness_anisotropy=0.;
-    let u=path_random(rng);let v=path_random(rng);
-    let facet=transport_visible_normal(c,-incident,float2(u,v));
-    var direction=refract(incident,facet,1./entry_ratio);
-    if (dot(direction,normal)>=0.) return result;
+    var direction=state.direction;
+    if(slice==0u) {
+        if (dot(-incident,c.geometry_normal)<=0.) return result;
+        c.specular_roughness_anisotropy=0.;
+        let u=path_random(rng);let v=path_random(rng);
+        let facet=transport_visible_normal(c,-incident,float2(u,v));
+        direction=refract(incident,facet,1./entry_ratio);
+        if (dot(direction,normal)>=0.) return result;
+    }
     let entry_p=p;
     var escaped=false;var previous_distance=0.;
     // Dwivedi's half-space proposal tilts both direction and distance toward the
@@ -176,7 +185,15 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     let bounded_owner=!S.propagated && owner_sphere.w<REG_FP32_MAX;
     var max_r=owner_sphere.w;
     // Count segments as well as collisions, including steps that round back to p.
-    for (uint step=0u;step<REG_SUBSURFACE_WALK_ALLOWANCE;++step) {
+    if(slice!=0u) {
+        p=state.position;weight=state.weight;spectral_weight=state.spectral;
+        escaped=state.escaped;previous_distance=state.previous;
+        stretch=state.stretch;sampled_stretch=state.sampled;angular_ratio=state.angular;
+        guided_step=state.guided;max_r=state.max_radius;result.length=state.distance;
+    }
+    let budget=(REG_SUBSURFACE_WALK_ALLOWANCE+slices-1u)/slices;
+    let end=min((slice+1u)*budget,REG_SUBSURFACE_WALK_ALLOWANCE);
+    for (uint step=slice*budget;step<end;++step) {
         float limit;float3 transfer;
         if(!S.segment(p,direction,escaped,previous_distance,limit,transfer)) return result;
         weight*=transfer;
@@ -283,6 +300,14 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
             direction=subsurface_phase(direction,g,float2(a,b));
             stretch=1.;angular_ratio=1.;sampled_stretch=1.;
         }
+    }
+    if(end<REG_SUBSURFACE_WALK_ALLOWANCE) {
+        state.position=p;state.direction=direction;state.weight=weight;state.spectral=spectral_weight;
+        state.escaped=escaped;state.previous=previous_distance;state.guided=guided_step;
+        state.stretch=stretch;state.sampled=sampled_stretch;state.angular=angular_ratio;
+        state.max_radius=max_r;state.distance=result.length;
+        suspended=true;
+        return result;
     }
     // A straight segment either exits or scatters. Surviving the last
     // scattering roulette leaves at least one channel at unit weight.

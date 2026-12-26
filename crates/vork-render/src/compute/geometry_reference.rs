@@ -1,5 +1,7 @@
 //! Read-only geometry handles. Connectivity and row identities are immutable;
 //! the compute cursor refreshes poses at each canonical input sample.
+#[path = "imported_reference.rs"]
+pub(crate) mod imported;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -249,7 +251,12 @@ pub(crate) fn header(binding: u32, count_record: usize, endpoint: Option<u32>) -
 uint _vork_geometry_word(Geometry g,uint offset) {{if(vork_slot(g)>=vork_binding_record({count_record}u).x) return 0u; return vork_reference_words[vork_slot(g)*{header_words}u+offset];}}
 uint geometry_vertex_count(Geometry g) {{return _vork_geometry_word(g,0u);}}
 uint geometry_object_id(Geometry g) {{return _vork_geometry_word(g,20u);}}
-uint geometry_source_vertex_load(Geometry g,uint i) {{return i<geometry_vertex_count(g) ? i : 0xffffffffu;}}
+uint geometry_source_vertex_load(Geometry g,uint i) {{
+    if(i>=geometry_vertex_count(g)) return 0xffffffffu;
+    let source=_vork_geometry_word(g,27u);
+    if(source==0u) return i;
+    return vork_reference_words[source+i];
+}}
 uint geometry_triangle_count(Geometry g) {{return _vork_geometry_word(g,1u);}}
 float3 _vork_geometry_position(StructuredBuffer<uint> words,Geometry g,uint i) {{
     if(vork_slot(g)>=vork_binding_record({count_record}u).x) return float3(0.);
@@ -385,6 +392,9 @@ pub(crate) struct AreaTable {
 }
 
 pub(crate) struct Reference {
+    // Preserve the source even when the joint palette owns the entire pose.
+    pub imported: Option<(usize, usize, Option<usize>)>,
+    pub name: String,
     pub object: u32,
     pub root: install::MeshRoot,
     pub slot: usize,
@@ -474,15 +484,14 @@ impl Table {
         let mut topology = BTreeMap::new();
         let mut rest_positions = BTreeMap::new();
         for (index, name) in names.iter().enumerate().filter(|(_, name)| active.contains(*name)) {
-            let node = nodes
-                .iter()
-                .position(|node| node.node.name == *name)
-                .with_context(|| {
-                    format!("geometry reference {name:?}: object does not exist; name a mesh node")
-                })?;
+            let part = decoded.parts.get(name);
+            let node = part.map(|p| p.owner).or_else(|| nodes.iter().position(|n| n.node.name == *name))
+                .with_context(|| format!("geometry reference {name:?}: object does not exist; name a mesh node"))?;
+            let matches = |draw: &&install::Draw| roots[draw.object as usize].node == node
+                && part.is_none_or(|p| draw.gltf_node.0 == p.child);
             let object = draws
                 .iter()
-                .find(|draw| roots[draw.object as usize].node == node)
+                .find(matches)
                 .map(|draw| draw.object)
                 .with_context(|| format!(
                     "geometry reference {name:?}: requires one mesh object; put each collider instance on its own named node"
@@ -493,37 +502,51 @@ impl Table {
             // when their placements happen to be identical.
             ensure!(
                 draws.iter()
-                    .filter(|draw| roots[draw.object as usize].node == node)
+                    .filter(matches)
                     .flat_map(|draw| draw.instances.clone())
                     .map(|object| &roots[object as usize])
                     .filter(|other| other.node == node)
                     .all(|other| root.same_placement(other)
-                        && root.instance_index == other.instance_index),
+                        && root.placement_index() == other.placement_index()),
                 "geometry reference {name:?}: requires one mesh object; put each collider instance on its own named node"
             );
-            scene.admit_geometry_reference(&nodes[node].node)?;
-            let vork_scene::v2::NodeKind::Mesh { geometry, skin, .. } = &nodes[node].node.kind else {
-                unreachable!("admitted geometry references are meshes");
-            };
             let node_draws: Vec<_> = draws.iter()
-                .filter(|draw| roots[draw.object as usize].node == node).collect();
+                .filter(matches).collect();
             ensure!(
                 node_draws.iter().all(|draw| draw.displacement.is_none())
                     || node_draws.iter().map(|draw| draw.material).collect::<BTreeSet<_>>().len() == 1,
                 "canonical displacement on node {name:?} requires one material; split the node into separately named geometry objects"
             );
-            let shape = &scene.geometry[geometry];
-            let positions = &decoded.data[&shape.attributes["POSITION"]];
-            let count = u32::try_from(positions.count())?;
+            // Both sources feed one row layout. Keep their cache keys in separate namespaces.
+            let (geometry, positions, normals, indices, joints): (_, &[u32], &[u32], Option<&[u32]>, _) =
+                if let Some(part) = part {
+                    ensure!(node_draws.iter().all(|d| d.displacement.is_none()),
+                        "geometry reference {name:?}: use an undisplaced GLB mesh");
+                    ((true, name), bytemuck::cast_slice(&part.positions), bytemuck::cast_slice(&part.normals),
+                        Some(&part.indices), node_draws[0].deform.as_ref().filter(|d| d.skin.is_some()).map_or(0, |d| d.joints))
+                } else {
+                    scene.admit_geometry_reference(&nodes[node].node)?;
+                    let vork_scene::v2::NodeKind::Mesh { geometry, skin, .. } = &nodes[node].node.kind else {
+                        unreachable!("admitted geometry references are meshes");
+                    };
+                    let shape = &scene.geometry[geometry];
+                    let column = |key: &str| decoded.data[&shape.attributes[key]].words.as_slice();
+                    ((false, geometry), column("POSITION"), column("NORMAL"),
+                        shape.indices.as_ref().map(|key| decoded.data[key].words.as_slice()),
+                        skin.as_ref().map_or(0, |s| s.joints.len()))
+                };
+            ensure!(positions.len() % 3 == 0 && normals.len() == positions.len(),
+                "geometry reference {name:?}: POSITION and NORMAL must have matching vec3 rows");
+            let count = u32::try_from(positions.len() / 3)?;
             // Canonical sampling overwrites evaluated vertex rows per object.
             // Topology and rest positions always stay in the authored row domain.
             let immutable = node_draws.iter().all(|draw| !draw.evaluated());
-            let vertex_word = if let (true, Some(&offset)) = (immutable, static_vertices.get(geometry)) {
+            let vertex_word = if let (true, Some(&offset)) = (immutable, static_vertices.get(&geometry)) {
                 offset
             } else {
                 let offset = u32::try_from(words.len())?;
-                let normals = decoded.data[&shape.attributes["NORMAL"]].floats::<3>()?;
-                for (position, normal) in positions.floats::<3>()?.into_iter().zip(normals) {
+                for (&position, &normal) in bytemuck::cast_slice::<_, [f32; 3]>(positions).iter()
+                    .zip(bytemuck::cast_slice::<_, [f32; 3]>(normals)) {
                     let vertex = DeformedVertex { POSITION: position, NORMAL: normal, TANGENT: [1., 0., 0., 1.] };
                     words.extend_from_slice(bytemuck::cast_slice(std::slice::from_ref(&vertex)));
                 }
@@ -532,12 +555,11 @@ impl Table {
                 }
                 offset
             };
-            let (triangle_word, triangle_count) = if let Some(&range) = topology.get(geometry) {
+            let (triangle_word, triangle_count) = if let Some(&range) = topology.get(&geometry) {
                 range
             } else {
                 let offset = u32::try_from(words.len())?;
-                let index_count = if let Some(name) = &shape.indices {
-                    let indices = &decoded.data[name].words;
+                let index_count = if let Some(indices) = indices {
                     words.extend_from_slice(indices);
                     u32::try_from(indices.len())?
                 } else {
@@ -555,6 +577,10 @@ impl Table {
                 triangle_word,
             ]);
             words[index * HEADER_WORDS + 20] = object;
+            if let Some(ids) = part.and_then(|p| p.source_vertices.as_ref()) {
+                words[index * HEADER_WORDS + 27] = u32::try_from(words.len())?;
+                words.extend_from_slice(ids);
+            }
             for material in scene.materials.values().filter(|m| matches!(m.inputs.get("body"), Some(vork_scene::v2::Input::Geometry(g)) if g.geometry == *name)) {
                 let Some(program) = scene.programs.get(&material.program) else { continue };
                 if program.source.as_deref() == Some(vork_std::SURFACE_CURVES_PROGRAM) {
@@ -570,7 +596,7 @@ impl Table {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let offset = u32::try_from(words.len())?;
-                        words.extend_from_slice(&positions.words);
+                        words.extend_from_slice(positions);
                         *entry.insert(offset)
                     }
                 };
@@ -593,17 +619,23 @@ impl Table {
                 None
             };
             let palette_word = u32::try_from(words.len())?;
-            let joints = skin.as_ref().map_or(0, |s| s.joints.len());
             validate_skin_curve_bindings(scene, decoded, name, joints)?;
             words[index * HEADER_WORDS + 21] = u32::try_from(joints)?;
             words[index * HEADER_WORDS + 22] = palette_word;
             for _ in 0..joints {
                 words.extend(Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
             }
+            let mut root = root.clone();
+            // Imported joint palettes already produce asset-space positions.
+            if part.is_some() && joints != 0 { root.imported_pose = None; }
+            let imported = part.and_then(|_| node_draws[0].deform.as_ref())
+                .and_then(|d| d.asset.map(|asset| (asset, d.node, d.skin)));
             references.push(Reference {
+                imported,
+                name: name.clone(),
                 palette_word,
                 object,
-                root: root.clone(),
+                root,
                 slot: index,
                 vertex_word,
                 count,

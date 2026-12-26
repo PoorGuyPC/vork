@@ -2,7 +2,12 @@
 # Downloaded/generated runtime assets do not belong in this list.
 examples/2d/assets/Aileron-Bold.otf
 examples/2d/assets/CREDITS
+examples/assets/CC-BY-4.0.txt
+examples/assets/CC0-1.0.txt
+examples/assets/Fox.glb
+examples/assets/README.md
 examples/first-scene.json
+examples/fox-trail.json
 examples/quickstart/camera-move.json
 examples/quickstart/lower-third.json
 examples/quickstart/preview.profile.json

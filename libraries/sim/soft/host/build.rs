@@ -590,7 +590,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
         if volume {
             // The collider may be animated. Refit once per tick before elastic
             // iteration or inversion retries. Bounds and triangles share body-local vertices.
-            let vertices = r.assembly.source.collider_scene(std::iter::once(Ok(name)), |scene, words| {
+            let vertices = r.assembly.source.collider_scene(std::iter::once(Ok(name)), |scene, words, _| {
                 let mut found = None;
                 scene.visit_space_nodes(|node, _| {
                     if node.name == name && found.is_none() {
@@ -621,7 +621,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
             r.init.push("refit_collider".into());
             r.steps.push("refit_collider".into());
         } else {
-            let prepared = r.assembly.source.collider_scene(std::iter::once(Ok(name)), |scene, words| {
+            let prepared = r.assembly.source.collider_scene(std::iter::once(Ok(name)), |scene, words, _| {
                 let mut found = None;
                 scene.visit_space_nodes(|node, _| {
                     if node.name == name && found.is_none() {
@@ -1188,7 +1188,7 @@ mod tests {
     fn surface_contacts_wire_coulomb_friction_buffers_and_inputs() -> Result<()> {
         let doc = json!({"version": 2, "nodes": []});
         let mut assembly = Assembly {
-            source: Source::Document(&doc, None, std::path::Path::new(".")),
+            source: Source::Document(&doc, None, std::path::Path::new("."), None),
             part: Part {
                 simulated_asset: None,
                 collider_column_budget: None,
@@ -1254,7 +1254,7 @@ mod tests {
     fn surface_contacts_with_collider_wire_unified_body_and_self_programs() -> Result<()> {
         let doc = json!({"version": 2, "nodes": []});
         let mut assembly = Assembly {
-            source: Source::Document(&doc, None, std::path::Path::new(".")),
+            source: Source::Document(&doc, None, std::path::Path::new("."), None),
             part: Part {
                 simulated_asset: None,
                 collider_column_budget: None,

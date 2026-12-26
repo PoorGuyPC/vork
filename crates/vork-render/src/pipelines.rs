@@ -2390,6 +2390,17 @@ mod known_persistence_tests {
     #[test]
     #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
     fn setup_archives_reopen_without_duplicate_segments() -> Result<()> {
+        // An NVIDIA disk-cache hit can populate the consolidated archive
+        // without producing a standalone segment. Disable it before Vulkan
+        // starts, in a child so other tests keep their driver settings.
+        if std::env::var_os("__GL_SHADER_DISK_CACHE").as_deref() != Some(std::ffi::OsStr::new("0")) {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap(), "--ignored", "--nocapture"])
+                .env("__GL_SHADER_DISK_CACHE", "0")
+                .status()?;
+            anyhow::ensure!(status.success(), "isolated Vulkan persistence test failed with {status}");
+            return Ok(());
+        }
         type Vulkan = wgpu::hal::api::Vulkan;
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::VULKAN;

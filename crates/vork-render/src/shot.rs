@@ -204,6 +204,17 @@ impl AdmittedLook {
         Self { scene, call, notices, files, compiler }
     }
 
+    // The resolved budget and seed select samples after source admission.
+    // The render still validates its sample window and exposure requests.
+    fn accepts_settings(&self, settings: &vork_scene::Settings) -> bool {
+        let previous = &self.scene.render.settings;
+        if previous.seed == settings.seed && previous.samples == settings.samples { return previous == settings; }
+        let mut requested = settings.clone();
+        requested.seed = previous.seed;
+        requested.samples = previous.samples;
+        previous == &requested
+    }
+
     fn replay(&self) -> Result<(Arc<Scene>, Option<std::collections::BTreeSet<PathBuf>>, crate::warnings::Notices)> {
         if let Some(inputs) = &self.compiler && let Some(capture) = crate::programs::session_inputs::current() {
             capture.lock().unwrap().include(inputs)?;
@@ -1340,10 +1351,16 @@ impl Shot {
             _ => film,
         };
         let admitted = if let Some(look) = world_look.as_deref().and_then(Option::as_ref)
-            .filter(|look| look.call == call && look.scene.render.settings == settings
+            .filter(|look| look.call == call && look.accepts_settings(&settings)
                 && sample_grid(look.scene.render.camera_film()) == look.scene.render.resolution)
         {
             let (mut scene, files, notices) = look.replay()?;
+            let previous = &scene.render.settings;
+            if previous.seed != settings.seed || previous.samples != settings.samples {
+                let sampling = &mut Arc::make_mut(&mut scene).render_mut().settings;
+                sampling.seed = settings.seed;
+                sampling.samples = settings.samples;
+            }
             // The worker validated the selector against the same source revision.
             // When it is omitted, restore the open document's authored choice.
             let selected = camera.or_else(|| decoded.as_ref().and_then(|input| input.authored_camera()));
@@ -2844,7 +2861,7 @@ impl Shot {
                 for frame in &mut frames { frame["exposure"] = serde_json::Value::Null; }
             }
             let mut meta = serde_json::json!({
-                "object_ids": &*installed.object_ids, "_internal": {"settings": installed.render().settings},
+                "_internal": {"settings": installed.render().settings},
                 "denoiser": installed.render().settings.integrator.denoiser().and_then(|_| crate::denoise::device_kind(&renderer)),
             });
             if outputs.has(Output::MaterialIndex) { meta["material_ids"] = serde_json::to_value(&installed.material_ids)?; }
@@ -2882,7 +2899,7 @@ impl Shot {
                 export.verify_pinned().map_err(|error| scene_error(error.into()))?;
             }
         }
-        publication.finish(&mut report, interrupted, &warnings, &out, chunk.as_ref(), output_run.as_ref())?;
+        publication.finish(&mut report, interrupted, &warnings, &out, chunk.as_ref(), output_run.as_ref(), Some(&installed))?;
         Ok(RenderedShot {
             report,
             installation: Installation::picture(install_reused),

@@ -473,6 +473,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
             curve.setCurveType(MTLCurveType::Flat);
             curve.setCurveBasis(MTLCurveBasis::Bezier);
             curve.setCurveEndCaps(MTLCurveEndCaps::Disk);
+            curve.setIntersectionFunctionTableOffset(super::StageTables::CURVE_SLOT);
             curve.setOpaque(true);
             let descriptor = MTLPrimitiveAccelerationStructureDescriptor::new();
             descriptor.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&[curve.into_super()])));
@@ -498,7 +499,7 @@ pub fn map_acceleration_structure_descriptor<'a>(
                         .setAllowDuplicateIntersectionFunctionInvocation(!aabbs.flags.contains(
                         wgt::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION,
                     ));
-                    // descriptor.setIntersectionFunctionTableOffset(offset);
+                    descriptor.setIntersectionFunctionTableOffset(super::StageTables::BOUNDS_SLOT);
                     descriptor.into_super()
                 })
                 .collect::<alloc::vec::Vec<Retained<MTLAccelerationStructureGeometryDescriptor>>>();

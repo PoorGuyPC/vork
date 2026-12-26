@@ -1,4 +1,7 @@
 //! Subprocess checks use only prewritten cache files; no registry is contacted.
+#[path = "../../test_support.rs"]
+mod test_support;
+
 use std::{
     fs,
     path::PathBuf,
@@ -20,9 +23,7 @@ impl Fixture {
         fs::write(runtime.join("shaders/manifest.json"), b"{}").unwrap();
         fs::write(runtime.join("vork-release.json"), b"").unwrap();
         let exe = runtime.join(std::path::Path::new(EXE).file_name().unwrap());
-        if fs::hard_link(EXE, &exe).is_err() {
-            fs::copy(EXE, &exe).unwrap();
-        }
+        test_support::link_executable(EXE, &exe).unwrap();
         // The Unix installer exposes a symlink to the packaged executable.
         #[cfg(unix)]
         let exe = {

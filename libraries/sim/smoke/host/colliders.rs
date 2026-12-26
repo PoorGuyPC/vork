@@ -145,10 +145,11 @@ pub(super) fn install(
     }
     let super::collider_admission::Grid { origin, cell, open, .. } = grid;
     let meshes = match assembly.source.collider_scene(names.iter().map(|n| Ok(n.as_str())),
-        |scene, words| {
-            let transforms = collider_boundary::fixed_transforms(scene, names)?;
+        |scene, words, moving| {
+            let mut transforms = collider_boundary::fixed_transforms(scene, names)?;
+            transforms.retain(|index, _| !moving.contains(&names[*index]));
             let fixed: Vec<bool> = (0..names.len()).map(|index| transforms.contains_key(&index)).collect();
-            let candidates = super::collider_admission::admit(scene, words, names, &grid, &fixed)?;
+            let candidates = super::collider_admission::admit(scene, words, names, &grid, &fixed, moving)?;
             admit_fire()?;
             Ok((collider_boundary::build(scene, words, names, &transforms)?, candidates))
         })? {

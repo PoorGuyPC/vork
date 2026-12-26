@@ -278,10 +278,16 @@ pub struct StageTables {
     slots: Vec<Option<usize>>,
     visible_count: usize,
     stack_depth: Option<usize>,
-    intersection: Option<(&'static str, usize, usize)>,
+    intersections: &'static [&'static str],
 }
 
 impl StageTables {
+    // BLAS offsets index this list even when a stage omits a geometry kind.
+    const INTERSECTIONS: [&'static str; 3] = [
+        "vork_triangle_coverage", "vork_curve_coverage", "vork_bounds_coverage",
+    ];
+    pub(super) const CURVE_SLOT: usize = 1;
+    pub(super) const BOUNDS_SLOT: usize = 2;
     pub const INTERSECTION_BUFFER: usize = 29;
     pub const MATERIAL_BUFFER: usize = 30;
 
@@ -291,7 +297,7 @@ impl StageTables {
             bytes.extend_from_slice(&(value as u64).to_le_bytes());
         }
 
-        let mut bytes = b"metal-stage-tables-v1\0".to_vec();
+        let mut bytes = b"metal-stage-tables-v2\0".to_vec();
         number(&mut bytes, self.distinct.len());
         for &index in &self.distinct {
             number(&mut bytes, index);
@@ -305,12 +311,10 @@ impl StageTables {
         if let Some(depth) = self.stack_depth {
             number(&mut bytes, depth);
         }
-        bytes.push(u8::from(self.intersection.is_some()));
-        if let Some((name, count, slot)) = self.intersection {
+        number(&mut bytes, self.intersections.len());
+        for name in self.intersections {
             number(&mut bytes, name.len());
             bytes.extend_from_slice(name.as_bytes());
-            number(&mut bytes, count);
-            number(&mut bytes, slot);
         }
         number(&mut bytes, Self::INTERSECTION_BUFFER);
         number(&mut bytes, Self::MATERIAL_BUFFER);
@@ -322,7 +326,7 @@ impl StageTables {
         Self {
             visible_count: units.map_or(0, |_| slots.len().max(1)),
             stack_depth: units.map(|_| 2),
-            intersection: (entry == "path_raygen").then_some(("vork_triangle_coverage", 1, 0)),
+            intersections: if entry == "path_raygen" { &Self::INTERSECTIONS } else { &[] },
             distinct, slots,
         }
     }
@@ -2790,12 +2794,17 @@ impl crate::Device for super::Device {
                 self.pending_materials.current()
             } else { None };
             let tables = StageTables::new(desc.stage.entry_point, units.as_deref());
-            let intersection = tables.intersection.and_then(|(name, _, _)| {
-                cs.library.newFunctionWithName(&NSString::from_str(name))
-            });
-            if let Some(function) = &intersection {
+            let mut functions = Vec::new();
+            let mut indices = Vec::new();
+            for (index, name) in tables.intersections.iter().enumerate() {
+                if let Some(function) = cs.library.newFunctionWithName(&NSString::from_str(name)) {
+                    functions.push(function);
+                    indices.push(index);
+                }
+            }
+            if !functions.is_empty() {
                 let linked = objc2_metal::MTLLinkedFunctions::new();
-                linked.setFunctions(Some(&NSArray::from_retained_slice(&[function.clone()])));
+                linked.setFunctions(Some(&NSArray::from_retained_slice(&functions)));
                 descriptor.setLinkedFunctions(Some(&linked));
             }
             if let Some(depth) = tables.stack_depth {
@@ -2942,17 +2951,18 @@ impl crate::Device for super::Device {
                         "empty material table allocation failed".into()))?;
                 (raw, Some(table), Vec::new())
             } else { (raw, None, Vec::new()) };
-            let intersection_table = if let Some(function) = intersection {
+            let intersection_table = if !functions.is_empty() {
                 use objc2_metal::{MTLIntersectionFunctionTable, MTLIntersectionFunctionTableDescriptor};
                 let fail = |message: &str| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE,message.into());
                 let descriptor = MTLIntersectionFunctionTableDescriptor::new();
-                let (_, count, slot) = tables.intersection.unwrap();
-                descriptor.setFunctionCount(count);
+                descriptor.setFunctionCount(tables.intersections.len());
                 let table = raw.newIntersectionFunctionTableWithDescriptor(&descriptor)
                     .ok_or_else(|| fail("closest intersection table allocation failed"))?;
-                let handle = raw.functionHandleWithFunction(&function)
-                    .ok_or_else(|| fail("closest intersection function handle unavailable"))?;
-                unsafe { table.setFunction_atIndex(Some(&handle),slot); }
+                for (function, slot) in functions.iter().zip(indices) {
+                    let handle = raw.functionHandleWithFunction(function)
+                        .ok_or_else(|| fail("intersection function handle unavailable"))?;
+                    unsafe { table.setFunction_atIndex(Some(&handle), slot); }
+                }
                 Some(table)
             } else { None };
             self.counters.compute_pipelines.add(1);

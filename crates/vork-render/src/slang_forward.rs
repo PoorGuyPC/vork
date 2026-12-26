@@ -381,8 +381,11 @@ pub(crate) struct SlangScene {
     pub(crate) triangle_flight: bool,
     pub(crate) native_triangle_closest: bool,
     pub(crate) native_curve_closest: bool,
+    pub(crate) native_point_closest: bool,
+    pub(crate) closest_visibility_filter: bool,
     pub(crate) native_triangle_shadow: bool,
     pub(crate) split_shadow: bool,
+    pub(crate) mixed_shadow: bool,
     pub(crate) native_curve_shadow: bool,
     pub(crate) opaque_procedural_closest: bool,
     pub(crate) opaque_procedural_shadow: bool,
@@ -1709,6 +1712,11 @@ struct StreamStage<'a> {
 }
 
 impl SlangForward {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn surface_response(&self) -> SurfaceResponse {
+        self.scene.surface_response
+    }
+
     #[cfg(test)]
     pub(crate) fn native_triangle_closest(&self) -> bool {
         self.scene.native_triangle_closest
@@ -3787,6 +3795,23 @@ void attr24_cs(uint3 id : SV_DispatchThreadID) {\n\
         Ok(())
     }
 
+    // A sun over solid clear glass and rough thin glass compiles both connection sources into one module.
+    #[test]
+    fn metal_compiles_pane_and_thin_sheet_connections_together() -> anyhow::Result<()> {
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        renderer.adapter_info.backend = wgpu::Backend::Metal;
+        let mut scene = SlangScene::queued_mesh();
+        scene.triangle_flight = true;
+        scene.connection_transmission = true;
+        scene.pane_connection = true;
+        scene.thin_sheet_connection = true;
+        for mode in [SURFACE_STAGE, 9] {
+            scene.path_stage_code(&renderer, &programs::Programs::default(), mode, false, None)
+                .with_context(|| format!("Metal path stage {mode}"))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn filtered_metal_closest_emits_linkable_coverage_entry() -> anyhow::Result<()> {
         let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
@@ -3800,7 +3825,28 @@ void attr24_cs(uint3 id : SV_DispatchThreadID) {\n\
         assert!(source.contains("vork_triangle_coverage"));
         assert!(!source.contains("intersection_query<"));
         if let Some(directory) = std::env::var_os("VORK_INSTALLED_METAL_DIR") {
-            std::fs::write(std::path::Path::new(&directory).join("closest.metal"), source)?;
+            std::fs::write(std::path::Path::new(&directory).join("closest.metal"), &source)?;
+        }
+        for (label, curves, points, fields) in [
+            ("curves", true, false, false),
+            ("points", false, true, false),
+            ("mixed", true, true, true),
+        ] {
+            scene.native_curves = curves;
+            scene.native_curve_closest = curves;
+            scene.native_point_closest = points;
+            scene.no_points = !points;
+            scene.procedural_hits = curves || points;
+            scene.path_fields = fields;
+            let code = scene.path_stage_code(&renderer, &programs::Programs::default(), 2, false, None)?;
+            let mixed = crate::passes::path::metal::filtered_caller(
+                std::str::from_utf8(&code[0].bytes)?, std::str::from_utf8(&code[1].bytes)?, (64,16))?;
+            assert_eq!(mixed.contains("#define VORK_FILTERED_CURVES 1"), curves);
+            assert_eq!(mixed.contains("#define VORK_FILTERED_POINTS 1"), points);
+            assert!(!mixed.contains("intersection_query<"));
+            if let Some(directory) = std::env::var_os("VORK_INSTALLED_METAL_DIR") {
+                std::fs::write(std::path::Path::new(&directory).join(format!("closest_{label}.metal")), mixed)?;
+            }
         }
         Ok(())
     }
@@ -4046,7 +4092,7 @@ impl SlangScene {
             && (target.metal || self.closest_filter_programs.is_empty());
         let native_shadow = mode == SHADOW_STAGE && self.native_triangle_shadow;
         let split_shadow = self.split_shadow && matches!(mode, SHADOW_STAGE | SHADOW_SHADING_STAGE);
-        let split_shadow_trace = mode == SHADOW_STAGE && self.split_shadow;
+        let split_shadow_trace = mode == SHADOW_STAGE && split_shadow;
         let direct_coverage = direct && !target.metal
             && matches!(mode, CLOSEST_STAGE | SHADOW_STAGE | SHADOW_SHADING_STAGE);
         let empty_traversal = !direct_coverage && matches!(mode, CLOSEST_STAGE | SHADOW_STAGE)
@@ -4247,7 +4293,7 @@ impl SlangScene {
             let bound=match row.launch {
                 Launch::Camera=>"(path_settings.propagation.z==PATH_MARKER_REFILL_CAMERA ? path_pixels[PATH_STREAM_REFILL_DISPATCH] : path_settings.metal_dispatch.z)".to_owned(),Launch::Image=>"path_image_size().x".to_owned(),Launch::CatcherCamera=>"path_pixels[PATH_CATCHER_DISPATCH]".to_owned(),Launch::Reset=>"path_settings.metal_dispatch.y".to_owned(),
                 Launch::StreamRefill=>"path_pixels[PATH_STREAM_REFILL_DISPATCH]".to_owned(),
-                Launch::Queue(_) if mode==SURFACE_STAGE=>"path_pixels[path_settings.metal_dispatch.x]".to_owned(),
+                Launch::Queue(_) if mode==SURFACE_STAGE || row.walk=>"path_pixels[path_settings.metal_dispatch.x]".to_owned(),
                 Launch::Queue(word)=>{
                     let word=row.alias().and_then(|alias| Some((alias.marker, alias.queue_word()?))).map_or_else(||word.to_string(),
                         |(marker,alternate)|format!("(path_settings.propagation.z=={marker}u ? {alternate}u : {word}u)"));
@@ -4387,6 +4433,12 @@ impl SlangScene {
                 if stage_program && !flight && row.lamp_hits && self.shared_lamp_hits {
                     args.push("-DVORK_SHARED_LAMP_HITS");
                 }
+                if metal && self.closest_visibility_filter && (main == "path_coverage" || native_closest) {
+                    args.push("-DVORK_CLOSEST_VISIBILITY");
+                }
+                if metal && self.native_point_closest && (main == "path_coverage" || native_closest) {
+                    args.push("-DVORK_NATIVE_POINT_CLOSEST");
+                }
                 if stage_program && native_closest {
                     args.push("-DVORK_NATIVE_TRIANGLE_CLOSEST");
                     if metal && self.native_curve_closest { args.push("-DVORK_NATIVE_CURVE_CLOSEST"); }
@@ -4395,6 +4447,9 @@ impl SlangScene {
                 if stage_program && native_shadow {
                     args.push("-DVORK_NATIVE_TRIANGLE_SHADOW");
                     if metal && self.native_curve_shadow { args.push("-DVORK_NATIVE_CURVE_SHADOW"); }
+                }
+                if metal && stage_program && self.mixed_shadow && matches!(mode, SHADOW_STAGE | SHADOW_SHADING_STAGE) {
+                    args.push("-DVORK_MIXED_SHADOW");
                 }
                 if stage_program && split_shadow {
                     args.push("-DVORK_SPLIT_SHADOW");

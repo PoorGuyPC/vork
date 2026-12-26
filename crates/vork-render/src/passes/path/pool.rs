@@ -15,11 +15,18 @@ impl StateLayout {
         slots.div_ceil(self.region_size())
     }
 
+    // One bit per live slot between the connection queues and the regional
+    // counters. Reserve it before deciding whether the batch needs refill.
+    pub fn continuation_words(&self, slots: u32) -> u32 {
+        if cfg!(target_os = "macos") || self.buckets == 0 { 0 } else { slots.div_ceil(32) }
+    }
+
     pub fn header_offset(&self, slots: u32) -> u64 {
         let region_words =
             u64::from(super::layout::REGION_TABLES) * u64::from(self.buckets);
         u64::from(super::layout::FIXED_HEADER_WORDS)
             + u64::from(slots) * self.planes
+            + u64::from(self.continuation_words(slots))
             + u64::from(self.region_count(slots)) * region_words
     }
 
@@ -92,8 +99,8 @@ mod tests {
 
     #[test]
     fn admits_the_largest_complete_layout() {
-        for slots in [1u32, 4095, 4096, 4097, 1 << 20] {
-            for buckets in [1, 37, 1024, 2048, 2049] {
+        for slots in [1u32, 31, 32, 33, 4095, 4096, 4097, 1 << 20] {
+            for buckets in [0, 1, 37, 1024, 2048, 2049] {
                 for (planes, round_words, phases) in
                     [(320, 60, 1), (363, 60, 2), (385, 66, 1), (545, 66, 2)]
                 {
@@ -105,6 +112,7 @@ mod tests {
                     let regions = slots.div_ceil(4096u32.max(3 * buckets));
                     let end = 48
                         + planes * u64::from(slots)
+                        + if cfg!(target_os = "macos") || buckets == 0 { 0 } else { (u64::from(slots) + 31) / 32 }
                         + u64::from(regions) * u64::from(buckets) * 3
                         + layout.header_words;
                     assert_eq!(layout.output_start(slots), end);

@@ -80,9 +80,11 @@ test('Unix npm installer reports a read-only runtime and copies when linking fai
   const runtime = join(root, 'runtime');
   const engine = join(root, 'node_modules/fixture-engine');
   mkdirSync(runtime);
-  mkdirSync(engine, {recursive: true});
-  writeFileSync(join(root, 'package.json'), '{"name":"fixture"}');
+  mkdirSync(join(engine, 'vork-media'), {recursive: true});
+  writeFileSync(join(root, 'package.json'), '{"name":"fixture","version":"1.0.0","vorkMedia":{"ffmpeg":5}}');
+  writeFileSync(join(engine, 'package.json'), '{"name":"fixture-engine","version":"1.0.0"}');
   writeFileSync(join(engine, 'vork'), 'fixture executable');
+  writeFileSync(join(engine, 'vork-media/ffmpeg'), 'media');
   copyFileSync(new URL('../../../scripts/npm-runtime.cjs', import.meta.url), join(root, 'install.cjs'));
   copyFileSync(new URL('../../../install.sh', import.meta.url), join(root, 'install.sh'));
   // Exercise the copy path even when both packages share a filesystem.
@@ -105,4 +107,15 @@ test('Unix npm installer reports a read-only runtime and copies when linking fai
   const success = install();
   assert.equal(success.status, 0, success.stderr);
   assert.equal(readFileSync(join(runtime, 'vork'), 'utf8'), 'fixture executable');
+  assert.equal(readFileSync(join(runtime, 'vork-media/ffmpeg'), 'utf8'), 'media');
+  // A completed install keeps launching from a read-only directory.
+  if (process.getuid() !== 0) {
+    chmodSync(runtime, 0o555);
+    try {
+      const relaunch = install();
+      assert.equal(relaunch.status, 0, relaunch.stderr);
+    } finally {
+      chmodSync(runtime, 0o755);
+    }
+  }
 });

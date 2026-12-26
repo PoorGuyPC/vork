@@ -118,7 +118,7 @@
                 words: vec![0; transforms * 3].into(),
             },
         );
-        SceneBuffers { data, grids: Default::default() }
+        SceneBuffers { parts: Default::default(), data, grids: Default::default() }
     }
     #[test]
     fn visibility_is_anded_through_the_installed_parent_chain() {

@@ -83,6 +83,16 @@ pub(crate) struct Geometry {
     /// Rows follow the shared shape's point domain, or the vertex domain for a mesh.
     pub(crate) attributes: vork_std::modelling::Named<Vec<[f32; 4]>>,
 }
+/// Each flat-shaded corner retains its authored vertex index.
+pub(crate) fn flat_corners<'a>(indices: &'a [u32], position: impl Fn(u32) -> [f32; 3] + 'a)
+    -> impl Iterator<Item = (u32, [f32; 3])> + 'a {
+    indices.chunks_exact(3).flat_map(move |tri| {
+        let [a,b,c] = [tri[0],tri[1],tri[2]].map(|i| Vec3::from(position(i)));
+        let normal = (b-a).cross(c-a).normalize_or_zero().to_array();
+        tri.iter().map(move |&index| (index, normal))
+    })
+}
+
 impl Geometry {
     /// Replay the material-point splits on each imported primitive. Local
     /// corner IDs keep UV and material seams independent, while vertex_ids
@@ -332,16 +342,12 @@ impl Geometry {
         let source = &self.indices;
         let mut vertices = Vec::with_capacity(source.len());
         let mut ids = Vec::with_capacity(source.len());
-        for tri in source.chunks_exact(3) {
-            let [a,b,c] = [tri[0],tri[1],tri[2]].map(|i| Vec3::from(self.vertices[i as usize].POSITION));
-            let normal = (b-a).cross(c-a).normalize_or_zero().to_array();
-            for &index in tri {
-                let mut vertex = self.vertices[index as usize];
-                vertex.NORMAL = normal;
-                vertex.pad[0] = 1.; // Generated face normal: reevaluate after morph/skin.
-                vertices.push(vertex);
-                ids.push(if self.vertex_ids.is_empty() {u64::from(index)} else {self.vertex_ids[index as usize]});
-            }
+        for (index, normal) in flat_corners(source, |i| self.vertices[i as usize].POSITION) {
+            let mut vertex = self.vertices[index as usize];
+            vertex.NORMAL = normal;
+            vertex.pad[0] = 1.; // Generated face normal: reevaluate after morph/skin.
+            vertices.push(vertex);
+            ids.push(if self.vertex_ids.is_empty() {u64::from(index)} else {self.vertex_ids[index as usize]});
         }
         for values in self.attributes.values_mut() {
             *values = source.iter().map(|&index| values[index as usize]).collect();

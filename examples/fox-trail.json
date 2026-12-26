@@ -1,0 +1,56 @@
+{
+  "version": 2,
+  "render": {"resolution": [640,360], "background": [0.015,0.026,0.05],
+    "duration": 2
+  },
+  "buffers": {
+    "trail": {"type":"vec3","data":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]]},
+    "diameters": {"type":"f32","data":[0.055,0.052,0.049,0.046,0.043,0.040,0.037,0.034,0.031,0.028,0.025,0.022,0.019,0.016,0.013,0.010]}
+  },
+  "geometry": {
+    "sparks": {"topology":"points","attributes":{"POSITION":"trail"},"widths":"diameters"}
+  },
+  "programs": {
+    "start": {
+      "schedule":"simulation", "dispatch":16,
+      "source":"import vork; struct Inputs { Geometry fox; }; void compute(ComputeContext c, Inputs i) { trail_store(c.id.x, geometry_to_world(i.fox, geometry_POSITION_load(i.fox, 117u))); }"
+    },
+    "follow": {
+      "schedule":"simulation", "dispatch":16,
+      "source":"import vork; struct Inputs { Geometry fox; }; void compute(ComputeContext c, Inputs i) { uint k = c.id.x; float3 tip = geometry_to_world(i.fox, geometry_POSITION_load(i.fox, 117u)); float3 p = k == 0u ? tip : previous_trail_load(k-1u) + float3(0,0.022,-0.012); trail_store(k,p); }"
+    }
+  },
+  "materials": {
+    "start": {"program":"start","inputs":{"fox":{"geometry":"fox/fox"},"trail":{"buffer":"trail"}}},
+    "follow": {"program":"follow","inputs":{"fox":{"geometry":"fox/fox"},"trail":{"buffer":"trail"}}},
+    "glow": {"inputs":{"base_color":[0.1,0.75,1],"emission_color":[0.1,0.75,1],"emission_luminance":3}}
+  },
+  "simulation": {"t0":0,"dt":"1/24","seed":7,"state":["trail"],"init":["start"],"steps":["follow"]},
+  "nodes": [
+    {"type":"mesh","name":"wake","geometry":"sparks","materials":["glow"]},
+    {
+      "type": "asset",
+      "scale": [0.01,0.01,0.01],
+      "name": "fox",
+      "file": "assets/Fox.glb"
+    },
+    {"type":"camera","translation":[2,1.2,2],"rotation":[-0.12692765891551971,0.3790546953678131,0.05257515609264374,0.9151189923286438],"name":"shot_camera"},
+    {"type":"light","rotation":[-0.3,-0.2,0,0.9327379],"name":"key","shape":"sun","energy":3},
+    {
+      "type": "light",
+      "name": "environment",
+      "shape": "environment",
+      "color": [0.2,0.2,0.2]
+    }
+  ],
+  "animation": [
+    {
+      "name": "walk_cycle",
+      "clip": {
+        "target": "fox",
+        "name": "Walk"
+      },
+      "loop": true
+    }
+  ]
+}

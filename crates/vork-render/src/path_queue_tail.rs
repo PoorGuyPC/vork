@@ -170,7 +170,8 @@ const ROUND_HEADER: &[RoundField] = &[
     RoundField::Counter("REGION_SCATTER_COUNT"),
     RoundField::Dispatch(&[
         "SHADOW_SHADE", "BOUNDARY", "COMMIT", "CAMERA_BOUNDARY", "ATTENUATE",
-        "WALK", "WALK_EXIT", "SAMPLED_SOURCE", "LIT_RECEIVER", "OPAQUE_ENDPOINT",
+        "WALK", "WALK_RESUME_1", "WALK_RESUME_2", "WALK_RESUME_3", "WALK_RESUME_4", "WALK_RESUME_5", "WALK_RESUME_6", "WALK_RESUME_7",
+        "WALK_EXIT", "SAMPLED_SOURCE", "LIT_RECEIVER", "OPAQUE_ENDPOINT",
         "FIBRE", "FIRST_OUTPUT", "AUTHORED_SURFACE", "WALK_EXIT_AUTHORED", "BASE_SURFACE", "GENERAL_SURFACE",
     ]),
     RoundField::Dispatch(ROUND_MEDIUM),
@@ -311,6 +312,10 @@ const WALK: &[(&str, u32)] = &[
     ("Geometric", 3),
     ("Roughness", 1),
     ("EntryRatio", 1),
+    ("Position", 3), ("Direction", 3), ("Weight", 3), ("Spectral", 3),
+    ("Previous", 1), ("Stretch", 1), ("Sampled", 1), ("Angular", 1),
+    ("MaxRadius", 1), ("Length", 1), ("Flags", 1),
+    ("Survivors", 2),
 ];
 
 const SAMPLED_SOURCE: &[(&str, u32)] = &[
@@ -388,6 +393,7 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("STREAM_LIMIT", 1),
         ("FILM_WINDOW", 2),
         ("STREAM_REFILL_DISPATCH", 4),
+        ("STREAM_CONTINUATIONS", 7),
         ("BUILTIN_SURFACE_WIDTH", BUILTIN_SURFACE_WIDTH),
         ("FLAT_LAMP_CAPACITY", FLAT_LAMP_CAPACITY),
         ("FLAT_LAMP_SEARCH_STEP", FLAT_LAMP_CAPACITY / 2),
@@ -685,6 +691,8 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("CATCHER_FILM", 6, false),
     ("PROCEDURAL_HITS", 7, false),
     ("OUTPUT_MOTION", 8, false),
+    ("MIXED_SHADOW", 9, false),
+    ("NATIVE_CURVE_PROBE", 10, false),
     ("CAMERA_ENVIRONMENT_SLOT", 13, true),
     ("ADAPTIVE", 0, false),
     ("RANDOM_WALK", 1, false),

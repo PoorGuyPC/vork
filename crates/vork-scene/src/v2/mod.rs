@@ -1833,3 +1833,11 @@ mod geometry_stage_tests {
 
 #[cfg(test)]
 pub(crate) const COPY_COMPOSITOR: &str = "struct Inputs {Image original;Image source;Image texture;}; float4 composite(CompositeContext c,Inputs i){return compositor_sample(c.uv);}";
+
+/// Split at the longest named asset prefix, allowing slashes in placement names.
+pub fn asset_selector(name: &str, mut is_asset: impl FnMut(&str) -> bool) -> Option<(&str, &str)> {
+    name.rmatch_indices('/').find_map(|(at, _)| {
+        let (owner, selector) = (&name[..at], &name[at + 1..]);
+        is_asset(owner).then_some((owner, selector))
+    })
+}

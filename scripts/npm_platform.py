@@ -1,4 +1,4 @@
-"""Pack the executable separately from its adjacent runtime files."""
+"""Pack the executable and its media tools separately from its adjacent runtime files."""
 import json
 from pathlib import Path
 import shutil
@@ -28,6 +28,12 @@ def pack_platform(runtime, platform, version, stage, output, *, source_root=None
     engine.mkdir()
     name = 'vork.exe' if meta['os'] == ['win32'] else 'vork'
     (native / 'runtime' / name).rename(engine / name)
+    media = native / 'runtime/vork-media'
+    if media.is_dir():
+        # Keep the decoder, its shared libraries, notices and source together.
+        meta['vorkMedia'] = {f.relative_to(media).as_posix(): f.stat().st_size
+                             for f in sorted(media.rglob('*')) if f.is_file()}
+        media.rename(engine / 'vork-media')
     engine_meta = dict(meta, name=meta['name'] + '-engine', license='SEE LICENSE IN LICENSE')
     shutil.copyfile(native / 'runtime/LICENSE', engine / 'LICENSE')
     shutil.copyfile(Path(__file__).with_name('npm-runtime.cjs'), native / 'install.cjs')

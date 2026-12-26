@@ -14,7 +14,7 @@ use vork_scene::v2::{Node, NodeProperty, Scene, TrackTarget};
 const REPORTED_PAIRS: usize = 5;
 
 /// Warn on stderr if any active rigid body initially penetrates another body or collider.
-/// `sample_poses` is called only when one or more collider nodes have animated transforms at `t0`.
+/// `sample_poses` is called for poses unavailable from the static authored hierarchy.
 pub fn warn_initial_overlaps<F>(scene: &Scene, pieces: &[Value], sample_poses: F) -> Result<()>
 where
     F: FnOnce(&[&str], &vork_time::Clock) -> Result<Vec<(String, Mat4)>>,
@@ -200,9 +200,10 @@ fn static_poses<'a>(
     scene: &Scene,
     colliders: &[(&'a str, &Value)],
 ) -> BTreeMap<&'a str, Option<Mat4>> {
-    let names: BTreeSet<_> = colliders.iter().map(|&(name, _)| name).collect();
-    if names.is_empty() {
-        return BTreeMap::new();
+    // Handles resolved only after import stay pending for the pose sampler.
+    let mut poses: BTreeMap<_, _> = colliders.iter().map(|&(name, _)| (name, None)).collect();
+    if poses.is_empty() {
+        return poses;
     }
     let tracked: BTreeSet<_> = match scene.resolved_tracks() {
         Ok(tracks) => tracks
@@ -220,35 +221,28 @@ fn static_poses<'a>(
                 _ => None,
             })
             .collect(),
-        Err(_) => return names.into_iter().map(|name| (name, None)).collect(),
+        Err(_) => return poses,
     };
-    fn visit<'a>(
+    fn visit(
         nodes: &[Node],
-        names: &BTreeSet<&'a str>,
         tracked: &BTreeSet<String>,
         parent: Option<Mat4>,
-        out: &mut BTreeMap<&'a str, Option<Mat4>>,
+        out: &mut BTreeMap<&str, Option<Mat4>>,
     ) {
         for node in nodes {
             let world = parent
                 .filter(|_| {
                     node.target.is_none() && node.rig.is_empty() && !tracked.contains(&node.name)
+                        && !matches!(node.kind, vork_scene::v2::NodeKind::Node { instances: Some(_) })
                 })
                 .map(|world| world * node.transform.matrix());
-            if let Some(&name) = names.get(node.name.as_str()) {
-                out.insert(name, world);
+            if let Some(slot) = out.get_mut(node.name.as_str()) {
+                *slot = world;
             }
-            visit(&node.children, names, tracked, world, out);
+            visit(&node.children, tracked, world, out);
         }
     }
-    let mut poses = BTreeMap::new();
-    visit(
-        &scene.nodes,
-        &names,
-        &tracked,
-        Some(Mat4::IDENTITY),
-        &mut poses,
-    );
+    visit(&scene.nodes, &tracked, Some(Mat4::IDENTITY), &mut poses);
     poses
 }
 

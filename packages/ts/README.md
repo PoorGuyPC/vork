@@ -18,6 +18,10 @@ command on the JSON; native validation checks numeric ranges and scene relations
 The JSON Schema is exported as `@voyager-so/vork/scene.schema.json`.
 The save helper uses the renderer executable, which also writes CLI builder sidecars.
 
+A simulation input can read a named mesh inside a GLB. For an asset named
+`plane`, bind `{geometry: "plane/wing"}` to sample the child named `wing`.
+Use the address from `vork ask`. The binding is read-only.
+
 Rust scene types are the source of truth. After changing them, run `npm run generate`.
 `npm run check:generated` fails if either generated artifact is stale.
 

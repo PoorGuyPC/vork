@@ -14,7 +14,8 @@ fn media_program(name: &str) -> std::path::PathBuf {
     {
         static DIRECTORY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         if let Some(dir) = DIRECTORY.get_or_init(|| {
-            let dir = std::env::current_exe().ok()?.parent()?.join("vork-media");
+            // macOS can report the installer symlink in bin instead of lib/vork/vork.
+            let dir = std::env::current_exe().ok()?.canonicalize().ok()?.with_file_name("vork-media");
             dir.is_dir().then_some(dir)
         }) {
             return dir.join(name);

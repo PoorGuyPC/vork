@@ -526,13 +526,13 @@ export interface BufferBinding {
   buffer: NameOr3;
 }
 /**
- * Read-only evaluated geometry of a named mesh object, sampled by the compute clock.
+ * Read-only evaluated geometry of a named mesh or GLB asset/part, sampled by the compute clock.
  */
 export interface GeometryBinding {
   geometry: string;
 }
 /**
- * Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.
+ * Read-only evaluated geometry array of named meshes or GLB asset/part addresses, sampled by the compute clock.
  */
 export interface GeometryArrayBinding {
   geometries: string[];

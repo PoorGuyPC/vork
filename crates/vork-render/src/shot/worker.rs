@@ -4926,6 +4926,23 @@ mod tests {
         let authored = worker.open.as_ref().unwrap().decoded.scene.clone();
         worker.render(shot.clone())?;
         let first = retained(&worker);
+        let mut reseeded = shot.clone();
+        reseeded.settings.insert("seed".into(), json!(29));
+        worker.render(reseeded)?;
+        assert!(Arc::ptr_eq(&first, &retained(&worker)));
+        let Some(Installed { kept: Kept::World(world, _), .. }) = &worker.open.as_ref().unwrap().installed else {
+            panic!("expected a retained world");
+        };
+        assert_eq!(world.render().settings.seed, 29);
+        let mut resampled = shot.clone();
+        resampled.settings.insert("samples".into(), json!(4));
+        worker.render(resampled)?;
+        assert!(Arc::ptr_eq(&first, &retained(&worker)));
+        let Some(Installed { kept: Kept::World(world, _), .. }) = &worker.open.as_ref().unwrap().installed else {
+            panic!("expected a retained world");
+        };
+        assert_eq!(world.render().settings.samples, 4);
+        assert_eq!(world.render().settings.seed, first.render.settings.seed);
         let mut renamed = shot.clone();
         renamed.profile = Some(vork_scene::Profile::parse("local-copy.json",
             include_bytes!("../../../../libraries/std/profiles/final.json"))?);

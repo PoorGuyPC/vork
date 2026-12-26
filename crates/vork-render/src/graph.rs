@@ -1267,7 +1267,7 @@ pub(crate) struct FilmWindows {
 /// round-0 camera queue when `total_work <= capacity`).
 pub(crate) struct StreamWavefront {
     pub(crate) film: Option<FilmWindows>,
-    pub(crate) photon: Option<PhotonWavefront>,
+    pub(crate) photon: Vec<PhotonWavefront>,
     pub(crate) catcher: Option<CatcherWavefront>,
     pub(crate) first_even: Option<Vec<Dispatch>>,
     pub(crate) even: Vec<Dispatch>,
@@ -1736,7 +1736,7 @@ impl Step {
     #[cfg(test)]
     pub(crate) fn path_photon_map_bytes(&self) -> Option<u64> {
         let Work::Compute(work) = &self.work else { return None };
-        Some(work.stream.as_ref()?.photon.as_ref()?.map.2)
+        Some(work.stream.as_ref()?.photon.first()?.map.2)
     }
     pub(crate) fn direct_accumulate_batch(&self) -> Option<usize> {
         let Work::Compute(work) = &self.work else { return None };
@@ -2266,9 +2266,10 @@ pub(crate) fn encode_view(
                 if total_work > 0 {
                     let specialized = !f.variants_pending();
                     let ready_mask = f.path_ready_mask;
-                    if !f.nominal_sample && let Some(photon) = &stream.photon
-                        && (feedback.direct_accumulate || f.sample_index % photon.interval == 0)
-                    {
+                    for (_ordinal, photon) in stream.photon.iter().take(planes).enumerate() {
+                        if f.nominal_sample || (!feedback.direct_accumulate && f.sample_index % photon.interval != 0) {
+                            break;
+                        }
                         #[cfg(test)]
                         if let Some(test) = &r.test_path_launches {
                             let mut readback = feedback.readback.lock().unwrap();
@@ -2278,7 +2279,7 @@ pub(crate) fn encode_view(
                             test.lock().unwrap().copy_film_pixel(encoder, &readback, 16);
                         }
                         #[cfg(test)]
-                        feedback.probe.0.lock().unwrap().photon_launches.push((f.sample_index, if feedback.direct_accumulate { planes }
+                        feedback.probe.0.lock().unwrap().photon_launches.push((f.sample_index + _ordinal, if feedback.direct_accumulate { planes.min(photon.interval) }
                             else { photon.interval.min(f.sample_budget() - f.sample_index) }));
                         encode_path_band(encoder, &photon.init, f.color_enabled, specialized, ready_mask);
                         #[cfg(test)]
@@ -2318,7 +2319,7 @@ pub(crate) fn encode_view(
                             // Atomic insertion can permute the same deposits. Give both
                             // exposures the same list order before their first eye pass.
                             // Never restore a map on continuation or after cancellation.
-                            if observation.reuse_first_map && f.sample_index == 0 {
+                            if observation.reuse_first_map && f.sample_index + _ordinal == 0 {
                                 let (buffer, offset, size) = &photon.map;
                                 if let Some(first) = observation.first_map.take() {
                                     assert_eq!(first.size(), *size);
@@ -2352,7 +2353,7 @@ pub(crate) fn encode_view(
                         if !f.nominal_sample && let Some(test) = &r.test_path_launches {
                             {
                                 let mut observation = test.lock().unwrap();
-                                if let Some(photon) = &stream.photon {
+                                if let Some(photon) = stream.photon.first() {
                                     observation.subsets.push((f.sample_index, planes, photon.interval));
                                     observation.snapshot_map(r, encoder, photon, false);
                                 }
@@ -3129,7 +3130,7 @@ mod tests {
         recorder.feedback_last(&r, Some(feedback.clone()));
         recorder.stream_last(StreamWavefront {
             film: None,
-            photon: None,
+            photon: Vec::new(),
             catcher: None,
             first_even: None,
             even: vec![],

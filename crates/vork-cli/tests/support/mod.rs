@@ -1,3 +1,6 @@
+#[path = "../../../test_support.rs"]
+pub mod test_support;
+
 #[allow(dead_code)]
 pub(super) fn binary() -> std::ffi::OsString {
     let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
@@ -31,12 +34,10 @@ pub(super) fn installed_binary(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> impl Fn() -> std::process::Command {
-    use std::{fs, path::Path, process::Command};
+    use std::{path::Path, process::Command};
     let link = |source: &Path| {
         let target = destination.join(source.file_name().unwrap());
-        if fs::hard_link(source, &target).is_err() {
-            fs::copy(source, &target).unwrap();
-        }
+        test_support::link_executable(source, &target).unwrap();
         target
     };
     let bin = link(source);

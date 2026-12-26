@@ -294,16 +294,17 @@ pub fn parse_request(builder: &str, request: &str) -> Result<ParsedRequest> {
 
 pub fn evaluate_staged(builder: &str, request: &str) -> Result<StagedReply> {
     let parsed = parse_request(builder, request)?;
-    evaluate_parsed(builder, parsed, &vork_inputs::current_dir()?)
+    evaluate_parsed(builder, parsed, &vork_inputs::current_dir()?, None)
 }
 
 pub fn evaluate_parsed(
     builder: &str,
     request: ParsedRequest,
     base: &std::path::Path,
+    resolve: Option<ResolveParts>,
 ) -> Result<StagedReply> {
     let ParsedRequest { scene, options, name } = request;
-    build_staged(builder, scene, options, &name, base).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
+    build_staged(builder, scene, options, &name, base, resolve).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
 fn check_keys<'a>(
@@ -627,12 +628,16 @@ impl Part {
 /// builder `vork sim` ran. The scene may already hold the solver's expansion.
 /// `words` gives a scene buffer's words as installation uploads them.
 pub fn regenerate(record: &SolverRecord, scene: &Scene, words: BufferWords, base: &std::path::Path) -> Result<Part> {
+    regenerate_with_parts(record, scene, words, base, None)
+}
+
+pub fn regenerate_with_parts(record: &SolverRecord, scene: &Scene, words: BufferWords, base: &std::path::Path, resolve: Option<ResolveParts>) -> Result<Part> {
     let lib = library_by_id(&record.library).with_context(|| {
         let recorded: Vec<&str> = LIBRARIES.iter().map(|lib| lib.library).collect();
         format!("unknown solver library {}; recorded solvers are {}", record.library, recorded.join(", "))
     })?;
     let name = solver_name(lib.name, &record.options)?;
-    part(lib.name, Source::Typed(scene, words, base), &record.options, name)
+    part(lib.name, Source::Typed(scene, words, base, resolve), &record.options, name)
 }
 
 /// Nodes whose geometry a recorded solver baked as fixed collision triangles.
@@ -648,15 +653,26 @@ pub fn fixed_nodes(record: &SolverRecord) -> Vec<String> {
 /// During an identified export these are the export's captured words.
 pub type BufferWords<'a> = &'a dyn Fn(&str) -> Result<std::sync::Arc<Vec<u32>>>;
 
+/// Renderer-provided read-only view for builders that inspect mesh topology
+/// before installation. The view and its columns never enter the authored scene.
+pub struct ImportedParts {
+    pub scene: Scene,
+    pub columns: BTreeMap<String, std::sync::Arc<Vec<u32>>>,
+    pub moving: HashSet<String>,
+    pub deforming: HashSet<String>,
+}
+
+pub type ResolveParts = fn(&Scene, &std::path::Path, &HashSet<&str>) -> Result<Option<ImportedParts>>;
+
 /// What a builder may read of the scene it extends.
 enum Source<'a> {
     /// A scene document, as `vork sim` receives it, what the recorded solver
     /// this build replaces owns, and the directory relative asset/buffer files
     /// resolve against.
-    Document(&'a Value, Option<&'a Part>, &'a std::path::Path),
+    Document(&'a Value, Option<&'a Part>, &'a std::path::Path, Option<ResolveParts>),
     /// A loaded scene, as admission holds it, and the words of its buffers:
     /// during an identified export, the export's captured words.
-    Typed(&'a Scene, BufferWords<'a>, &'a std::path::Path),
+    Typed(&'a Scene, BufferWords<'a>, &'a std::path::Path, Option<ResolveParts>),
     /// Reconstruct owned names without resolving the current scene inputs.
     /// The old document supplies the size of geometry-dependent expansions.
     Names(&'a Value),
@@ -665,16 +681,16 @@ enum Source<'a> {
 impl Source<'_> {
     fn has_geometry(&self, name: &str) -> bool {
         match self {
-            Self::Document(scene, _, _) => scene["geometry"].get(name).is_some(),
-            Self::Typed(scene, _, _) => scene.geometry.contains_key(name),
+            Self::Document(scene, ..) => scene["geometry"].get(name).is_some(),
+            Self::Typed(scene, ..) => scene.geometry.contains_key(name),
             Self::Names(_) => true,
         }
     }
 
     fn has_program(&self, name: &str) -> bool {
         match self {
-            Self::Document(scene, _, _) => scene["programs"].get(name).is_some(),
-            Self::Typed(scene, _, _) => scene.programs.contains_key(name),
+            Self::Document(scene, ..) => scene["programs"].get(name).is_some(),
+            Self::Typed(scene, ..) => scene.programs.contains_key(name),
             Self::Names(_) => true,
         }
     }
@@ -682,8 +698,8 @@ impl Source<'_> {
     /// The scene clock's `dt` or `seed`, when it has one.
     fn clock(&self, key: &str) -> Result<Option<Value>> {
         Ok(match self {
-            Self::Document(scene, _, _) => scene["simulation"].get(key).cloned(),
-            Self::Typed(scene, _, _) => match (&scene.simulation, key) {
+            Self::Document(scene, ..) => scene["simulation"].get(key).cloned(),
+            Self::Typed(scene, ..) => match (&scene.simulation, key) {
                 (Some(sim), "dt") => Some(serde_json::to_value(&sim.dt)?),
                 (Some(sim), "seed") => Some(sim.seed.into()),
                 _ => None,
@@ -697,9 +713,32 @@ impl Source<'_> {
     fn collider_scene<'n, R>(
         &self,
         nodes: impl Iterator<Item = Result<&'n str>>,
-        read: impl FnOnce(&Scene, BufferWords) -> Result<R>,
+        read: impl FnOnce(&Scene, BufferWords, &HashSet<String>) -> Result<R>,
     ) -> Result<Option<R>> {
-        self.mesh_scene(nodes, &["POSITION"], read)
+        self.collider_scene_with_geometries(nodes, std::iter::empty(), |scene, words, moving, _| read(scene, words, moving))
+    }
+
+    fn collider_scene_with_geometries<'n, 'g, R>(
+        &self,
+        nodes: impl Iterator<Item = Result<&'n str>>,
+        geometries: impl Iterator<Item = &'g str>,
+        read: impl FnOnce(&Scene, BufferWords, &HashSet<String>, &HashSet<String>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let (base, resolve) = match self {
+            Self::Document(_, _, base, resolve) | Self::Typed(_, _, base, resolve) => (*base, *resolve),
+            Self::Names(_) => return Ok(None),
+        };
+        let names = nodes.collect::<Result<HashSet<_>>>()?;
+        self.mesh_scene_with_geometries(names.iter().copied().map(Ok), geometries, &["POSITION"], |scene, words| {
+            if let Some(resolve) = resolve
+                && !names.is_empty()
+                && let Some(parts) = resolve(scene, base, &names)?
+            {
+                let rows = |name: &str| parts.columns.get(name).cloned().map_or_else(|| words(name), Ok);
+                return read(&parts.scene, &rows, &parts.moving, &parts.deforming);
+            }
+            read(scene, words, &HashSet::new(), &HashSet::new())
+        })
     }
 
     fn mesh_scene<'n, R>(
@@ -719,7 +758,7 @@ impl Source<'_> {
         read: impl FnOnce(&Scene, BufferWords) -> Result<R>,
     ) -> Result<Option<R>> {
         match self {
-            Self::Document(scene, replaced, base) => {
+            Self::Document(scene, replaced, base, _) => {
                 let nodes = nodes.collect::<Result<HashSet<_>>>()?;
                 let geometries: HashSet<&str> = geometries.collect();
                 let programs = replaced.and_then(|part| part.tables.get("programs"));
@@ -727,7 +766,7 @@ impl Source<'_> {
                 let words = rigid::ColliderWords::read_with_geometries(&scene, base, &nodes, &geometries, attributes);
                 read(&scene, &|name| words.get(name)).map(Some)
             }
-            Self::Typed(scene, words, _) => read(scene, *words).map(Some),
+            Self::Typed(scene, words, ..) => read(scene, *words).map(Some),
             Self::Names(_) => Ok(None),
         }
     }
@@ -761,10 +800,10 @@ fn part(builder: &str, source: Source, options: &Map<String, Value>, name: &str)
 
 fn build(builder: &str, scene: Value, options: &Value, name: &str) -> Result<Value> {
     let cwd = vork_inputs::current_dir()?;
-    build_staged(builder, scene, options.clone(), name, &cwd).map(StagedReply::into_inline)
+    build_staged(builder, scene, options.clone(), name, &cwd, None).map(StagedReply::into_inline)
 }
 
-fn build_staged(builder: &str, mut scene: Value, options: Value, name: &str, base: &std::path::Path) -> Result<StagedReply> {
+fn build_staged(builder: &str, mut scene: Value, options: Value, name: &str, base: &std::path::Path, resolve: Option<ResolveParts>) -> Result<StagedReply> {
     let lib = require_library(builder)?;
     let library = lib.library;
     let Value::Object(mut next_options) = options else {
@@ -786,8 +825,8 @@ fn build_staged(builder: &str, mut scene: Value, options: Value, name: &str, bas
     // Build against the complete scene: a solver being replaced is still in
     // it, with everything that refers to it, such as tracks on its callback
     // controls. Its resources then leave and the new ones take their places.
-    let replaced = replaced(&scene, name, base)?;
-    let mut part = part(builder, Source::Document(&scene, replaced.as_ref().map(|(_, owned)| owned), base), &recorded_options, name)?;
+    let replaced = replaced(&scene, name, base, resolve)?;
+    let mut part = part(builder, Source::Document(&scene, replaced.as_ref().map(|(_, owned)| owned), base, resolve), &recorded_options, name)?;
     let added = part.added.clone();
     let slot = match replaced {
         Some((index, owned)) => remove(&mut scene, builder, index, &owned, &mut part),
@@ -822,7 +861,7 @@ struct Slot {
 /// Running a recorded builder again under a recorded name rebuilds that
 /// solver: its record's index and what the old expansion owned, even if
 /// the current inputs would generate a different set of resources.
-fn replaced(scene: &Value, name: &str, base: &std::path::Path) -> Result<Option<(usize, Part)>> {
+fn replaced(scene: &Value, name: &str, base: &std::path::Path, resolve: Option<ResolveParts>) -> Result<Option<(usize, Part)>> {
     let Some(records) = scene["simulation"]["solvers"].as_array() else {
         return Ok(None);
     };
@@ -836,7 +875,7 @@ fn replaced(scene: &Value, name: &str, base: &std::path::Path) -> Result<Option<
         .with_context(|| format!("simulation.solvers: malformed record for {name}"))?;
     let lib = library_by_id(&old.library)
         .with_context(|| format!("simulation.solvers: unknown solver library {}", old.library))?;
-    let source = if lib.replace_needs_document { Source::Document(scene, None, base) } else { Source::Names(scene) };
+    let source = if lib.replace_needs_document { Source::Document(scene, None, base, resolve) } else { Source::Names(scene) };
     let owned = part(lib.name, source, &old.options, name)
         .with_context(|| format!("the recorded options of solver {name} no longer build; remove the solver from the scene or choose another name"))?;
     Ok(Some((index, owned)))
@@ -1533,7 +1572,7 @@ mod tests {
             let options = json!({"name":"rig","body":[{"geometry":"box","shape":body}],"collider":colliders,
                 "force":{"program":"wind","inputs":{"strength":1}}});
             let options = options.as_object().unwrap();
-            let built = part("rigid", Source::Document(&scene, None, std::path::Path::new(".")), options, "rig").unwrap();
+            let built = part("rigid", Source::Document(&scene, None, std::path::Path::new("."), None), options, "rig").unwrap();
             let owned = part("rigid", Source::Names(&Value::Null), options, "rig").unwrap();
             assert_eq!(names(&owned), names(&built), "{options:?}");
         }
@@ -1753,7 +1792,7 @@ mod tests {
             legacy["scene"]["simulation"]["state"].as_array_mut().unwrap().retain(|v|
                 v != authored && v != "gas_collider_0_end_crossings");
             legacy["scene"]["buffers"][authored] = json!({"type":"u32","data":[42]});
-            let (_, owned) = replaced(&legacy["scene"], "gas", std::path::Path::new("."))?.unwrap();
+            let (_, owned) = replaced(&legacy["scene"], "gas", std::path::Path::new("."), None)?.unwrap();
             assert!(!owned.buffers.contains_key(authored));
             let error = evaluate("smoke", &legacy.to_string()).unwrap_err();
             assert!(format!("{error:#}").contains(authored), "{error:#}");

@@ -337,7 +337,7 @@ fn compiler_directory_imports_match_cli_precedence() -> Result<()> {
     } else {
         "slangc"
     });
-    fs::copy(
+    crate::test_support::copy_executable(
         if native.is_file() { &native } else { &original },
         &executable,
     )?;

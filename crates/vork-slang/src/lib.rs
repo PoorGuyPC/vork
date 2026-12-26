@@ -8,7 +8,7 @@
 //! WGSL fragment whose identifiers carry a per-program tag, so any set of
 //! programs can be concatenated into one scene shader. The kernel side of the
 //! boundary is described by [`Abi`]; see docs/PROGRAMS.md.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "../../test_support.rs"]
 mod test_support;
 

@@ -139,8 +139,8 @@ material.channel.resolve: coverage; raster compositor scalar mask for aov:<name>
 material.coverage.object_index: array of object IDs selected before the four-rank cutoff; ID 0 selects background; JSON shape: integer[]
 material.double_sided: bool; false culls back faces; default true; JSON shape: boolean
 material.extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted; JSON shape: number|null
-material.geometries.geometries: mesh-node names; read-only geometry array at the program's canonical sample time; JSON shape: string[]
-material.geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time; JSON shape: string
+material.geometries.geometries: mesh-node names or GLB asset/part addresses; read-only geometry array at the program's canonical sample time; JSON shape: string[]
+material.geometry.geometry: mesh-node name or GLB asset/part; read-only geometry at the program's canonical sample time; JSON shape: string
 material.graph: {nodes,surface}; excludes program and inputs; JSON shape: Graph object
 material.grid.grid: buffer-name|inline buffer; buffer with a grid; JSON shape: string|Buffer object
 material.inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|BufferBinding object|GeometryBinding object|GeometryArrayBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|CoverageBinding object|ChannelBinding object|StepBinding object|string}

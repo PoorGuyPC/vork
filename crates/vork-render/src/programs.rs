@@ -1591,11 +1591,25 @@ pub(crate) fn validate_fixed_triangle_materials(scene: &v2::Scene, base: &Path) 
     let colliders = solvers::fixed_nodes(scene);
     if colliders.is_empty() { return Ok(()); }
     let bindings = fixed_triangle_materials(&scene.nodes, &colliders);
-    let sources = bindings.into_iter().filter(|&(_, name)| scene.materials.get(name)
-        .and_then(mesh_stage_source).is_some());
-    let mut sources = sources.peekable();
-    if sources.peek().is_none() { return Ok(()); }
+    if !bindings.iter().any(|&(_, name)| scene.materials.get(name)
+        .and_then(mesh_stage_source).is_some()) { return Ok(()); }
     scene.validate_content(false)?;
+    if let Some((node, name)) = displacing_material(scene, base, bindings.into_iter())? {
+        return Err(collider_displacement_error(node, name));
+    }
+    Ok(())
+}
+
+/// Builder views can be partial scenes. Inspect only effective material
+/// bindings, using the same compiler capability as full scene admission.
+pub(crate) fn displacing_material<'a>(
+    scene: &v2::Scene,
+    base: &Path,
+    bindings: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<Option<(&'a str, &'a str)>> {
+    let mut sources = bindings.filter(|&(_, name)| scene.materials.get(name)
+        .and_then(mesh_stage_source).is_some()).peekable();
+    if sources.peek().is_none() { return Ok(None); }
     let store = disk_cache::Store::host();
     let abi = abi();
     let compiler = Compiler::discover();
@@ -1613,10 +1627,10 @@ pub(crate) fn validate_fixed_triangle_materials(scene: &v2::Scene, base: &Path) 
             Ok(unit.compile_reflected(&store, None, &compiler, reflection?)?.capabilities.displacement)
         })().with_context(|| format!("material {name}: program {}", material.program))?;
         if displaces {
-            return Err(collider_displacement_error(node, name));
+            return Ok(Some((node, name)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Compile every distinct program among `materials` (material name and its

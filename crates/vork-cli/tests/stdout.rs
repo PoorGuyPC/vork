@@ -5,9 +5,7 @@ mod support;
 fn stdout_test_command(root: &std::path::Path) -> impl Fn(&[&str]) -> Command {
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_vork"));
     let executable = root.join(source.file_name().unwrap());
-    if std::fs::hard_link(source, &executable).is_err() {
-        std::fs::copy(source, &executable).unwrap();
-    }
+    support::test_support::link_executable(source, &executable).unwrap();
     let downloads = root.canonicalize().unwrap().join("downloads");
     std::fs::create_dir(&downloads).unwrap();
     let download_base = url::Url::from_directory_path(&downloads).unwrap();

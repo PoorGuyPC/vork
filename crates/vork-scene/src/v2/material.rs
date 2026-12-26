@@ -518,18 +518,18 @@ pub struct BufferBinding {
     #[schemars(extend("x-source" = "vork program buffer", "x-help-path" = "material.buffer.buffer", "x-help" = "buffer name or inline buffer; NAME_load(i), NAME_count, dense NAME_dims; out-of-range reads return zero; mat4 = VorkMat4 {c0..c3 columns}; writable compute buffers also expose NAME_store(i,v), out-of-range stores ignored"))]
     pub buffer: String,
 }
-/// Read-only evaluated geometry of a named mesh object, sampled by the compute clock.
+/// Read-only evaluated geometry of a named mesh or GLB asset/part, sampled by the compute clock.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeometryBinding {
-    #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometry.geometry", "x-help" = "mesh-node name; read-only geometry at the program's canonical sample time"))]
+    #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometry.geometry", "x-help" = "mesh-node name or GLB asset/part; read-only geometry at the program's canonical sample time"))]
     pub geometry: String,
 }
-/// Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.
+/// Read-only evaluated geometry array of named meshes or GLB asset/part addresses, sampled by the compute clock.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GeometryArrayBinding {
-    #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometries.geometries", "x-help" = "mesh-node names; read-only geometry array at the program's canonical sample time"))]
+    #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometries.geometries", "x-help" = "mesh-node names or GLB asset/part addresses; read-only geometry array at the program's canonical sample time"))]
     pub geometries: Vec<String>,
 }
 /// An earlier named compositor entry, local to this graph.

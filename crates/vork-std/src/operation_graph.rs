@@ -52,12 +52,7 @@ fn imported_assets(document: &Value) -> BTreeSet<&str> {
     assets
 }
 
-pub fn asset_selector(name: &str, mut is_asset: impl FnMut(&str) -> bool) -> Option<(&str, &str)> {
-    name.rmatch_indices('/').find_map(|(at, _)| {
-        let (owner, selector) = (&name[..at], &name[at + 1..]);
-        is_asset(owner).then_some((owner, selector))
-    })
-}
+pub use vork_scene::v2::asset_selector;
 
 pub fn order(document: &Value) -> Result<Vec<&str>> {
     let Some(table) = document.get("geometry").and_then(Value::as_object) else {

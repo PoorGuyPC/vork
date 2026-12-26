@@ -294,7 +294,7 @@ def publish_staged_npm(npm_rows, staged, visibility_timeout):
         if dist is None:
             env = npm_oidc_environment() | {'HOME': str(file.parent)}
             cmd = ['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
-                   '--tag', 'candidate', '--registry', NPM_REGISTRY,
+                   '--tag', 'latest', '--registry', NPM_REGISTRY,
                    '--prefix', str(file.parent),
                    '--userconfig', str(file.parent / 'user.npmrc'),
                    '--globalconfig', str(file.parent / 'global.npmrc')]

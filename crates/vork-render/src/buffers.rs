@@ -208,6 +208,13 @@ impl<'a> InstanceTransforms<'a> {
 
     /// Decode a row within the validated instance column capacity.
     pub(crate) fn at(&self, i: usize) -> Result<Mat4> {
+        let (scale, rotation, translation) = self.components(i)?;
+        let local = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+        ensure!(local.is_finite(), "instance TRS must produce a finite affine matrix");
+        Ok(local)
+    }
+
+    pub(crate) fn components(&self, i: usize) -> Result<(Vec3, glam::Quat, Vec3)> {
         fn row<const N: usize>(words: &[u32], i: usize) -> [f32; N] {
             std::array::from_fn(|component| f32::from_bits(words[i * N + component]))
         }
@@ -216,10 +223,9 @@ impl<'a> InstanceTransforms<'a> {
         let scale = self.scales.map_or(Vec3::ONE, |words| Vec3::from_array(row(words, i)));
         ensure!(rotation.is_finite() && (rotation.length_squared()-1.).abs() <= 1e-4,
             "instance ROTATION must be a unit XYZW quaternion");
-        let local = Mat4::from_scale_rotation_translation(scale, rotation.normalize(), translation);
-        ensure!(translation.is_finite() && scale.is_finite() && local.is_finite(),
+        ensure!(translation.is_finite() && scale.is_finite(),
             "instance TRS must produce a finite affine matrix");
-        Ok(local)
+        Ok((scale, rotation.normalize(), translation))
     }
 }
 
@@ -504,6 +510,7 @@ pub(crate) fn instances(
 /// Every scene buffer decoded once at install; geometry, instances, skins and
 /// tracks read from it, and it is dropped once install finishes.
 pub(crate) struct SceneBuffers {
+    pub(crate) parts: std::collections::BTreeMap<String, crate::geometry_reference::imported::Part>,
     pub(crate) data: vork_std::modelling::Named<AttributeData>,
     pub(crate) grids: std::collections::BTreeMap<String, crate::vdb::Grid>,
 }
@@ -684,7 +691,7 @@ impl SceneBuffers {
             }
         }
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
-        Ok(Self { data, grids })
+        Ok(Self { data, grids, parts: Default::default() })
     }
 }
 

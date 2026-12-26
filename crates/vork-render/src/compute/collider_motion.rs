@@ -150,7 +150,7 @@ impl Plan {
                             table
                                 .references
                                 .iter()
-                                .find(|r| geometry.reference_name(&r.root) == node)
+                                .find(|r| r.name == node)
                         })
                         .context("missing collider trajectory reference")?;
                     let centre = Vec3::from_array(std::array::from_fn(|k| {

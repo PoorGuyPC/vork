@@ -1065,7 +1065,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             )
             .map_err(vork_render::failure::scene)?;
         }
-        let mut staged = vork_std::sim::evaluate_parsed(builder, request, &source_base)
+        let mut staged = vork_std::sim::evaluate_parsed(builder, request, &source_base, Some(vork_render::simulation_parts))
             .map_err(vork_render::failure::scene)?;
         if *inline {
             let mut response = staged.into_inline();

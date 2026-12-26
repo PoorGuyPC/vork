@@ -244,7 +244,9 @@ impl Identities {
             .copied()
             .chain(aliases.iter().map(|a| a.position));
         let Some(first) = matches.next() else {
-            bail!("unknown asset override {key:?}. Inspect the asset and use a source path.");
+            bail!("{}. Inspect the asset and use a source path.",
+                vork_scene::v2::diagnostics::unknown("asset override", key,
+                    self.leaves.iter().map(|leaf| leaf.name(&self.entries))));
         };
         if let Some(second) = matches.next() {
             bail!(

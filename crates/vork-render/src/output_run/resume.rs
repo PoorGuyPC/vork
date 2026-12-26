@@ -56,7 +56,7 @@ pub(super) fn key(inputs: &Inputs, receipt: &Path) -> Result<Option<String>> {
 pub(super) fn prepare(
     run: &Run,
     progress: &mut Progress,
-    mut record: Map<String, Value>,
+    record: &mut Map<String, Value>,
 ) -> Result<()> {
     let Some(key) = &run.prepared_key else {
         return Ok(());
@@ -459,5 +459,5 @@ fn replay(prepared: &Prepared, dest: &Run) -> Result<()> {
         payloads.push((target, temp, digest));
     }
     dest.publish(payloads)?;
-    dest.complete(&serde_json::to_vec(&prepared.record)?)
+    dest.complete(prepared.record.clone(), None)
 }

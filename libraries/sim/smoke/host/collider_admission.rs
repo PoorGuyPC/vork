@@ -833,6 +833,7 @@ pub(super) fn admit(
     names: &[String],
     grid: &Grid,
     fixed: &[bool],
+    moving: &HashSet<String>,
 ) -> Result<Option<u32>> {
     // Both fixed and dynamic face kernels assume each admitted boundary exists
     // throughout the simulation. Triangle budgets cannot certify activation.
@@ -871,6 +872,9 @@ pub(super) fn admit(
             || (edges <= EDGE_LIMIT as usize
                 && 4 * edges + edges * edges.saturating_sub(1) / 2 <= EVENT_LIMIT as usize));
     let proof = || -> Result<u32> {
+        if let Some(name) = moving.iter().min() {
+            anyhow::bail!("cannot certify the motion of imported smoke collider {name:?}");
+        }
         let meshes = geometry
             .into_iter()
             .map(|(name, positions, indices)| read_mesh(scene, name, positions, indices))
@@ -1030,7 +1034,7 @@ mod tests {
         let build_part = |scene: &serde_json::Value| {
             super::super::super::part(
                 "smoke",
-                super::super::super::Source::Document(scene, None, std::path::Path::new(".")),
+                super::super::super::Source::Document(scene, None, std::path::Path::new("."), None),
                 options.as_object().unwrap(),
                 "gas",
             )
@@ -1205,7 +1209,7 @@ mod tests {
         let build_part = |scene: &serde_json::Value| {
             super::super::super::part(
                 "smoke",
-                super::super::super::Source::Document(scene, None, std::path::Path::new(".")),
+                super::super::super::Source::Document(scene, None, std::path::Path::new("."), None),
                 options.as_object().unwrap(),
                 "gas",
             )
@@ -1244,7 +1248,7 @@ mod tests {
             let overlapping = make_mixed([-0.296875, 0.515625, 0.015625]);
             let err = match super::super::super::part(
                 "smoke",
-                super::super::super::Source::Document(&overlapping, None, std::path::Path::new(".")),
+                super::super::super::Source::Document(&overlapping, None, std::path::Path::new("."), None),
                 options.as_object().unwrap(),
                 "gas",
             ) {
@@ -1297,7 +1301,7 @@ mod tests {
             });
             let part = super::super::super::part(
                 "smoke",
-                super::super::super::Source::Document(&scene, None, std::path::Path::new(".")),
+                super::super::super::Source::Document(&scene, None, std::path::Path::new("."), None),
                 options.as_object().unwrap(),
                 "gas",
             )
@@ -1330,7 +1334,7 @@ mod tests {
         });
         let sparse_part = super::super::super::part(
             "smoke",
-            super::super::super::Source::Document(&sparse_scene, None, std::path::Path::new(".")),
+            super::super::super::Source::Document(&sparse_scene, None, std::path::Path::new("."), None),
             sparse_opts.as_object().unwrap(),
             "gas",
         )
@@ -1357,7 +1361,7 @@ mod tests {
         });
         let mixed_part = super::super::super::part(
             "smoke",
-            super::super::super::Source::Document(&mixed_scene, None, std::path::Path::new(".")),
+            super::super::super::Source::Document(&mixed_scene, None, std::path::Path::new("."), None),
             mixed_opts.as_object().unwrap(),
             "gas",
         )

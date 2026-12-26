@@ -859,6 +859,7 @@ pub struct InstalledScene {
     pub(crate) roots: Vec<MeshRoot>,
     pub(crate) transmission_nodes: std::sync::Arc<crate::frame::TransmissionNodes>,
     pub(crate) object_ids: std::sync::Arc<serde_json::Value>,
+    pub(crate) receipt_object_ids: OnceLock<serde_json::PrettyField>,
     pub(crate) camera: usize,
     pub(crate) light_plan: LightPlan,
     pub(crate) pane_suns: Vec<usize>,
@@ -1699,7 +1700,7 @@ impl InstalledScene {
         flatten(&scene.nodes, None, &mut nodes);
         let session_view = scene.nodes.last().filter(|node| node.is_session_view()).map(|_| nodes.len() - 1);
         let propagation=crate::propagation::prepare(r,input,base)?;
-        let buffer_data = buffers::SceneBuffers::decode_admitted(input, base, &options.admitted)?;
+        let mut buffer_data = buffers::SceneBuffers::decode_admitted(input, base, &options.admitted)?;
         let mut animation = animation::Plan::compile_in(input, base, Some(&buffer_data.data), opened)?;
         if options.suppress_camera_cuts { animation.suppress_camera_cuts(); }
         let curve_projection = crate::curves::projection_geometry(input,&nodes,&buffer_data)?;
@@ -1768,6 +1769,7 @@ impl InstalledScene {
         // Only USD lowering depends on the admitted solver bindings. Group
         // image selection, material discovery and draw upload by the document
         // that a placement will actually use.
+        let selections = crate::geometry_reference::imported::selections(input, &nodes);
         let asset_keys: Vec<_> = nodes.iter().enumerate().map(|(id, node)| {
             let NodeKind::Asset { file, .. } = &node.node.kind else { return None; };
             if crate::splats::is_file(file) { return None; }
@@ -1827,6 +1829,15 @@ impl InstalledScene {
             let (loaded, selected) = &decoded_assets[asset_key];
             let ((doc,buffers,images),_)=&**loaded;
             let doc=doc.as_deref().unwrap();
+            if let Some(parts) = selections.get(&node_id) {
+                let identities = import::identity::nodes(doc, false)?;
+                for (address, selector) in parts {
+                    let part = identities.resolve(selector).and_then(|child|
+                        crate::geometry_reference::imported::Part::read(node_id, child, doc, buffers))
+                        .with_context(|| format!("geometry reference {address:?}"))?;
+                    buffer_data.parts.insert(address.clone(), part);
+                }
+            }
             if !scene_inputs {continue;}
             let bindings=MaterialBindings::compile(input,&node.node,Some(doc), stages)?;
             let reachable=imported_material_slots(doc, selected, &bindings.source.node_slots);
@@ -2123,8 +2134,11 @@ impl InstalledScene {
                     && !crate::plan::EffectPlan::implicit_geometry(input)),
                 native_triangle_closest: false,
                 native_curve_closest: false,
+                native_point_closest: false,
+                closest_visibility_filter: false,
                 native_triangle_shadow: false,
                 split_shadow: false,
+                mixed_shadow: false,
                 native_curve_shadow: false,
                 opaque_procedural_closest: false,
                 opaque_procedural_shadow: false,
@@ -3597,7 +3611,8 @@ impl InstalledScene {
         slang.no_gltf_tint = !crate::proofs::Group::Response.disabled() && materials.iter().all(|material|!material.gltf_tint());
         slang.native_curves = draws.iter().any(|draw|draw.curves.is_some());
         slang.triangle_flight &= !slang.native_curves;
-        slang.procedural_hits = slang.native_curves || draws.iter().any(|draw|draw.procedural_points.is_some());
+        let procedural_points = draws.iter().any(|draw| draw.procedural_points.is_some());
+        slang.procedural_hits = slang.native_curves || procedural_points;
         for draw in &draws {
             let Some(points) = &draw.procedural_points else { continue };
             if !materials[draw.material].solid_transmission() { continue; }
@@ -3616,8 +3631,14 @@ impl InstalledScene {
         let response = materials::installed_features(&installed_materials);
         let has_subsurface = response & materials::FEATURE_SUBSURFACE != 0;
         let scattering_fits = environment::Environment::scattering_volume(r, scene_inputs, &installed_materials);
-        let can_use_base = !dispersion_only && !crate::proofs::Group::Response.disabled()
-            && slang.triangle_flight && !slang.procedural_hits;
+        // An uncalibrated camera can require control passes without adding
+        // implicit hits. Keep the traversal policy independent of the Metal
+        // surface response proof on devices with software ray queries.
+        let triangle_surfaces = slang.triangle_flight || (cfg!(target_os = "macos")
+            && effects.path && !crate::plan::EffectPlan::implicit_geometry(input));
+        let base_response = !dispersion_only && !crate::proofs::Group::Response.disabled()
+            && triangle_surfaces;
+        let can_use_base = base_response && !slang.procedural_hits;
         let layers = materials::FEATURE_COAT | materials::FEATURE_FUZZ
             | materials::FEATURE_SUBSURFACE | materials::FEATURE_TRANSMISSION;
         slang.surface_response = if crate::proofs::Group::Stages.disabled() || response & materials::FEATURE_FILM != 0 {
@@ -3627,12 +3648,27 @@ impl InstalledScene {
         } else {
             SurfaceResponse::NoFilm
         };
-        // Retain the same proof per material before response keys widen. Later
-        // restrictions on triangle flight apply to traversal, not this proof.
-        let base_materials = (cfg!(target_os="macos") && can_use_base
+        // Curve geometry alone does not require a layered closure. Split
+        // its buckets only with hardware ray tracing (Apple GPU family 9+).
+        // On software traversal, ray cost dominates and enabling the split
+        // regressed warm frame time on M2 Pro.
+        #[cfg(target_os = "macos")]
+        let split_curves = slang.native_curves && !procedural_points && {
+            use objc2_metal::{MTLDevice, MTLGPUFamily};
+            // SAFETY: only query the device while the HAL guard is held.
+            unsafe { r.device.as_hal::<wgpu::hal::api::Metal>() }
+                .is_some_and(|hal| hal.raw_device().supportsFamily(MTLGPUFamily::Apple9))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let split_curves = false;
+        // Retain the proof before response keys widen. Base omits the
+        // strand transfer decoder even when a hair program shares a bucket.
+        let base_materials = (cfg!(target_os="macos") && base_response
+            && (!slang.procedural_hits || split_curves)
             && slang.surface_response == SurfaceResponse::NoFilm && slang.propagation.is_none())
             .then(|| installed_materials.iter().map(|m|
-                materials::installed_features(std::slice::from_ref(m)) & layers == 0
+                !m.hair && !m.physical_hair
+                    && materials::installed_features(std::slice::from_ref(m)) & layers == 0
             ).collect::<Vec<_>>());
         if crate::proofs::Group::Response.disabled() {
             use crate::forward_variant::*;
@@ -4880,6 +4916,7 @@ impl InstalledScene {
             &nodes,
             &compute_nodes,
             &reference_names,
+            &buffer_data.parts.values().map(|p| (p.owner, p.child)).collect(),
             &materials,
             &mut draws,
             &mut objects,
@@ -5662,14 +5699,20 @@ impl InstalledScene {
         if has_single_sided_solid && slang.closest_filter_programs.is_empty() && r.adapter_info.backend != wgpu::Backend::Metal {
             slang.native_triangle_closest = false;
         }
+        // Field roots share coverage with geometry. Keep them on the query
+        // path so authored filters stay out of the closest-hit engine.
         if r.adapter_info.backend == wgpu::Backend::Metal
-            && slang.native_curves && !has_points && !has_media_boundary
-            && !queues.fields && !queues.authored_queries && !crate::catcher::has_catchers(input)
-            && !crate::proofs::Group::Coverage.disabled() && medium.is_none()
-            && all_curves_full && slang.closest_filter_programs.is_empty()
+            && !queues.fields && !queues.authored_queries && !crate::proofs::Group::Coverage.disabled()
         {
             slang.native_triangle_closest = true;
-            slang.native_curve_closest = true;
+            slang.native_curve_closest = slang.native_curves;
+            slang.native_point_closest = has_points;
+            slang.closest_visibility_filter = has_media_boundary || crate::catcher::has_catchers(input);
+            if has_points || slang.closest_visibility_filter {
+                // Bounds need a custom intersection. The catcher pass and medium
+                // boundary rejection also inspect otherwise opaque candidates.
+                slang.closest_filter_programs.insert(0);
+            }
         }
         let pure_shadow_base = !crate::proofs::Group::Coverage.disabled()
             && !has_points && !has_media_boundary && !queues.fields && !queues.authored_queries
@@ -5682,6 +5725,16 @@ impl InstalledScene {
         {
             slang.native_triangle_shadow = true;
             slang.native_curve_shadow = true;
+        } else if pure_shadow_base && !slang.spectral && !slang.procedural_hits {
+            // Let opaque hits terminate in hardware. Keep authored coverage off
+            // the first traversal, but resolve cheap blockers inline to avoid
+            // tracing through the same transparent triangles twice.
+            let authored_filter = draws.iter().any(|d| {
+                let m = &materials[d.material];
+                !m.opaque_blocker && m.program != 0 && m.closest_coverage == materials::ClosestCoverage::Filtered
+            });
+            slang.split_shadow = authored_filter;
+            slang.mixed_shadow = !authored_filter;
         } else if pure_shadow_base && r.adapter_info.backend != wgpu::Backend::Metal
             && (!slang.procedural_hits || all_curves_opaque)
         {
@@ -6344,6 +6397,7 @@ impl InstalledScene {
             roots,
             transmission_nodes: std::sync::Arc::new(transmission_nodes),
             object_ids: std::sync::Arc::new(serde_json::Value::Array(object_ids)),
+            receipt_object_ids: OnceLock::new(),
             camera,
             light_plan,
             pane_suns,
@@ -6912,6 +6966,7 @@ fn group_draws(
     nodes: &[EvalNode],
     compute_nodes: &std::collections::HashSet<usize>,
     reference_nodes: &std::collections::BTreeSet<String>,
+    reference_parts: &std::collections::BTreeSet<(usize, usize)>,
     materials: &[Material],
     draws: &mut Vec<Draw>,
     objects: &mut Vec<Object>,
@@ -6936,7 +6991,10 @@ fn group_draws(
         // draw's object slot. Keep that node at the head of its own batch.
         let private_node = (compute_nodes.contains(&node_index)
             || reference_nodes.contains(&node.node.name)).then_some(node_index);
-        let group = if transparent_instancing || (!materials[draw.material].transparent) {
+        // A batch keeps only its leader's source identity. Keep every selected
+        // primitive separate, even when a sibling uses the same mesh and material.
+        let group = if !reference_parts.contains(&(node_index, draw.gltf_node.0))
+            && (transparent_instancing || !materials[draw.material].transparent) {
             let key = (
                 (
                     draw.vertices.clone(),

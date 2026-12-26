@@ -22,7 +22,7 @@ impl PictureTiming {
 pub(crate) struct Publication {
     pub(super) sidecars: Vec<PathBuf>,
     exposures: Vec<Value>,
-    metadata: Vec<(PathBuf, Vec<u8>)>,
+    metadata: Vec<(PathBuf, Value)>,
 }
 
 impl Publication {
@@ -83,20 +83,27 @@ impl Publication {
         }
         let dest = crate::output_run::sidecar(path, "meta.json", chunk);
         if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
-        self.metadata.push((dest.clone(), serde_json::value_to_vec_pretty(&meta)?));
+        self.metadata.push((dest.clone(), meta));
         self.sidecars.push(dest);
         Ok(())
     }
 
     pub(crate) fn finish(self, report: &mut Value, interrupted: bool, warnings: &crate::warnings::Collector,
-        out: &[PathBuf], chunk: Option<&RangeInclusive<u32>>, run: Option<&crate::output_run::OutputRun>) -> Result<()> {
+        out: &[PathBuf], chunk: Option<&RangeInclusive<u32>>, run: Option<&crate::output_run::OutputRun>, scene: Option<&InstalledScene>) -> Result<()> {
         report["interrupted"] = interrupted.into();
         report["warnings"] = serde_json::to_value(warnings.snapshot())?;
         report["sidecars"] = serde_json::to_value(self.sidecars)?;
         report["exposure"] = self.exposures.into();
         if let Some(run) = run {
             write_picture_timings(run, out, chunk, report)?;
-            run.complete(&self.metadata)?;
+            let ids = scene.map(|scene| -> Result<_> {
+                let cache = &scene.receipt_object_ids;
+                if cache.get().is_none() {
+                    let _ = cache.set(serde_json::PrettyField::new(&scene.object_ids)?);
+                }
+                Ok((scene.object_ids.as_ref(), cache.get().unwrap()))
+            }).transpose()?;
+            run.complete_records(self.metadata, ids)?;
         }
         #[cfg(feature = "frame-profile")]
         crate::frame_profile::report(report);

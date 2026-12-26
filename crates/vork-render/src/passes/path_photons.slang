@@ -7,7 +7,13 @@ static const uint photon_ids=REG_PHOTON_IDS, photon_buckets=REG_PHOTON_BUCKETS;
 static const uint photon_bitmap_words=photon_buckets/32u;
 static const uint photon_header_words=REG_PHOTON_META_WORDS+photon_bitmap_words;
 
+// The light template starts at its own plane. Eye queues mix planes,
+// so camera wavelength selection and both gathers select from the slot.
+static uint photon_eye_plane = 0u;
+uint photon_map_index() { return path_settings.boundaries.z + photon_eye_plane; }
+uint photon_light_sample() { return photon_pass_first_sample() + path_settings.boundaries.z; }
 uint photon_pass_index() {
+    if (path_settings.authored_flight.w > 1u) return uint(frame.temporal.x) + photon_map_index();
     return uint(floor(frame.temporal.x/max(1.,float(photon_interval()))));
 }
 // Each pass jitters a shared set of wavelength strata with one Cranley-Patterson
@@ -33,7 +39,7 @@ bool photon_spectral_bundled(uint slot) {
 uint photon_base() {
     // Native Metal does not expose StructuredBuffer.GetDimensions; path.rs passes
     // the exact blocker+photon word extent in authored_flight.z (mutually exclusive with propagation).
-    return path_settings.authored_flight.z-2u*photon_buckets-REG_PHOTON_RECORD_WORDS*photon_count();
+    return path_settings.authored_flight.z-photon_map_index()*path_settings.authored_flight.x-2u*photon_buckets-REG_PHOTON_RECORD_WORDS*photon_count();
 }
 uint photon_meta() { return photon_base()-photon_header_words; }
 uint photon_bitmap() { return photon_base()-photon_bitmap_words; }
@@ -267,6 +273,13 @@ float photon_aabb_surface(float3 lo, float3 hi) {
 }
 void photon_build_casters() {
     let table=photon_caster_table();
+    // Map zero carries the pilot across groups. Seed each additional map
+    // from that same completed pilot before folding or rebuilding its table.
+    if (photon_map_index() != 0u) {
+        let source = table + photon_map_index()*path_settings.authored_flight.x;
+        for (uint word=0u; word<REG_PHOTON_CASTER_TABLE_WORDS; ++word)
+            path_blockers[table+word] = path_blockers[source+word];
+    }
     let pass_idx=photon_pass_index();
     // Locate primary sun direction (if any) for exact projected-area folding.
     bool has_sun=false;
@@ -663,7 +676,7 @@ void photon_finalize(uint id,uint dispatch_width) {
     let meta=photon_meta();
     let fb=photon_fb();
     let count=photon_count();
-    let pass_index=photon_pass_first_sample();
+    let pass_index=photon_light_sample();
     let collect_fb=photon_pass_index()==0u;
     let seed=exposure_seed();
     let ortho=frame.flags.x>.5;
@@ -1120,11 +1133,12 @@ bool photon_gather(uint slot,uint object,float3 position,float3 normal,float3 sm
 }
 void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
     if ((path_settings.limits.w & (PATH_REFRACTIVE_CAUSTICS | PATH_REFLECTIVE_CAUSTICS)) == 0u) return;
-    let meta = photon_meta();
-    if (path_blockers[meta] == 0u) return;
     bool exit_surface = path_settings.propagation.z == PATH_MARKER_WALK_EXIT_PHOTON_GATHER;
     let slots = exit_surface ? PathColumn.CameraBoundarySlots : PathColumn.SurfaceSlots;
     let slot = path_pixels[column_address(slots, dispatch_id.x)];
+    if (path_settings.authored_flight.w > 1u) photon_eye_plane = sample_plane(slot);
+    let meta = photon_meta();
+    if (path_blockers[meta] == 0u) return;
     let object = path_pixels[column_address(PathColumn.HitObject, slot)];
     if (!photon_has_deposits_for(object)) return;
     uint material = material_record(object);
@@ -1393,7 +1407,7 @@ bool photon_source(uint id,out float3 origin,out float3 direction,out float3 pow
     let pass_idx=photon_pass_index();
     let total_passes=max(1u,uint(ceil(frame.temporal.y/max(1.,float(photon_interval())))));
     let base_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u);
-    uint pass_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u ^ pixel_hash(photon_pass_first_sample()+17u));
+    uint pass_seed=pixel_hash(exposure_seed() ^ 0xa4b73291u ^ pixel_hash(photon_light_sample()+17u));
     uint rng=pixel_hash(source_id ^ pass_seed);
     let lamps=uint(frame_light_count(frame));
     let aperture=frame.photon_aperture;

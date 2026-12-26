@@ -314,7 +314,7 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
     for record in records {
         let library = record.library.as_str();
         let label = format!("solver {} ({library})", solver_name(record));
-        let part = vork_std::sim::regenerate(record, scene, &words, base)
+        let part = vork_std::sim::regenerate_with_parts(record, scene, &words, base, Some(crate::simulation_parts))
             .map_err(|error| refusal(library, format!("{label}: its record no longer builds: {error:#}")))?;
         if let Some((buffer, budget)) = &part.collider_column_budget {
             collider_column_budgets.insert(buffer.clone(), *budget);

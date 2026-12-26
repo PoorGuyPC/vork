@@ -284,3 +284,33 @@ fn node_bound_collider_rejects_translation_and_honors_node_transform() {
         "{check_err}"
     );
 }
+
+#[test]
+fn imported_colliders_use_placed_triangles_and_authored_handles() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/assets/B-blocking.glb");
+    // Two imported boxes are 0.8 wide, centred at x = -3 and -1 before placement.
+    let scene = json!({
+        "buffers":{"offset":{"type":"vec3","data":[[4,0,0]]}},
+        "nodes":[{"type":"node","instances":{"attributes":{"TRANSLATION":"offset"}},
+            "children":[{"type":"asset","name":"set","file":file}]}]
+    });
+    let colliders = json!([
+        {"node":"set/#1","shape":{"type":"triangle_mesh"}},
+        {"node":"set/box-2","shape":{"type":"triangle_mesh"}}
+    ]);
+    let check = |width: f64| {
+        build(
+            scene.clone(),
+            json!([{"geometry":"box","translation":[2,0.75,-3],
+                "shape":{"type":"box","size":[width,1,1]}}]),
+            colliders.clone(),
+        )
+    };
+    let warning = check(1.7);
+    for handle in ["set/#1", "set/box-2"] {
+        assert!(warning.contains(&format!("{handle:?} by 250.000 mm")), "{warning}");
+    }
+    let touching = check(1.2);
+    assert!(touching.is_empty(), "{touching}");
+}

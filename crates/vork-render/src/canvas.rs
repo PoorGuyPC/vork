@@ -5833,7 +5833,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     if !interrupted && let Some(export) = &opened.files.export {
         export.verify_pinned().map_err(|error| crate::failure::scene(error.into()))?;
     }
-    publication.finish(&mut report, interrupted, warnings, &out, chunk.as_ref(), output_run.as_ref())?;
+    publication.finish(&mut report, interrupted, warnings, &out, chunk.as_ref(), output_run.as_ref(), None)?;
     Ok(RenderedShot::canvas(report, install_reused, encoders, renderer, Kept { scene, base, call, document, target,
         admission_warnings, document_warnings, target_warnings, image_warnings }))
 }

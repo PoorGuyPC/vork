@@ -60,11 +60,9 @@ fn post_build_validate(
 ) -> Result<()> {
     use anyhow::Context;
     use vork_scene::v2::NodeKind;
-    let mut nodes = std::collections::BTreeSet::new();
+    let mut nodes = std::collections::BTreeMap::new();
     scene.visit_space_nodes(|node, _| {
-        if matches!(node.kind, NodeKind::Mesh { .. }) {
-            nodes.insert(node.name.as_str());
-        }
+        nodes.insert(node.name.as_str(), &node.kind);
     });
     for record in scene.simulation.iter().flat_map(|sim| &sim.solvers) {
         if record.library != "sim/rigid" {
@@ -74,7 +72,15 @@ fn post_build_validate(
             .into_iter().flatten()
         {
             let name = collider["node"].as_str().context("bind each collider to a mesh node")?;
-            ensure!(nodes.contains(name), "collider node {name:?}: name a mesh node");
+            // Imported children are resolved during expansion and are absent
+            // from the authored node list retained in the response.
+            let mesh = match nodes.get(name) {
+                Some(kind) => matches!(kind, NodeKind::Mesh { .. }),
+                None => vork_scene::v2::asset_selector(name, |owner| {
+                    matches!(nodes.get(owner), Some(NodeKind::Asset { .. }))
+                }).is_some_and(|(_, part)| !part.is_empty()),
+            };
+            ensure!(mesh, "collider node {name:?}: name a mesh node or asset/part");
         }
     }
     if let Some(pieces) = response["result"]["added"]["pieces"].as_array()

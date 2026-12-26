@@ -56,6 +56,43 @@ pub fn to_writer_ordered<W: Write, T: ?Sized + Serialize>(writer: W, value: &T) 
     serde_json::to_writer(AsciiJson(writer), value)
 }
 
+/// A sorted ASCII value formatted at depth one for reuse in pretty objects.
+pub struct PrettyField(Box<value::RawValue>);
+
+impl PrettyField {
+    pub fn new(value: &Value) -> Result<Self> {
+        use serde_json::ser::{Formatter, PrettyFormatter};
+        // Start one level down so the formatter supplies exactly the same
+        // indentation as when serializing this value inside the parent map.
+        let mut formatter = PrettyFormatter::new();
+        formatter.begin_object(&mut io::sink()).expect("sink writes cannot fail");
+        let mut bytes = Vec::new();
+        SortedValue(value).serialize(&mut Serializer::with_formatter(AsciiJson(&mut bytes), formatter))?;
+        value::RawValue::from_string(String::from_utf8(bytes).expect("JSON output is ASCII")).map(Self)
+    }
+
+    pub fn in_object(&self, key: &str, fields: &Map<String, Value>) -> Result<Vec<u8>> {
+        enum Field<'a> {
+            Cached(&'a value::RawValue),
+            Other(SortedValue<'a>),
+        }
+        impl Serialize for Field<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+                match self {
+                    Self::Cached(raw) => raw.serialize(serializer),
+                    Self::Other(value) => value.serialize(serializer),
+                }
+            }
+        }
+        let mut sorted: std::collections::BTreeMap<_, _> = fields.iter()
+            .map(|(name, value)| (name.as_str(), Field::Other(SortedValue(value)))).collect();
+        sorted.insert(key, Field::Cached(&self.0));
+        let mut bytes = Vec::with_capacity(self.0.get().len() + 128);
+        serde_json::to_writer_pretty(AsciiJson(&mut bytes), &sorted)?;
+        Ok(bytes)
+    }
+}
+
 pub fn value_to_vec_pretty(value: &Value) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(128);
     serde_json::to_writer_pretty(AsciiJson(&mut bytes), &SortedValue(value))?;
@@ -331,6 +368,18 @@ mod tests {
         ] {
             assert!(bytes.is_ascii());
             assert_eq!(from_slice::<Value>(&bytes).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn cached_field_matches_full_pretty_object() {
+        for ids in [json!([]), json!([{"z": ["🦊", "a\nb"], "a": 1}, {"id": 42}])] {
+            let cached = PrettyField::new(&ids).unwrap();
+            for mut record in [json!({}), json!({"z": 1, "a": {"é": 2}})] {
+                let bytes = cached.in_object("object_ids", record.as_object().unwrap()).unwrap();
+                record["object_ids"] = ids.clone();
+                assert_eq!(bytes, value_to_vec_pretty(&record).unwrap());
+            }
         }
     }
 

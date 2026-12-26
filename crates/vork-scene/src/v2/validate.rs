@@ -669,6 +669,19 @@ impl Scene {
                     validate_openpbr_value(p, value)
                         .map_err(|issue| anyhow::anyhow!("material {name}: {issue}"))?;
                 }
+                let validate_geometry = |address: &str| -> Result<()> {
+                    if let Some(target) = nodes_by_name.get(address) {
+                        ensure!(matches!(target.kind, NodeKind::Mesh { .. }),
+                            "material {name}: input {key}: geometry reference {address:?} requires a mesh or asset/part");
+                    } else {
+                        let selected = super::asset_selector(address, |owner| nodes_by_name.get(owner)
+                            .is_some_and(|n| matches!(n.kind, NodeKind::Asset { .. })));
+                        ensure!(selected.is_some_and(|(_, part)| !part.is_empty()),
+                            "material {name}: input {key}: {}",
+                            diagnostics::unknown("mesh node", address, nodes_by_name.names.keys().copied()));
+                    }
+                    Ok(())
+                };
                 match value {
                     Input::Buffer(binding) => {
                         ensure!(!key.is_empty() && key.bytes().enumerate().all(|(i, b)|
@@ -680,8 +693,7 @@ impl Scene {
                     Input::Geometry(GeometryBinding {geometry}) => {
                         ensure!(self.programs.get(&m.program).is_some_and(|program|program.is_compute()),
                             "material {name}: input {key}: Geometry requires a compute program; bind the collider on the geometry producer");
-                        let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.names.keys().copied())))?;
-                        ensure!(matches!(target.kind,NodeKind::Mesh {..}),"material {name}: input {key}: geometry reference {geometry:?} requires a native mesh; use a named triangle collision proxy");
+                        validate_geometry(geometry)?;
                     },
                     Input::Geometries(GeometryArrayBinding {geometries}) => {
                         ensure!(!key.is_empty() && key.bytes().enumerate().all(|(i, b)|
@@ -690,8 +702,7 @@ impl Scene {
                         ensure!(self.programs.get(&m.program).is_some_and(|program|program.is_compute()),
                             "material {name}: input {key}: Geometries requires a compute program; bind the collider on the geometry producer");
                         for geometry in geometries {
-                            let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.names.keys().copied())))?;
-                            ensure!(matches!(target.kind,NodeKind::Mesh {..}),"material {name}: input {key}: geometry reference {geometry:?} requires a native mesh; use a named triangle collision proxy");
+                            validate_geometry(geometry)?;
                         }
                     },
                     Input::Grid(GridBinding { grid }) => ensure!(

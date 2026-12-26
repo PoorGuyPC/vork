@@ -1082,6 +1082,11 @@ mod tests {
             if path && !crate::proofs::Group::Coverage.disabled() {
                 assert_eq!(installed.pipelines.shader.native_triangle_closest(), crate::plan::EffectPlan::hardware_metal_rt(&r),
                     "uncalibrated cameras need control passes but add no geometric primitives");
+                #[cfg(target_os = "macos")]
+                if !crate::proofs::Group::Response.disabled() && !crate::proofs::Group::Stages.disabled() {
+                    assert!(installed.pipelines.shader.surface_response() == crate::slang_forward::SurfaceResponse::Base,
+                        "camera controls alone must not require layered surface shading");
+                }
             }
             let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             slot.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;

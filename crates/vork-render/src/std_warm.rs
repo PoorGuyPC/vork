@@ -752,9 +752,9 @@ mod tests {
         renderer.compiler = renderer.compiler.with_known(pipelines::Known::load(root.path().join("keys"), false));
         warm_startup_views(&renderer, pipelines::VariantCompile::Fallback)?;
         renderer.compiler.settle()?;
-        if let Some(snapshot) = renderer.compiler.known_snapshot() {
-            assert!(renderer.compiler.save_known(snapshot)?);
-        }
+        // Background saves can change the dirty flag without changing the
+        // recipes. Compare coverage independently of publication timing.
+        let warmed = renderer.compiler.recorded_recipes();
         for name in [v2::DEFAULT_PROFILE, "std/previs"] {
             let mut scene = starter_scene(&v2::Profile::load(name)?)?;
             resolve_for_setup(&renderer, &mut scene.render.settings)?;
@@ -765,7 +765,9 @@ mod tests {
             let mut frame = installed.create_frame_slot(&renderer, Default::default())?;
             installed.render_frame_readback(&renderer, &mut frame, 0., readback)?;
             renderer.compiler.settle()?;
-            assert!(renderer.compiler.known_snapshot().is_none(), "{name} required additional pipeline keys");
+            let rendered = renderer.compiler.recorded_recipes();
+            assert!(rendered.is_subset(&warmed), "{name} required additional pipeline keys: {:?}",
+                rendered.difference(&warmed).collect::<Vec<_>>());
         }
         Ok(())
     }

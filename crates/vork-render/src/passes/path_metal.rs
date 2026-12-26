@@ -94,7 +94,9 @@ pub(crate) fn filtered_caller(source: &str, evaluator: &str, (textures,samplers)
     let (filter_prefix, rest) = evaluator.split_once("[[kernel]] void path_coverage(").context("missing coverage entry")?;
     let (filter_signature, filter_body) = rest.split_once(")\n{").context("missing coverage body")?;
     let mut signature = signature.to_owned();
-    let mut fields = String::from("float2 pixel; float wavelength;\n");
+    let mut fields = String::from("float2 pixel; float wavelength;\n#ifdef VORK_CLOSEST_VISIBILITY\nuint visibility;\n#endif\n");
+    fields.push_str("#ifdef VORK_FILTERED_POINTS\nuint3 identity;\n#endif\n");
+
     let mut setup = String::from("VorkTraversal traversal; traversal.table=table;\n");
     let mut filter_setup = String::new();
     for parameter in parameters(filter_signature) {
@@ -147,7 +149,7 @@ pub(crate) fn filtered_caller(source: &str, evaluator: &str, (textures,samplers)
     }).collect::<Vec<_>>().join("\n");
     let wrapper = include_str!("closest_candidate.metal");
     let prefix = with_assembly_prefix(&prefix, &includes);
-    Ok(format!("{prefix}[[kernel]] void path_raygen({signature})\n{{\n{setup}{body}\nnamespace vork_coverage {{\n{filter}\n{wrapper}\n{filter_setup}[&]() {{ {filter_body} }}();\nreturn words[0]!=0;\n}}\n}}"))
+    Ok(format!("{prefix}[[kernel]] void path_raygen({signature})\n{{\n{setup}{body}\nnamespace vork_coverage {{\n{filter}\n{}\n{filter_setup}[&]() {{ {filter_body} }}();\nif(result) *result=as_type<float>(words[1]);\nreturn words[0]!=0;\n}}\n{wrapper}\n}}",include_str!("closest_evaluator.metal")))
 }
 
 pub(crate) fn material(source:&str,name:&str) -> Result<String> {

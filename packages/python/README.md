@@ -27,6 +27,10 @@ scene: Scene = {'version': 2, **shape,
 write_scene(scene, 'block.json')  # block.json + its immutable buffer sidecar
 ```
 
+A simulation input can read a named mesh inside a GLB. For an asset named
+`plane`, bind `{"geometry": "plane/wing"}` to sample the child named `wing`.
+Use the address from `vork ask`. The binding is read-only.
+
 `write_scene(scene, path, base_dir=None)` mirrors the TypeScript `writeScene`: resource paths
 resolve against `base_dir` (default the working directory) and are written relative to the
 scene; inline buffers of 4 KiB or more (std shapes, bulky mesh data) go to one

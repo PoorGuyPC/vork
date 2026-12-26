@@ -277,6 +277,20 @@ fn checked_import_identity_parity() -> Result<()> {
 
 #[test]
 fn checked_import_probe_parity() -> Result<()> {
+    // Other tests prewarm the process-wide stdlib cache. A .slang-module
+    // appearing between identity and reflection invalidates the checked
+    // session even with a private worker. Keep both probes on source imports.
+    const CHILD: &str = "VORK_TEST_SOURCE_PROBE_PARITY";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("VORK_DISABLE_SLANG_STDLIB_CACHE", "1")
+            .status()?;
+        ensure!(status.success(), "source probe parity failed: {status}");
+        return Ok(());
+    }
+
     filesystem::isolate_worker(|| {
         let compiler = Compiler::discover();
         let abi = Abi::openpbr(0);

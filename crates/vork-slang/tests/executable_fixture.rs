@@ -31,6 +31,7 @@ fn executable_fixtures_survive_concurrent_forks() {
     let root = std::env::temp_dir().join(format!("vork-script-forks-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let path = root.join("script");
+    let copy = root.join("copy");
     let script = format!("#!/bin/sh\nexit 0\n#{}\n", "x".repeat(1024 * 1024));
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -52,6 +53,8 @@ fn executable_fixtures_survive_concurrent_forks() {
         for _ in 0..128 {
             test_support::write_executable(&path, &script).unwrap();
             assert!(Command::new(&path).status().unwrap().success());
+            test_support::copy_executable(&path, &copy).unwrap();
+            assert!(Command::new(&copy).status().unwrap().success());
         }
     });
     fs::remove_dir_all(root).unwrap();

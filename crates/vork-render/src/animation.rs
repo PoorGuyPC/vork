@@ -642,6 +642,20 @@ impl Asset {
         self.nodes[node].3
     }
 
+    /// Imported pose channels that can move the mesh or its joint palette.
+    pub(crate) fn mesh_dependencies(&self, node: usize, skin: Option<usize>) -> std::collections::BTreeSet<usize> {
+        let mut indices = std::collections::BTreeSet::new();
+        let joints = skin.into_iter().flat_map(|s| self.skins[s].iter().map(|&(joint, _)| joint));
+        for start in std::iter::once(node).chain(joints) {
+            let mut next = Some(start);
+            while let Some(i) = next {
+                if !indices.insert(i) { break; }
+                next = self.nodes[i].0;
+            }
+        }
+        indices
+    }
+
     pub fn rest_pose(&self) -> &Pose {
         self.bind_pose.as_deref().expect("installed bind pose")
     }

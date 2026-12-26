@@ -17,6 +17,8 @@ fn collider_translation_uses_the_subtree_placement_frame() -> Result<()> {
     let worlds = [nodes[0].world, nodes[1].world];
     let sampled = values::SampledNodes::new(&nodes, &[None, None]);
     let reference = crate::geometry_reference::Reference {
+        imported: None,
+        name: "source".into(),
         object: 0,
         root: install::MeshRoot {
             node: 0,

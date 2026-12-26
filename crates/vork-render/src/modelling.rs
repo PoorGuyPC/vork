@@ -124,7 +124,7 @@ fn load<'a>(scene: &Scene, name: &str, base: &Path, budget: &'a Budget) -> Resul
     }
     Ok(Operand {
         identity: identity.finalize(),
-        buffers: buffers::SceneBuffers {
+        buffers: buffers::SceneBuffers { parts: Default::default(),
             data,
             grids: BTreeMap::new(),
         },

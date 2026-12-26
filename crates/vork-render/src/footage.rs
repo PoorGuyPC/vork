@@ -1019,6 +1019,10 @@ impl Video {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../test_support.rs"]
+mod test_support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,7 +1084,7 @@ mod tests {
         std::os::unix::fs::symlink(tool("ffprobe")?, dir.path().join("ffprobe"))?;
         // Exercise a source installation without the packaged tools.
         let executable = dir.path().join("reader-test");
-        std::fs::copy(std::env::current_exe()?, &executable)?;
+        super::test_support::copy_executable(std::env::current_exe()?, &executable)?;
         ensure!(Command::new(executable).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, dir.path()).env("PATH", dir.path()).env("VORK_TEST_RESTORE_FFMPEG", tool("ffmpeg")?).status()?.success(), "open without ffmpeg");
         Ok(())

@@ -148,7 +148,15 @@ Native triangle morphs and skinning evaluate before these reads: simulation
 initialization samples t0, and each tick samples its left endpoint, including replay.
 Each object's input preserves authored vertex rows, including unreferenced rows.
 
-Geometry inputs bind {geometry: mesh-node-name}. For an input named body, geometry_POSITION_load(inputs.body,i)
+Geometry inputs bind a native mesh name or a GLB child address, for example
+{geometry: "fox/fox"} in examples/fox-trail.json. Use the placement name and
+the mesh node name from vork ask. For duplicate names use the source number
+(e.g. "model/#7"). The same addresses work in a geometries array.
+Each primitive contributes its vertices and triangles in file order.
+The example samples the walking fox’s tail tip and writes the trail to a separate
+point buffer. Reading a part leaves its rendered animation intact.
+Open surfaces work for triangle reads. Solvers that need a closed volume still
+require a closed mesh. For an input named body, geometry_POSITION_load(inputs.body,i)
 and geometry_NORMAL_load(inputs.body,i) read its local vertices;
 geometry_to_world(inputs.body,p) applies its sampled placement.
 geometry_vertex_count(inputs.body), geometry_triangle_count(inputs.body), and
@@ -161,9 +169,8 @@ nodes, parents, tracks and rows, so camera, light and material edits reuse them;
 a displaced or rigged collider, one a clip moves, or one under an unnamed or
 repeated-name parent keeps checkpoints on the GPU and a new process replays from
 t0; name the parents to keep them on disk. References are read-only and cannot form
-cycles. Use one separately named native triangle object per collider instance;
-imported, subdivided and compute-produced collider streams report their supported
-proxy alternative. Static trace() queries retain their separate snapshot contract.
+cycles. Use a separately named placement for each collider instance. Use a triangle
+proxy for subdivided or compute-produced geometry and for displaced GLB parts. Static trace() queries retain their separate snapshot contract.
 
 Binding counts and grid dimensions are runtime values and cannot be used as constant expressions.
 Every compute binding also has previous_<binding>_load(index) and _count, with its

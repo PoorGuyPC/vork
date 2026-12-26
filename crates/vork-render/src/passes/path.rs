@@ -1508,7 +1508,19 @@ fn visit_engine_batches(
         empty.closest_active_slots = Some(Default::default());
         empty.shadow_active_slots = Some(Default::default());
         visit_surface(&empty, &mut [(crate::slang_forward::CLOSEST_STAGE, false), (crate::slang_forward::SHADOW_STAGE, false)])?;
-        if backend != wgpu::Backend::Metal {
+        // Metal specializes the query flags in both shadow stages. Vulkan
+        // selects mixed traversal at dispatch, but still specializes split.
+        if backend == wgpu::Backend::Metal {
+            let mut mixed = scene.clone();
+            mixed.mixed_shadow = true;
+            visit_surface(&mixed, &mut [
+                (crate::slang_forward::SHADOW_STAGE, false),
+                (crate::slang_forward::SHADOW_SHADING_STAGE, false),
+            ])?;
+            mixed.shadow_active_slots = Some(Default::default());
+            visit_surface(&mixed, &mut [(crate::slang_forward::SHADOW_STAGE, false)])?;
+        }
+        {
             let mut split = scene.clone();
             split.split_shadow = true;
             visit_surface(&split, &mut [
@@ -1541,10 +1553,21 @@ fn visit_engine_batches(
         visit_surface(&proc, &mut [(crate::slang_forward::CLOSEST_STAGE, false), (crate::slang_forward::SHADOW_STAGE, false)])?;
     }
     if backend == wgpu::Backend::Metal {
-        let mut triangle = scene.clone();
-        triangle.native_triangle_closest = true;
-        triangle.closest_filter_programs.insert(0);
-        visit_surface(&triangle, &mut [(2, false)])?;
+        // A procedural bound always needs the table. Curves also have
+        // an unfiltered variant when all spans are opaque.
+        for curves in [false, true] {
+            for points in [false, true] {
+                let mut filtered = scene.clone();
+                filtered.native_triangle_closest = true;
+                filtered.native_curve_closest = curves;
+                filtered.native_point_closest = points;
+                filtered.closest_filter_programs.insert(0);
+                for visibility in [false, true] {
+                    filtered.closest_visibility_filter = visibility;
+                    visit_surface(&filtered, &mut [(crate::slang_forward::CLOSEST_STAGE, false)])?;
+                }
+            }
+        }
         let mut curve_closest = scene.clone();
         curve_closest.native_triangle_closest = true;
         curve_closest.native_curve_closest = true;
@@ -1564,10 +1587,15 @@ fn visit_engine_batches(
     scene.surface_response = if scene.surface_response.no_film() { SurfaceResponse::Full } else { SurfaceResponse::NoFilm };
     jobs.retain(|&(mode, _)| PathStage::of(mode).film);
     visit_surface(&scene, &mut jobs)?;
-    if backend != wgpu::Backend::Metal {
-        let mut split_film = scene.clone();
-        split_film.split_shadow = true;
-        visit_surface(&split_film, &mut [(crate::slang_forward::SHADOW_SHADING_STAGE, false)])?;
+    // Only shading evaluates film. Match the specialized query modes
+    // above without scheduling another copy of traversal.
+    let mut split_film = scene.clone();
+    split_film.split_shadow = true;
+    visit_surface(&split_film, &mut [(crate::slang_forward::SHADOW_SHADING_STAGE, false)])?;
+    if backend == wgpu::Backend::Metal {
+        let mut mixed_film = scene.clone();
+        mixed_film.mixed_shadow = true;
+        visit_surface(&mixed_film, &mut [(crate::slang_forward::SHADOW_SHADING_STAGE, false)])?;
     }
     Ok(())
 }
@@ -2180,6 +2208,7 @@ pub(crate) struct Trace {
     segment_light_terms: bool,
     writes_aovs: bool,
     procedural_hits: bool,
+    mixed_shadow: bool,
     camera_environment_slot: Option<u32>,
     propagation_slot: u32,
     /// Stage 49's medium-leg callable (`PathStage::medium_leg_unit`): after the
@@ -3704,7 +3733,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    Ok(Some(Trace {base_range,deferred_output, interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    Ok(Some(Trace {base_range,deferred_output, interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,mixed_shadow:scene.mixed_shadow,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -4431,6 +4460,13 @@ pub(crate) fn record(
     if catcher_film { params.sampling[3]|=layout::CATCHER_FILM; }
     let procedural_hits=trace.procedural_hits;
     if procedural_hits { params.sampling[3]|=layout::PROCEDURAL_HITS; }
+    // Fixed Metal traversal kernels serve every geometry mix. Only native
+    // curves and triangles can resolve an opaque probe without a callback.
+    #[cfg(target_os = "macos")]
+    if procedural_hits && s.draws.iter().all(|draw| draw.procedural_points.is_none()) {
+        params.sampling[3] |= layout::NATIVE_CURVE_PROBE;
+    }
+    if trace.mixed_shadow { params.sampling[3]|=layout::MIXED_SHADOW; }
     // Direct lamps store an unattenuated response per term. World taps carry
     // their own response in the connection and need only result rows.
     let (mut lamps, mut world, mut receiver_terms) = (0u32, 0u32, 0u32);
@@ -4721,10 +4757,10 @@ pub(crate) fn record(
             let cores = None;
             medium_slots(local, cap_bound, cores)
         } else { cap_bound };
-        let admit = |set: &pool::StateLayout, film, target: u32| {
+        let admit = |set: &pool::StateLayout, film, target: u32, maps: u32| {
             let slots = admit_path_slots(cap_bound, set,
                 plan_budget.saturating_sub(film).min(pool_limit), blocker_words, storage,
-                transfer_words, needs_transfer, |n| photon_words(n.min(target)));
+                transfer_words, needs_transfer, |n| photon_words(n.min(target)) * u64::from(maps));
             layout.capacity(slots, state_budget.saturating_sub(film))
         };
         // Photon density is part of the estimator. Freeze it at the full-frame
@@ -4737,8 +4773,8 @@ pub(crate) fn record(
             let film = if interval == 1 { 0 } else if allow_direct {
                 pixel_count * if packed_guides { 8 } else { 4 }
             } else { total_batch_work * allowance };
-            reserve_photons(admit(&reference, film, target_photons).min(target_photons),
-                || admit(&working_set, 0, 1))?
+            reserve_photons(admit(&reference, film, target_photons, 1).min(target_photons),
+                || admit(&working_set, 0, 1, 1))?
         } else { 0 };
         // Reserve the map and enough live slots to emit it before choosing
         // spatial windows or the number of resident deferred sample planes.
@@ -4764,14 +4800,32 @@ pub(crate) fn record(
                 words = if sample_batch == 1 { 0 } else { plane * u64::from(sample_batch) };
             }
         }
+        // Preserve the single-map light density. Extra maps and direct film
+        // must fit around the full emission pool, and reduce the drain count.
+        if photon_caustics && interval == 1 && pixel_count > 0 {
+            let map = photon_words(photon_slots);
+            for count in (2..=aligned_cap.min(bound.batch)).rev() {
+                let film = plan_film(pixel_count, count, output_cap, allow_direct,
+                    packed_guides, 3 + u32::from(alpha), env_guides, output_words, direct_guides_eligible);
+                if film.batch != count || film.resident == 0
+                    || pixel_count.div_ceil(film.resident) >= u64::from(count) { continue; }
+                if map * u64::from(count - 1) + film.words > available
+                    || admit(&working_set, film.words, photon_slots, count) < reserve { continue; }
+                sample_batch = count;
+                resident = film.resident;
+                words = film.words;
+                break;
+            }
+        }
         let window_pixels = resident;
         let batch_output_words = words;
         anyhow::ensure!(pixel_count == 0 || window_pixels > 0, "path film cannot fit one pixel in the GPU scratch budget");
-        let capacity = admit(&working_set, words, photon_slots);
+        let maps = sample_batch.div_ceil(interval);
+        let capacity = admit(&working_set, words, photon_slots, maps);
         anyhow::ensure!(capacity > 0, "lit receiver connections exceed the GPU pool or dispatch limit");
         debug_assert!(capacity >= photon_slots);
         debug_assert!(u64::from(capacity) <= live_bound, "admission exceeds its slot bound");
-        let needs_refill = window_pixels < pixel_count || total_batch_work > u64::from(capacity);
+        let needs_refill = window_pixels < pixel_count || total_batch_work.max(pixel_count * u64::from(sample_batch)) > u64::from(capacity);
         Ok(BatchPlan {
             photon_slots, interval,
             env_guides,
@@ -4830,8 +4884,12 @@ pub(crate) fn record(
         }
         stages.push((round, mode));
     };
+    // Each slice has its own initially empty indirect dispatch. Reuse the same
+    // pipeline for all slices, including light, catcher and reflecting-lit passes.
+    const WALK_SLICES: u32 = (layout::QUEUE_WALK_EXIT - layout::QUEUE_WALK) / layout::DISPATCH_WORDS;
     let eye_round: Vec<u32> = stages::ROUND.into_iter()
         .filter(|&mode| !(mode == stages::FIRST_OUTPUTS_STAGE && !needs_first_outputs_stage) && queues.installs(mode, medium))
+        .flat_map(|mode| std::iter::repeat_n(mode, if PathStage::of(mode).walk { WALK_SLICES as usize } else { 1 }))
         .collect();
     stages.push((0, 6));
     stages.push((0, 1));
@@ -4891,12 +4949,13 @@ pub(crate) fn record(
         }
         catcher_split = Some((c_init, c_even, c_odd, c_resume, stages.len()));
     }
+    let map_count = sample_batch.div_ceil(interval) as usize;
     let mut photon_split = None;
     if photon_caustics {
         let (mut light, split) = stages::stream_light_pass(&eye_round);
         light.push((0, layout::MARKER_FINALIZE_PHOTONS));
-        let count = light.len();
-        stages.splice(..0, light);
+        let count = light.len() * map_count;
+        stages.splice(..0, light.repeat(map_count));
         photon_split = Some(split);
         if let Some((a, b)) = first_even_split {
             first_even_split = Some((a + count, b + count));
@@ -4911,7 +4970,11 @@ pub(crate) fn record(
     if sample_batch > 1 { stages.push((0,7)); }
     // The two launches share mode 0. Use the same word for the indirect
     // grid, shader bound and profiler, even when one range is empty.
-    let surface_queue = |index: usize| {
+    let walk_slice = |index: usize| stages[..index].iter().rev().take_while(|&&item| item == stages[index]).count() as u32;
+    let dispatch_queue = |index: usize| {
+        if PathStage::of(stages[index].1 % 64).walk {
+            return Some(layout::QUEUE_WALK + walk_slice(index) * layout::DISPATCH_WORDS);
+        }
         if base_range.is_none() || stages[index].1 != slang_forward::SURFACE_STAGE { return None; }
         Some(if stages[index - 1].1 == slang_forward::SURFACE_STAGE {
             layout::QUEUE_GENERAL_SURFACE
@@ -4928,7 +4991,10 @@ pub(crate) fn record(
     // The light reset clears the photon table and the eye reset links deposits.
     // Without surface sorting the headers alone would give both jobs just three
     // lanes. Give each photon slot a lane, retaining striding at device limits.
+    let continuation_words = layout.continuation_words(capacity);
+    let round_reset_width = ((phases * round_words) as u32).max(continuation_words);
     let reset_width = layout.region_count(capacity).saturating_mul(bucket_count)
+        .max(continuation_words)
         .max(header_rounds as u32 * phases as u32 + 1)
         .max(if photon_caustics { photon_slots } else { 0 })
         .min(trace.max_invocations);
@@ -4949,7 +5015,7 @@ pub(crate) fn record(
         else { r.path_pool.buffer(d, label, bytes, usage) }
     };
     let state_words = output_start + batch_output_words;
-    let map_words = photon_words(photon_slots);
+    let map_words = photon_words(photon_slots) * map_count as u64;
     let blocker_total_words = 1 + blocker_words * u64::from(capacity) + map_words;
     {
         let header = header_offset as u32 - capacity * ray_planes as u32;
@@ -4967,14 +5033,16 @@ pub(crate) fn record(
     let _ = uniform_page_tiles(stride as u64, stages.len() as u64, d.limits().max_buffer_size, SETTINGS_PAGE_BYTES)?;
     let mut uniforms = vec![0u8; stages.len() * stride];
     for (stage_index, &(raw_round, mode)) in stages.iter().enumerate() {
-        let light_pass = stage_index < photon_stages;
+        let ordinal = stage_index / (photon_stages + 1);
+        let light_pass = ordinal < map_count && stage_index % (photon_stages + 1) < photon_stages;
         params.sampling[3] = output_flags | (camera_environment_slot.unwrap_or(0) << layout::CAMERA_ENVIRONMENT_SLOT_SHIFT)
             | u32::from(raw_round >= rounds) * layout::CATCHER_PASS;
         let round = (raw_round % rounds) % header_rounds;
         // matte.w == 0 marks the initial dense camera round (iter 0 of zero-refill);
         // subsequent ping-pong rounds set matte.w = 1 so closest_slot reads ClosestSlots.
         let is_first_dense_round = first_even_split.is_some_and(|(a, b)| stage_index >= a && stage_index < b);
-        params.matte[3] = u32::from(!is_first_dense_round);
+        // Only closest-hit uses the dense camera flag. Walk dispatches carry their slice index here.
+        params.matte[3] = if PathStage::of(mode % 64).walk { walk_slice(stage_index) } else { u32::from(!is_first_dense_round) };
         let next_round = 1 - round;
         params.queue_layout[1] = (header_offset + round_words * (next_round as u64 * phases)) as u32;
         if mode == 6 {
@@ -5005,13 +5073,13 @@ pub(crate) fn record(
         params.clamp[3] = (header_offset + round_words * (round as u64 * phases + u64::from(mode >= 64))) as u32;
         #[cfg(target_os="macos")]
         if let Some(word) = stage.queue_word() {
-            params.metal_dispatch[0] = params.clamp[3] + surface_queue(stage_index).unwrap_or(word);
+            params.metal_dispatch[0] = params.clamp[3] + dispatch_queue(stage_index).unwrap_or(word);
         } else if stage.launch == Launch::StreamRefill {
             params.metal_dispatch[0] = layout::STREAM_REFILL_DISPATCH;
         }
         #[cfg(target_os="macos")]
         {
-            params.metal_dispatch[1] = if mode == layout::MARKER_RESET_ROUND { (phases * round_words) as u32 } else { reset_width };
+            params.metal_dispatch[1] = if mode == layout::MARKER_RESET_ROUND { round_reset_width } else { reset_width };
             params.metal_dispatch[2] = if light_pass {
                 width.max(64)
             } else if needs_refill && mode == layout::MARKER_ADMIT_CAMERA {
@@ -5029,6 +5097,18 @@ pub(crate) fn record(
         params.propagation[0] |= u32::from(stage.walk && rays.walk_tlas.is_some()) * layout::LOCAL_WALK_QUERY;
         params.boundaries[2] = 0;
         params.sampling[0] = interval;
+        if photon_caustics {
+            // Light admission and slot sampling already add the plane offset.
+            // Only the eye batch spans multiple independent light intervals.
+            if ordinal < map_count {
+                params.boundaries[2] = ordinal as u32;
+            } else if direct_accumulate {
+                params.sampling[0] = sample_batch;
+            }
+            // Custom propagation and photon transport are mutually exclusive.
+            params.authored_flight[0] = u32::try_from(photon_words(photon_slots))?;
+            params.authored_flight[3] = map_count as u32;
+        }
         params.sampling[2] = (params.sampling[2] & !layout::PHOTON_CAUSTICS)
             | u32::from(photon_caustics) * layout::PHOTON_CAUSTICS;
         if photon_caustics {
@@ -5165,7 +5245,7 @@ pub(crate) fn record(
             assert!(offset + 12 <= size, "path launch dimensions exceed state binding");
             address + offset
         };
-        let queue = surface_queue(stage_index);
+        let queue = dispatch_queue(stage_index);
         let exe = if queue == Some(layout::QUEUE_BASE_SURFACE) {
             &base_range.expect("split Surface pipeline").1
         } else {
@@ -5176,10 +5256,10 @@ pub(crate) fn record(
             assert!(state_words <= state_budget && 4 * state_words <= state.size(),
                 "path state columns, headers or sample outputs exceed binding");
             match stage.launch {
-                Launch::Reset if mode == layout::MARKER_RESET_ROUND => [(phases * round_words) as u32, 1, 1],
+                Launch::Reset if mode == layout::MARKER_RESET_ROUND => [round_reset_width, 1, 1],
                 Launch::Reset => [reset_width, 1, 1],
                 Launch::CatcherCamera if cfg!(target_os="macos") => [width, height, 1],
-                Launch::Camera if stage_index < photon_stages => {
+                Launch::Camera if stage_index < (photon_stages + 1) * map_count && photon_caustics => {
                     let pw = width.max(64);
                     [pw, photon_slots.div_ceil(pw).max(1), 1]
                 }
@@ -5261,15 +5341,22 @@ pub(crate) fn record(
         });
         let (even_start, odd_start, odd_end) = stream_split;
         let init_end = first_even_split.map_or(even_start, |(start, _)| start);
-        let photon = photon_split.map(|(p_even, p_odd, p_end)| crate::graph::PhotonWavefront {
-            interval: interval as usize,
-            init: dispatches[..p_even].to_vec(),
-            even: dispatches[p_even..p_odd].to_vec(),
-            odd: dispatches[p_odd..p_end].to_vec(),
-            #[cfg(test)]
-            map: (map_buffer, 4 * (blocker_total_words - map_words), 4 * map_words),
-            finalize: dispatches[p_end].clone(),
-        });
+        let mut photon = Vec::new();
+        if let Some((p_even, p_odd, p_end)) = photon_split {
+            for (_index, pass) in dispatches.chunks_exact(p_end + 1).take(map_count).enumerate() {
+                #[cfg(test)]
+                let size = photon_words(photon_slots);
+                photon.push(crate::graph::PhotonWavefront {
+                    interval: interval as usize,
+                    init: pass[..p_even].to_vec(),
+                    even: pass[p_even..p_odd].to_vec(),
+                    odd: pass[p_odd..p_end].to_vec(),
+                    #[cfg(test)]
+                    map: (map_buffer.clone(), 4 * (blocker_total_words - (_index as u64 + 1) * size), 4 * size),
+                    finalize: pass[p_end].clone(),
+                });
+            }
+        }
         let catcher = catcher_split.map(|(c_init, c_even, c_odd, c_resume, c_end)| crate::graph::CatcherWavefront {
             init: dispatches[c_init..c_even].to_vec(),
             even: dispatches[c_even..c_odd].to_vec(),
@@ -5277,7 +5364,7 @@ pub(crate) fn record(
             resume: dispatches[c_resume..c_end].to_vec(),
             dispatch_offset: u64::from(layout::CATCHER_DISPATCH) * 4,
         });
-        let eye_start = photon_stages + usize::from(photon.is_some());
+        let eye_start = (photon_stages + 1) * photon.len();
         let init = dispatches[eye_start..init_end].to_vec();
         let first_even = first_even_split.map(|(a, b)| dispatches[a..b].to_vec());
         let even = dispatches[even_start..odd_start].to_vec();
@@ -6111,6 +6198,40 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn metal_setup_covers_triangle_shadow_queries() -> anyhow::Result<()> {
+        use crate::slang_forward::{SHADOW_STAGE, SHADOW_SHADING_STAGE};
+        use crate::slang_forward::{PathTarget, SlangScene, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(true, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+        for exhaustive in [false, true] {
+            let jobs = super::setup_jobs(wgpu::Backend::Metal, &[], exhaustive)?;
+            let mut keys = std::collections::HashSet::new();
+            for (scene, mode, flight) in &jobs {
+                if matches!(*mode, SHADOW_STAGE | SHADOW_SHADING_STAGE) {
+                    keys.extend(scene.path_stage_engine_key(&target, &programs, *mode, *flight)?);
+                }
+            }
+            for split in [false, true] {
+                let mut scene = SlangScene::queued_mesh();
+                scene.split_shadow = split;
+                scene.mixed_shadow = !split;
+                for response in [SurfaceResponse::Full, SurfaceResponse::NoFilm] {
+                    scene.surface_response = response;
+                    for stage in [SHADOW_STAGE, SHADOW_SHADING_STAGE] {
+                        let key = scene.path_stage_engine_key(&target, &programs, stage, false)?
+                            .expect("triangle shadow queries use a fixed engine");
+                        assert!(keys.contains(&key), "missing Metal shadow key {key}, exhaustive={exhaustive}");
+                    }
+                }
+            }
+            assert!(jobs.iter().any(|(scene, mode, _)| *mode == SHADOW_STAGE && scene.mixed_shadow
+                && scene.shadow_active_slots.as_ref().is_some_and(|slots| slots.is_empty())));
+        }
+        Ok(())
+    }
+
     #[test]
     fn common_vulkan_setup_defers_optional_medium_and_lit_recipes_to_exhaustive() -> anyhow::Result<()> {
         use crate::slang_forward::SURFACE_STAGE;

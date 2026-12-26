@@ -1100,8 +1100,8 @@ impl Run {
     /// Publish this destination's completion record last. It lists under `files` the
     /// SHA-256 of every file this run published and under `kept` what the record it
     /// replaces vouched for that this run left in place.
-    fn complete(&self, bytes: &[u8]) -> Result<()> {
-        let serde_json::Value::Object(mut record) = serde_json::from_slice(bytes).context("completion record")? else {
+    fn complete(&self, value: serde_json::Value, ids: Option<&serde_json::PrettyField>) -> Result<()> {
+        let serde_json::Value::Object(mut record) = value else {
             anyhow::bail!("a completion record is a JSON object");
         };
         if self.defer {
@@ -1144,7 +1144,10 @@ impl Run {
         record.insert("output".into(), serde_json::json!([stored_name(destination_name(&self.path))]));
         record.insert("files".into(), list(&files));
         record.insert("kept".into(), list(&kept));
-        let bytes = serde_json::value_to_vec_pretty(&serde_json::Value::Object(record))?;
+        let bytes = match ids {
+            Some(ids) => ids.in_object("object_ids", &record)?,
+            None => serde_json::value_to_vec_pretty(&serde_json::Value::Object(record))?,
+        };
         let staged = self.stage(&self.receipt, |file| Ok(file.write_all(&bytes)?))?;
         let mut progress = self.progress.lock().unwrap_or_else(|error| error.into_inner());
         if !kept.is_empty() {
@@ -1391,19 +1394,36 @@ impl OutputRun {
             let run = self.run(path)?;
             if *path != run.receipt { run.publish_bytes(vec![(path.clone(), bytes.clone())])?; }
         }
+        let mut records = Vec::new();
+        for (path, bytes) in metadata {
+            if *path == self.run(path)?.receipt {
+                records.push((path.clone(), serde_json::from_slice(bytes).context("completion record")?));
+            }
+        }
+        self.complete_records(records, None)
+    }
+
+    /// Keep structured picture metadata in memory until the file digests are
+    /// known. Large object ID maps need only be serialized once.
+    pub(crate) fn complete_records(&self, mut records: Vec<(PathBuf, serde_json::Value)>,
+        ids: Option<(&serde_json::Value, &serde_json::PrettyField)>) -> Result<()> {
         // Finish private staging for every destination before any old receipt
         // is retired. A stopped multi-output command can reuse each generation.
-        for (path, bytes) in metadata {
+        for (path, value) in &mut records {
             let run = self.run(path)?;
-            if *path == run.receipt && run.prepared_key.is_some() {
-                let record = serde_json::from_slice(bytes).context("completion record")?;
+            anyhow::ensure!(*path == run.receipt, "unexpected completion path {}", path.display());
+            let record = value.as_object_mut().context("a completion record is a JSON object")?;
+            if run.prepared_key.is_some() {
                 let mut progress = run.progress.lock().unwrap_or_else(|e| e.into_inner());
+                // Recovery can outlive the installation and needs a standalone record.
+                if let Some((value, _)) = ids {
+                    record.insert("object_ids".into(), value.clone());
+                }
                 resume::prepare(run, &mut progress, record)?;
             }
         }
-        for (path, bytes) in metadata {
-            let run = self.run(path)?;
-            if *path == run.receipt { run.complete(bytes)?; }
+        for (path, value) in records {
+            self.run(&path)?.complete(value, ids.map(|(_, field)| field))?;
         }
         Ok(())
     }
@@ -2742,11 +2762,14 @@ mod tests {
                 }
             }
             let chunk = (selection == Selection::Chunk).then_some(&range);
-            run.complete(&[
-                (sidecar(dir, "camera.json", chunk), serde_json::to_vec(&generation)?),
-                (sidecar(dir, "timings.json", chunk), serde_json::to_vec(&range)?),
-                (sidecar(dir, "meta.json", chunk), br#"{"version":3}"#.to_vec()),
-            ])
+            run.write_sidecar(&sidecar(dir, "camera.json", chunk), &serde_json::to_vec(&generation)?)?;
+            run.write_sidecar(&sidecar(dir, "timings.json", chunk), &serde_json::to_vec(&range)?)?;
+            let ids = serde_json::json!([{"name": generation}]);
+            let formatted = serde_json::PrettyField::new(&ids)?;
+            run.complete_records(
+                vec![(sidecar(dir, "meta.json", chunk), serde_json::json!({"version": 3}))],
+                Some((&ids, &formatted)),
+            )
         }
         fn render(root: &Path, range: RangeInclusive<u32>, selection: Selection, generation: &str) -> Result<Vec<u32>> {
             let dir = root.join("frames/");
@@ -2801,6 +2824,9 @@ mod tests {
                     let intact = matches!(phase, "fragment" | "retire");
                     let expected_draws = if intact { &[][..] } else { &missing };
                     assert_eq!(render(root.path(), 1..=2, Selection::Chunk, "new")?, expected_draws, "{layout} {step}");
+                    let receipt = sidecar(&frames, "meta.json", Some(&(1..=2)));
+                    let recovered: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                    assert_eq!(recovered["object_ids"][0]["name"], "new", "{layout} {step}");
                     if intact {
                         assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", Some(&(1..=2)))),
                             Some(true), "{layout} {step}: replacement receipt");

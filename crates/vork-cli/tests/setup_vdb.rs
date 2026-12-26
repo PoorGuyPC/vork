@@ -1,3 +1,6 @@
+#[path = "../../test_support.rs"]
+mod test_support;
+
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64"),
@@ -8,9 +11,7 @@ fn setup_reads_an_explicit_converter_mirror() -> anyhow::Result<()> {
     let work = tempfile::tempdir()?;
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_vork"));
     let binary = work.path().join(source.file_name().unwrap());
-    if std::fs::hard_link(source, &binary).is_err() {
-        std::fs::copy(source, &binary)?;
-    }
+    test_support::link_executable(source, &binary)?;
     let mirror = work.path().join("mirror");
     std::fs::create_dir(&mirror)?;
     let base = url::Url::from_directory_path(&mirror).unwrap();
@@ -54,9 +55,7 @@ fn setup_diagnostics_and_receipt_redact_mirror_credentials() -> anyhow::Result<(
     let work = tempfile::tempdir()?;
     let source = Path::new(env!("CARGO_BIN_EXE_vork"));
     let binary = work.path().join(source.file_name().unwrap());
-    if fs::hard_link(source, &binary).is_err() {
-        fs::copy(source, &binary)?;
-    }
+    test_support::link_executable(source, &binary)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     listener.set_nonblocking(true)?;
@@ -132,10 +131,8 @@ fn incomplete_mirror_switch_blocks_managed_conversion_but_allows_override() -> a
     let root = work.path().canonicalize()?;
     let source = Path::new(env!("CARGO_BIN_EXE_vork"));
     let binary = root.join("vork");
-    if fs::hard_link(source, &binary).is_err() {
-        fs::copy(source, &binary)?;
-    }
-    fs::copy(
+    test_support::link_executable(source, &binary)?;
+    test_support::copy_executable(
         source.with_file_name("vork-slang-filesystem"),
         root.join("vork-slang-filesystem"),
     )?;

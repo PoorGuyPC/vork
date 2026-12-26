@@ -6,6 +6,33 @@
 //! Only skinning and morphs on a fixed rest mesh prefer native BLAS refits.
 use crate::*;
 
+pub(crate) fn instance_options_for_draw(
+    backend: wgpu::Backend, path: bool, draw: &install::Draw, material: &Material,
+    object: u32, boundary_ids: &[u32], solid_owners: &[u32],
+) -> crate::gpu_tlas::InstanceOptions {
+    let boundary=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA);
+    let solid_exit=boundary
+        || (!boundary_ids.is_empty() && material.preserve_solid_backfaces
+            && solid_owners.get(object as usize).is_some_and(|&id| id!=NO_ALPHA));
+    let curve_acceptance = backend == wgpu::Backend::Metal
+        && draw.curves.is_some()
+        && (!material.opaque_blocker || material.medium_boundary);
+    crate::gpu_tlas::InstanceOptions {
+        path_boundary: path && boundary,
+        disable_culling: material.double_sided || solid_exit,
+        force_non_opaque: curve_acceptance
+            || (solid_exit && !material.double_sided)
+            || (path
+                && draw.curves.is_none()
+                && draw.procedural_points.is_none()
+                && (!material.opaque_blocker || material.medium_boundary))
+            || (!path
+                && (material.transmissive
+                    || material.medium_boundary
+                    || crate::proofs::Group::Coverage.disabled())),
+    }
+}
+
 const BUILD_FLAGS: wgpu::AccelerationStructureFlags =
     wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
 
@@ -2131,28 +2158,8 @@ impl Rays {
             |draw| materials[draws[draw].material].subsurface);
         let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, full_coverage, motion_history, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, subsurface_bounds, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
         let instance_options=ray_instances.iter().map(|&(draw,object)| {
-            let material=&materials[draws[draw].material];
-            let boundary=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA);
-            let solid_exit=boundary
-                || (!boundary_ids.is_empty() && material.preserve_solid_backfaces
-                    && solid_owners.get(object as usize).is_some_and(|&id| id!=NO_ALPHA));
-            let curve_acceptance = r.adapter_info.backend == wgpu::Backend::Metal
-                && draws[draw].curves.is_some()
-                && (!material.opaque_blocker || material.medium_boundary);
-            crate::gpu_tlas::InstanceOptions {
-                path_boundary: path && boundary,
-                disable_culling: material.double_sided || solid_exit,
-                force_non_opaque: curve_acceptance
-                    || (solid_exit && !material.double_sided)
-                    || (path && r.adapter_info.backend != wgpu::Backend::Metal
-                        && draws[draw].curves.is_none()
-                        && draws[draw].procedural_points.is_none()
-                        && (!material.opaque_blocker || material.medium_boundary))
-                    || (!path
-                        && (material.transmissive
-                            || material.medium_boundary
-                            || crate::proofs::Group::Coverage.disabled())),
-            }
+            instance_options_for_draw(r.adapter_info.backend, path, &draws[draw], &materials[draws[draw].material],
+                object, boundary_ids, solid_owners)
         }).collect();
         Ok(Self {
             walk_slots,
