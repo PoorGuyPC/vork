@@ -12,6 +12,11 @@ def is_dev_version(version):
     return bool(re.fullmatch(DEV_PATTERN, version))
 
 
+def is_practice(version):
+    """X.Y.999 goes through the release steps up to the go, and never becomes public."""
+    return version.endswith('.999')
+
+
 def version_core(version):
     match = RELEASE_PATTERN.fullmatch(version)
     if not match:

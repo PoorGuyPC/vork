@@ -10,7 +10,7 @@ import tempfile
 import shutil
 import time
 
-from shader_bundle import compile_metal_libraries, export, ENTRY, PORTABLE_ENTRY
+from shader_bundle import compile_metal_libraries, export, PORTABLE_ENTRY
 from shader_compiler import preparation_identity
 from release_inventory import stage_library_inputs
 from release_shader_scenes import release_shader_scenes
@@ -21,6 +21,24 @@ def reusable(entry):
     name = entry.name.removesuffix('.xz')
     return PORTABLE_ENTRY.fullmatch(name) and not name.endswith(
         ('.slang-program-v2.entry', '.slang-closed-input-v1.entry'))
+
+
+def trim(cache):
+    # Compiler namespaces share one bounded inventory. A reader keeps the file it opened, and a missing entry is
+    # compiled again, so removing the oldest entries cannot hurt a preparation that is running.
+    entries = []
+    for entry in cache.glob('*/*.entry*'):
+        try:
+            stat = entry.stat()
+            entries.append((stat.st_mtime_ns, stat.st_size, entry))
+        except FileNotFoundError:
+            pass
+    total = sum(size for _, size, _ in entries)
+    for _, size, entry in sorted(entries):
+        if total <= 2 * 1024**3:
+            break
+        entry.unlink(missing_ok=True)
+        total -= size
 
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -78,28 +96,32 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         p.error(str(error))
 
-    # The renderer materializes only the installed portable assets it uses.
-    sources = [binary.parent / 'shaders']
     if a.cache:
-        a.cache = a.cache.resolve() / preparation_identity(binary)
-        a.cache.mkdir(parents=True, exist_ok=True)
-        sources.insert(0, a.cache)
+        # The renderer reads this store and publishes each shader there when it is finished.
+        trim(a.cache)
+        shared = a.cache.resolve() / preparation_identity(binary)
+        shared.mkdir(parents=True, exist_ok=True)
+        env['VORK_PREPARE_STORE'] = str(shared)
+    # The renderer materializes only the installed portable assets it uses.
     assets = staged / 'shaders'
     assets.mkdir()
     # Metal libraries require their package manifest, and preparation rebuilds
     # them from captured MSL. Stage only the portable entries it can reuse.
-    for source in sources:
-        for entry in source.glob('*.entry.xz'):
-            if reusable(entry):
-                target = assets / entry.name
-                if target.exists():
-                    target.unlink()
-                try:
-                    shutil.copy2(entry, target)
-                except FileNotFoundError:
-                    pass  # Concurrent eviction is an ordinary cache miss.
+    for entry in (binary.parent / 'shaders').glob('*.entry.xz'):
+        if reusable(entry):
+            shutil.copy2(entry, assets / entry.name)
     started = time.monotonic()
-    subprocess.run([str(executable), 'prepare-release-shaders', *map(str, release_shader_scenes(root))], env=env, check=True)
+    # The folders of a scene and of the staged libraries are part of the names of their
+    # programs, so a commit gets the same names only if both are always at one path.
+    checkout, enter = root, []
+    if sys.platform == 'linux' and shutil.which('bwrap'):
+        checkout, package = Path('/media/vork'), Path('/media/package')
+        enter = ['bwrap', '--die-with-parent', '--dev-bind', '/', '/', '--tmpfs', '/media',
+                 '--bind', str(root), str(checkout), '--bind', str(staged), str(package),
+                 '--chdir', str(checkout), '--']
+        executable = package / executable.name
+    scenes = [str(checkout / scene.relative_to(root)) for scene in release_shader_scenes(root)]
+    subprocess.run([*enter, str(executable), 'prepare-release-shaders', *scenes], env=env, cwd=root, check=True)
     if sys.platform == 'darwin':
         metal_started = time.monotonic()
         compile_metal_libraries(metal_sources, cache, (root / 'dist/macos-minimum.txt').read_text().strip())
@@ -111,34 +133,6 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
         libraries = list(a.output.glob('*.metal-library-v1.entry.xz'))
         print(f'Metal libraries: {len(libraries)} entries, '
               f'{sum(entry.stat().st_size for entry in libraries)} packed bytes', flush=True)
-    if a.cache:
-        for entry in a.output.glob('*.entry.xz'):
-            if not reusable(entry):
-                continue
-            with tempfile.NamedTemporaryFile(dir=a.cache, delete=False) as file:
-                staged = Path(file.name)
-                with entry.open('rb') as source:
-                    shutil.copyfileobj(source, file)
-            os.replace(staged, a.cache / entry.name)
-        # Old compiler namespaces share a bounded build-only inventory. Staged
-        # readers own copies, so removing an old name cannot hurt them.
-        entries = []
-        for entry in a.cache.parent.glob('*/*.entry.xz'):
-            if ENTRY.fullmatch(entry.name.removesuffix('.xz')):
-                try:
-                    stat = entry.stat()
-                    entries.append((stat.st_mtime_ns, entry, stat.st_size))
-                except FileNotFoundError:
-                    pass
-        total = sum(size for _, _, size in entries)
-        for age, entry, size in sorted(entries):
-            if total <= 2 * 1024**3:
-                break
-            try:
-                if entry.stat().st_mtime_ns == age:
-                    entry.unlink(); total -= size
-            except FileNotFoundError:
-                pass
     print(f'shader preparation: {time.monotonic() - started:.3f}s, '
           f'{len(list(a.output.glob("*.xz")))} portable entries', flush=True)
     admitted = sorted({path.read_text(encoding='utf-8') for path in admissions.iterdir()})

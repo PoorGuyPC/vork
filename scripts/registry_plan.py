@@ -31,6 +31,8 @@ NPM_REGISTRY = 'https://registry.npmjs.org'
 PYPI_REGISTRY = 'https://upload.pypi.org/legacy/'
 NPM_VISIBILITY_TIMEOUT = 2700
 NPM_PUBLISH_TIMEOUT = 600
+# npm's refusal of a version it already has, published or still being processed.
+NPM_VERSION_TAKEN = re.compile('cannot publish over (the )?previously', re.IGNORECASE)
 REGISTRY_REQUEST_TIMEOUT = 60
 NPM_PACKAGES = (*(p + '-engine' for p in NPM_NATIVE.values()), *NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
 PYPI_PROJECTS = ('vork',)
@@ -264,11 +266,11 @@ def wait_npm_visible(row, digests, timeout=NPM_VISIBILITY_TIMEOUT, interval=15):
         if remaining > 0:
             print(f'Waiting for {spec}: {last_error}', flush=True)
             time.sleep(min(interval, remaining))
-    raise Mismatch(f'npm visibility timed out after {timeout}s for {spec}: {last_error}')
+    raise Mismatch(f'npm visibility timed out after {timeout:.0f}s for {spec}: {last_error}')
 
 
 def publish_npm(rows, directory, visibility_timeout=NPM_VISIBILITY_TIMEOUT):
-    """Publish in dependency order, waiting before any dependant can upload."""
+    """Publish in dependency order. Only @voyager-so/vork moves users, so it waits for every platform package."""
     npm_rows = sorted((row for row in rows if row['registry'] == NPM_REGISTRY),
                       key=lambda row: NPM_PACKAGES.index(row['package']))
     with tempfile.TemporaryDirectory(prefix='registry-npm-') as tmp:
@@ -284,38 +286,59 @@ def npm_oidc_environment():
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
+def upload_npm(row, file, digests):
+    """Upload one package unless npm already has it. npm may accept it long before showing it."""
+    spec = f'{row["package"]}@{row["version"]}'
+    dist = npm_dist(row)
+    if dist is not None:
+        verify_npm_digest(spec, dist, digests)
+        print(f'ALREADY PUBLISHED: {spec} (matches tested tarball)', flush=True)
+        return
+    env = npm_oidc_environment() | {'HOME': str(file.parent)}
+    cmd = ['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
+           '--tag', 'latest', '--registry', NPM_REGISTRY,
+           '--prefix', str(file.parent),
+           '--userconfig', str(file.parent / 'user.npmrc'),
+           '--globalconfig', str(file.parent / 'global.npmrc')]
+    for attempt in (1, 2):
+        try:
+            done = subprocess.run(cmd, cwd=file.parent, env=env, check=True, timeout=NPM_PUBLISH_TIMEOUT,
+                                  stderr=subprocess.PIPE, text=True, errors='replace')
+            print(done.stderr, file=sys.stderr, flush=True)
+            print(f'UPLOADED: {spec}', flush=True)
+            return
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            detail = error.stderr or ''
+            if isinstance(detail, bytes):  # TimeoutExpired keeps bytes even in text mode
+                detail = detail.decode(errors='replace')
+            print(detail, file=sys.stderr, flush=True)
+            existing = npm_dist(row)
+            if existing is not None:
+                verify_npm_digest(spec, existing, digests)
+                print(f'ALREADY PUBLISHED AFTER RETRY CHECK: {spec} (matches tested tarball)', flush=True)
+                return
+            if NPM_VERSION_TAKEN.search(detail):
+                # An earlier upload was accepted but isn't visible yet. The wait that follows compares its digest.
+                print(f'ALREADY ACCEPTED: {spec} (not visible yet)', flush=True)
+                return
+            if attempt == 2:
+                raise
+            print(f'Retrying npm publish for {spec} once after {error}', flush=True)
+
+
 def publish_staged_npm(npm_rows, staged, visibility_timeout):
-    digests_by_file = {}
-    for row in npm_rows:
-        spec = f'{row["package"]}@{row["version"]}'
-        file = staged[row['file']]
-        digests = digests_by_file[row['file']] = npm_digests(file)
-        dist = npm_dist(row)
-        if dist is None:
-            env = npm_oidc_environment() | {'HOME': str(file.parent)}
-            cmd = ['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
-                   '--tag', 'latest', '--registry', NPM_REGISTRY,
-                   '--prefix', str(file.parent),
-                   '--userconfig', str(file.parent / 'user.npmrc'),
-                   '--globalconfig', str(file.parent / 'global.npmrc')]
-            for attempt in (1, 2):
-                try:
-                    subprocess.run(cmd, cwd=file.parent, env=env, check=True, timeout=NPM_PUBLISH_TIMEOUT)
-                    break
-                except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-                    existing = npm_dist(row)
-                    if existing is not None:
-                        verify_npm_digest(spec, existing, digests)
-                        print(f'ALREADY PUBLISHED AFTER RETRY CHECK: {spec} (matches tested tarball)', flush=True)
-                        break
-                    if attempt == 2:
-                        raise
-                    print(f'Retrying npm publish for {spec} once after {error}', flush=True)
-        else:
-            verify_npm_digest(spec, dist, digests)
-            print(f'ALREADY PUBLISHED: {spec} (matches tested tarball)', flush=True)
-        # Also wait for the SDK before create-vork, which pins it exactly.
-        wait_npm_visible(row, digests, visibility_timeout)
+    digests_by_file = {row['file']: npm_digests(staged[row['file']]) for row in npm_rows}
+    # npm processes uploads in parallel, so upload all platform packages and then wait for them together.
+    # The SDK pins them exactly and create-vork pins the SDK, so each of those waits for what it needs.
+    for batch in (NPM_PACKAGES[:-2], (NPM_MAIN,), ('create-vork',)):
+        rows = [row for row in npm_rows if row['package'] in batch]
+        for row in rows:
+            upload_npm(row, staged[row['file']], digests_by_file[row['file']])
+        deadline = time.monotonic() + visibility_timeout
+        for row in rows:
+            # A package after a slow one still gets time for one look.
+            remaining = max(deadline - time.monotonic(), REGISTRY_REQUEST_TIMEOUT)
+            wait_npm_visible(row, digests_by_file[row['file']], remaining)
     missing = []
     for row in npm_rows:
         try:

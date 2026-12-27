@@ -2638,6 +2638,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rspirv"
+version = "0.13.0+sdk-1.4.341.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "091dca2e1d6fd3098417b5ec88e77e80d1ba5945750943419dc976858082c296"
+dependencies = [
+ "rustc-hash 1.1.0",
+ "spirv",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3537,7 +3547,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "hound",
@@ -3548,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "vork-cli"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3576,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "vork-encode"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "ash",
@@ -3594,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "vork-gpu-wait"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "wgpu",
@@ -3602,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "blake3",
  "libc",
@@ -3613,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "vork-json"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -3622,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "vork-limits"
-version = "0.9.6"
+version = "0.9.7"
 
 [[package]]
 name = "vork-manifold"
@@ -3636,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "vork-media"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "cc",
@@ -3651,7 +3661,7 @@ dependencies = [
 
 [[package]]
 name = "vork-mesh"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "glam",
@@ -3664,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "vork-render"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "ash",
@@ -3736,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3754,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3762,6 +3772,7 @@ dependencies = [
  "libc",
  "libloading",
  "naga",
+ "rspirv",
  "serde",
  "spirv",
  "vork-inputs",
@@ -3773,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3782,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3817,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "vork-take"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "serde",
@@ -3828,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "vork-time"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -3842,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "vork-usd"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "anyhow",
  "glam",

@@ -26,11 +26,16 @@ Text size is metres per font em. Small strokes/bevel highlights can be undersamp
 try more camera samples. Shutter sampling matters for moving detail. Extra bevel
 segments and denoising cannot guarantee recovery. Samples cannot recover missing geometry.
 
-Normal maps use glTF/MikkTSpace: B = cross(N,T.xyz)*T.w. Derivative frames
-recover handedness from UVs and the original normal, with no image-V sign flip.
-Positive UV repeats/offsets preserve authored tangents; rotated, nonpositive-scale
-or alternate-UV maps use derivatives. Missing tangents also use derivatives.
-Use Non-Color normal textures; do not flip green to compensate for image V.
+Normal maps follow glTF (the OpenGL convention): red tilts the surface towards
+the picture's right (increasing U), green towards the picture's top (decreasing V,
+since V = 0 is the top row). A map made for DirectX has green the other way round:
+invert its green channel. Use Non-Color normal textures.
+With supplied tangents B = cross(N,T.xyz)*T.w points to the picture's top, so an
+unmirrored upright map has T.w = +1. Meshes without tangents get the same frame
+from their UVs, mirrored ones included. Positive UV repeats/offsets preserve
+authored tangents; rotated, nonpositive-scale or alternate-UV maps use the UVs.
+From behind, a double-sided surface shows the same relief from its other side:
+a bump on the front is a hollow on the back.
 
 For a rounded pipe elbow, replace the corner in std/sweep's path with samples
 of a tangent arc. For an XY quarter-turn from +X to +Y around (cx, cy), use

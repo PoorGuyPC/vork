@@ -54,6 +54,13 @@ def parse_stage_profile(line):
     return int(match[1]), int(match[2])
 
 
+def fixed_stage(line):
+    """(status, program) of a VORK_CHECK_FIXED_STAGES line: hit, miss, exception or unsupported. None for others."""
+    kind, separator, stage = line.rstrip().partition(": ")
+    status = kind.removeprefix("vork fixed stage ")
+    return (status, stage) if separator and status != kind else None
+
+
 def check(binary, scene, options, environment, surface_census=False):
     command = [binary, "render", str(scene), *options]
     hits = 0
@@ -85,12 +92,12 @@ def check(binary, scene, options, environment, surface_census=False):
                     census_errors.append(str(error))
                 else:
                     queues[mode] = queues.get(mode, 0) + items
-            kind, separator, stage = line.rstrip().partition(": ")
-            if kind == "vork fixed stage hit" and separator:
+            status, stage = fixed_stage(line) or (None, None)
+            if status == "hit":
                 hits += 1
-            elif kind == "vork fixed stage unsupported" and separator:
+            elif status == "unsupported":
                 unsupported.add(stage)
-            elif kind in {"vork fixed stage miss", "vork fixed stage exception"} and separator:
+            elif status in {"miss", "exception"}:
                 misses.add(stage)
             else:
                 sys.stderr.write(line)

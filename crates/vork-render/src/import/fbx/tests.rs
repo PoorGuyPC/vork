@@ -224,7 +224,8 @@ fn authored_corner_color_and_tangent_survive_lowering() -> Result<()> {
         .collect();
     assert!(colors.contains(&[0., 0., 1., 0.5]));
     for tangent in reader.read_tangents().expect("TANGENT") {
-        assert_eq!(tangent, [0., 1., 0., -1.]);
+        // cross(N, T) runs along the file's binormal, which points to the picture's top.
+        assert_eq!(tangent, [0., 1., 0., 1.]);
     }
     Ok(())
 }

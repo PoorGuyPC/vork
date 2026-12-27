@@ -1712,9 +1712,14 @@ pub(crate) fn install<'a>(
     for index in ids.values_mut() {*index=remap[*index];}
     // Secondary-hit dispatch emits each dense slot as a literal. Assign the
     // slots from compiler identities so a fresh process emits the same shader.
+    // Programs that shadow and coverage dispatch can contain come first, so
+    // editing an opaque material never renumbers a dispatch without it.
     let mut ordered: Vec<_> = unique.into_iter().zip(unique_sources).enumerate().collect();
     ordered.sort_unstable_by(|(_, (a, _)), (_, (b, _))| {
-        a.install_identity.as_ref().unwrap().identity.cmp(&b.install_identity.as_ref().unwrap().identity)
+        let key = |p: &Program| dispatch_rank(p.capabilities.opacity || p.capabilities.hair, p.capabilities.transmission);
+        key(a).cmp(&key(b)).then_with(|| {
+            a.install_identity.as_ref().unwrap().identity.cmp(&b.install_identity.as_ref().unwrap().identity)
+        })
     });
     let mut slots = vec![0; ordered.len()];
     for (slot, (old, _)) in ordered.iter().enumerate() {
@@ -2262,6 +2267,12 @@ pub(crate) fn parallel_map_with_limit<T: Sync, R: Send>(items: &[T], limit: usiz
     })
 }
 
+/// Slot order of a program: coverage dispatch holds rank 0, shadow dispatch ranks 0 and 1,
+/// and only a dispatch of every program holds rank 2.
+fn dispatch_rank(coverage: bool, transmission: bool) -> u8 {
+    if coverage { 0 } else if transmission { 1 } else { 2 }
+}
+
 fn semantic_indices<'a>(identities:impl Iterator<Item=&'a [u8]>)->Vec<usize> {
     let mut unique=std::collections::BTreeMap::new();
     identities.map(|identity| {
@@ -2420,10 +2431,9 @@ fn bound_program_identity_timed(
         }
     }
     write_input_receipt(&path, &identity)?;
-    if safe_spelling && prepared.can_relocate_origin() {
-        write_closed_input_receipt(&alias_path, &identity, &roots)?;
-    }
-    write_closed_input_receipt(&closed,&identity,&roots)?;
+    // One of the two: whichever origin came first would otherwise leave its own receipt too.
+    let receipt = if safe_spelling && prepared.can_relocate_origin() { &alias_path } else { &closed };
+    write_closed_input_receipt(receipt, &identity, &roots)?;
     install_cache::insert_identity(mem_key, &identity);
     Ok((identity, reflected))
 }
@@ -2493,6 +2503,7 @@ pub(crate) fn native_code(
     for input in inputs { fresh.verify(input)?; }
     if fresh.identity != identity.identity { write_input_receipt(receipt_path, &fresh)?; }
     let path = artifact(prepared.identity());
+    let _claim = disk_cache::claim(&path);
     if let Some(code) = disk_cache::read_artifact(&path, Some) {
         return Ok((code, fresh));
     }
@@ -2726,6 +2737,8 @@ pub(crate) struct Native {
     /// unrelated opaque material bodies. Tags and the shared Blend ABI stay global.
     pub(crate) receivers: Option<Box<Native>>,
     pub(crate) capabilities: CameraCapabilities,
+    /// How many of the scene's programs this source contains.
+    pub(crate) retained: usize,
     /// Modules a variant compile adds: native `vork` and its std modules, each
     /// program, and the dispatch.
     pub(crate) modules: Vec<(String, String)>,
@@ -2772,12 +2785,6 @@ impl Native {
     pub(crate) fn primary_modules(&mut self) {
         self.prefix_modules("primary_", None);
     }
-    pub(crate) fn retained_program_count(&self) -> usize {
-        self.modules
-            .iter()
-            .filter(|(name, _)| name.starts_with("program_") && name != "program_dispatch")
-            .count()
-    }
     pub(crate) fn for_coverage(&self)->&Self {self.receivers.as_deref().unwrap_or(self)}
 }
 
@@ -2806,7 +2813,7 @@ fn pack_surface_context(abi: &Abi) -> String {
             ("instance_index", _) => "objects[v.object].padding.y",
             ("primitive_id", _) => "authored_primitive_id(objects[v.object], v.primitive, uint(v.tangent_metadata.y), material_words)",
             ("front_facing", _) => "s.front_facing",
-            ("tangent_sign", _) => "select(v.tangent_metadata.x<0.,-1.,1.)",
+            ("tangent_sign", _) => "select(v.tangent_metadata.x<0.,-1.,1.)*select(s.front_facing,1.,-1.)",
             ("sample_spread", _) => "k.material_filter",
             ("has_tangent", _) => "abs(v.tangent_metadata.x)<2. && dot(v.TANGENT.xyz,v.TANGENT.xyz)>=1e-12",
             ("rest_position", _) => "v.rest",
@@ -3241,6 +3248,7 @@ impl<'a> PreparedEvalUnit<'a> {
                 lit_reflects: p.capabilities.lit_reflects,
                 lit_reads_direction: p.capabilities.lit_reads_direction,
             },
+            retained: 1,
             modules: self.modules,
             include: self.include,
             inputs: self.inputs,
@@ -3359,9 +3367,11 @@ fn native_subset_with_base<'a>(
     let mut lobe_cases = String::new();
     let mut lit_cases = String::new();
     let mut lit_reads_direction = false;
+    let mut retained_programs = 0;
     let mut displacement_cases = String::new();
     for (i, p) in programs.clone().enumerate() {
         if !retained(i,p) {continue;}
+        retained_programs += 1;
         if let Some(identity)=&p.install_identity {
             inputs.push(identity.clone());
         }
@@ -3511,7 +3521,7 @@ fn native_subset_with_base<'a>(
         if lit { "import lit_dispatch;\n" } else { "" },
         abi.unpack_closure_slang("o.closure", "v.object") + CLAMPS
     );
-    Ok(Native { requires_trace, aov_count, camera:Vec::new(), receivers:None, capabilities: CameraCapabilities { coverage, lobes, lit, lit_reflects, lit_reads_direction }, modules, include, inputs, identities, code, name:String::new() })
+    Ok(Native { requires_trace, aov_count, camera:Vec::new(), receivers:None, capabilities: CameraCapabilities { coverage, lobes, lit, lit_reflects, lit_reads_direction }, retained: retained_programs, modules, include, inputs, identities, code, name:String::new() })
 }
 
 #[cfg(test)]
@@ -3729,6 +3739,8 @@ mod help_tests {
         for (i,p) in programs.iter().enumerate() {
             assert_eq!(receivers.modules.iter().any(|(_,s)|s.starts_with(&p.slang)),i==1 || i==2);
         }
+        assert_eq!(receivers.retained,2);
+        assert_eq!(native(&abi,&programs[3..],true,true)?.retained,0,"built-in modules are not materials");
         let dispatch=&receivers.modules.iter().find(|(name,_)|name=="program_dispatch").unwrap().1;
         assert!(dispatch.contains("case 2u:"));
         assert!(!dispatch.contains("case 1u:") && !dispatch.contains("case 4u:"));
@@ -3821,6 +3833,36 @@ mod help_tests {
         let after=&edited.native.as_ref().unwrap().camera[index];
         assert_eq!(unchanged.code,after.code);
         assert_eq!(unchanged.modules,after.modules,"editing another program, even renumbering ids, keeps native artifact content");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn editing_an_opaque_program_keeps_coverage_and_shadow_dispatch() -> Result<()> {
+        let mut r = crate::test_renderer()?;
+        let cache = tempfile::tempdir()?;
+        r.disk_cache = disk_cache::Store::for_test(cache.path().to_owned());
+        let source = |field: &str, value: f32| format!(
+            "import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx,Inputs i) {{Closure c;c.{field}={value:?};return c;}}");
+        let mut scene:v2::Scene=vork_scene::v2::from_test_value(serde_json::json!({"version":2,"nodes":[],
+            "programs":{"cutout":{"source":source("geometry_opacity",0.5)},"glass":{"source":source("transmission_weight",0.5)},
+                "opaque":{"source":source("specular_roughness",0.5)}},
+            "materials":{"cutout":{"program":"cutout"},"glass":{"program":"glass"},"opaque":{"program":"opaque"}}
+        }))?;
+        let mut kept = None;
+        // Slots within a rank follow a hash, so one edit could keep the order by luck.
+        for edit in 0..8 {
+            scene.programs.get_mut("opaque").unwrap().source=Some(source("specular_roughness",0.1+0.1*edit as f32));
+            let instances=scene.materials.keys().map(|name|Ok(instance(&scene,name)?.map(|p|(name.as_str(),p)))).collect::<Result<Vec<_>>>()?;
+            let programs=super::install(&r,&scene,instances.iter().flatten().map(|(name,p)|(*name,p)),Path::new("."),false)?.unwrap();
+            let slot=|name:&str|Ok::<_,anyhow::Error>(programs.instances[instance_key(&instance(&scene,name)?.unwrap())]);
+            assert_eq!((slot("cutout")?,slot("glass")?,slot("opaque")?),(0,1,2));
+            let coverage=programs.native.as_ref().unwrap().for_coverage().clone();
+            let shadow=programs.camera_subset(&[1,2].into(),0)?;
+            assert_eq!((coverage.retained,shadow.retained),(1,2));
+            let dispatch=(coverage.code,coverage.modules,shadow.code,shadow.modules);
+            assert_eq!(kept.get_or_insert_with(||dispatch.clone()),&dispatch);
+        }
         Ok(())
     }
 
@@ -4447,6 +4489,31 @@ mod bundled_origin_tests {
             |_|anyhow::bail!("unchanged compute stage recompiled"))?;
         assert!(compiler.prepare_bound_program(&abi,"struct Inputs {}; uint bad=vork_tick.frame;",&origin,bindings).is_err(),"generated bindings must not relax authored reserved-name checks");
         std::fs::remove_dir_all(root)?;Ok(())
+    }
+
+    #[test]
+    fn one_source_leaves_the_same_receipts_whichever_origin_comes_first() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("vork-receipt-origins-{}", std::process::id()));
+        let source = "struct Inputs {}; Closure surface(ShadingContext c,Inputs i){Closure o={};return o;}";
+        let origins = [root.join("first.slang"), root.join("second.slang")];
+        let mut receipts = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let cache = root.join(format!("cache-{}", order[0]));
+            let store = disk_cache::Store::for_test(cache.clone());
+            for index in order {
+                program_identity(&store, &Compiler::discover(), &abi(), source, &origins[index])?;
+            }
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&cache)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if name.contains(".slang-closed-input-v1.") { names.push(name); }
+            }
+            receipts.push(names);
+        }
+        assert_eq!(receipts[0].len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0], receipts[1]);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(unix)]

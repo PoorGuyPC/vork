@@ -117,6 +117,12 @@ enum Command {
         /// Record catalogue coverage while preparing a release donor.
         #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage"])]
         record_seed_coverage: bool,
+        /// Warm only this part of a release donor, as INDEX/COUNT.
+        #[arg(long, hide = true, requires = "record_seed_coverage", conflicts_with = "seed_from")]
+        seed_part: Option<vork_render::SeedPart>,
+        /// Complete a release donor from the caches its parts left here.
+        #[arg(long, hide = true, requires = "record_seed_coverage", value_name = "DIR")]
+        seed_from: Vec<PathBuf>,
         /// Warm only the selected built-in path stages.
         #[arg(long, hide = true, conflicts_with_all = ["all", "skip_warmup"])]
         path_stage: Vec<u32>,
@@ -912,7 +918,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         output!("{}", serde_json::to_string(&inputs)?);
         return Ok(());
     }
-    if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, record_seed_coverage } = &command {
+    if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, record_seed_coverage, seed_part, seed_from } = &command {
         // Supervise required checks even when warming is skipped.
         if !warmup_worker {
             if *usd && supervise::worker() {
@@ -1009,8 +1015,10 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
 
         let warm_start = std::time::Instant::now();
         vork_slang::progress::phase(vork_slang::progress::Phase::Setup("warming shaders and driver pipelines"), 0);
-        let warmup = if *record_seed_coverage {
-            renderer.install_release_seed()
+        let warmup = if let Some(part) = seed_part {
+            renderer.install_release_seed_part(*part)
+        } else if *record_seed_coverage {
+            renderer.install_release_seed(seed_from)
         } else if path_stage.is_empty() {
             if producer.waited && !*all && renderer.native_catalogue_cache().is_none() && cfg!(any(target_os = "linux", windows)) {
                 progress.finish();

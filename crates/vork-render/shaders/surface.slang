@@ -111,40 +111,34 @@ float3 normal_map_sample(Tap tap,float3 factors) {
 }
 // Shared normal/tangent map frame, with fallbacks kept in structured flow.
 // `tangent` retains the derived vector for tangent maps' degenerate-frame fallback.
-bool surface_tangent_frame(Varying v, float3 normal, float2 dx, float2 dy, bool derive, Coordinates k, out float3 tangent, out float3 axis, out float handedness) {
+bool surface_tangent_frame(Varying v, bool object_front, float3 normal, float2 dx, float2 dy, bool derive, Coordinates k, out float3 tangent, out float3 axis, out float handedness) {
     tangent=v.TANGENT.xyz;handedness=v.tangent_metadata.x;var valid=true;
     if (derive || abs(v.tangent_metadata.x)>=2. || dot(tangent,tangent)<1e-12) {
-        let determinant=dx.x*dy.y-dx.y*dy.x;
-        if (abs(determinant)<1e-12) {valid=false;}
-        else {
-            tangent=(k.position_dx*dy.y-k.position_dy*dx.y)/determinant;
-            let bitangent=(k.position_dy*dx.x-k.position_dx*dy.x)/determinant;
-            // UV derivatives already encode the orientation of both texture axes.
-            // Use B = cross(N, T) * w, as for authored glTF tangents.
-            // Measure against the original normal, so facing a back face (or
-            // mapping the normal before a tangent map) cannot change the sign.
-            handedness=sign(dot(cross(v.NORMAL,tangent),bitangent));
-        }
+        // Measure against the original normal, so facing a back face (or
+        // mapping the normal before a tangent map) cannot change the sign.
+        valid=derived_tangent(v.NORMAL,k.position_dx,k.position_dy,dx,dy,tangent,handedness);
     }
+    face_tangent(object_front,tangent,handedness);
     let projected=tangent-normal*dot(normal,tangent);
     valid=valid && !(dot(projected,projected)<1e-12);
     axis=valid ? normalize(projected) : float3(0.);
     return valid;
 }
 // Constant vectors use the same tangent-space convention as decoded maps.
-float3 material_vector_frame(Varying v, float3 normal, float3 local, MaterialUv m, Coordinates k) {
+float3 material_vector_frame(Varying v, bool object_front, float3 normal, float3 local, MaterialUv m, Coordinates k) {
     float3 tangent;float3 axis;float handedness;
-    if (!surface_tangent_frame(v,normal,m.dx0,m.dy0,false,k,tangent,axis,handedness)) {
+    if (!surface_tangent_frame(v,object_front,normal,m.dx0,m.dy0,false,k,tangent,axis,handedness)) {
         let projected=v.TANGENT.xyz-normal*dot(normal,v.TANGENT.xyz);
         let fallback=abs(normal.x)<.9 ? cross(float3(1.,0.,0.),normal) : cross(float3(0.,1.,0.),normal);
-        axis=normalize(dot(projected,projected)>1e-12 ? projected : fallback);
-        handedness=v.tangent_metadata.x<0. ? -1. : 1.;
+        let facing=select(object_front,1.,-1.);
+        axis=normalize(dot(projected,projected)>1e-12 ? projected*facing : fallback);
+        handedness=v.tangent_metadata.x<0. ? -facing : facing;
     }
     return axis*local.x+cross(normal,axis)*handedness*local.y+normal*local.z;
 }
 // Tangent-space normal mapping.
 // Normal textures are linear XYZ; the map scale applies only to tangent X/Y.
-float3 surface_normal<V:IVariant,let input:uint,let word:uint>(Varying v, float3 geometric, MaterialUv m, Coordinates k, out float2 normal_variance) {
+float3 surface_normal<V:IVariant,let input:uint,let word:uint>(Varying v, bool object_front, float3 geometric, MaterialUv m, Coordinates k, out float2 normal_variance) {
     normal_variance=float2(0.);
     let r=material_record(v.object);let b=material_byte<V>(r,input);
     // Keep fallback lanes in structured flow: early returns before the bindless
@@ -152,13 +146,13 @@ float3 surface_normal<V:IVariant,let input:uint,let word:uint>(Varying v, float3
     var result=geometric;
     if ((b&0x80000000u)!=0u && (b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {
         let local=material_constant_color(r,word);
-        let world=material_vector_frame(v,geometric,local,m,k);
+        let world=material_vector_frame(v,object_front,geometric,local,m,k);
         if (dot(world,world)>0.) {result=normalize(world);}
     }
     if ((b&REG_MATERIAL_TAP_INDEX_MASK)!=0u) {
         let t=material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m);
         float3 tangent;float3 axis;float handedness;
-        if (surface_tangent_frame(v,geometric,t.dx,t.dy,t.basis,k,tangent,axis,handedness)) {
+        if (surface_tangent_frame(v,object_front,geometric,t.dx,t.dy,t.basis,k,tangent,axis,handedness)) {
             let strength=material_value(r,word);
             var factors=float3(strength,strength,1.);
             if ((b&0x80000000u)!=0u) {factors=material_constant_color(r,word);}
@@ -182,17 +176,17 @@ float3 surface_normal<V:IVariant,let input:uint,let word:uint>(Varying v, float3
     return result;
 }
 // Tangent maps share raster/ray footprints and the normal map's UV-frame rule.
-float3 surface_tangent<V:IVariant,uint input,uint word>(Varying v, float3 normal, MaterialUv m, Coordinates k) {
+float3 surface_tangent<V:IVariant,uint input,uint word>(Varying v, bool object_front, float3 normal, MaterialUv m, Coordinates k) {
     var result=v.TANGENT.xyz;
     if (V.has_anisotropy) {
         let r=material_record(v.object);let b=material_byte<V>(r,input);
         if ((b&0x80000000u)!=0u && (b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {
-            result=material_vector_frame(v,normal,material_constant_color(r,word),m,k);
+            result=material_vector_frame(v,object_front,normal,material_constant_color(r,word),m,k);
         }
         if ((b&REG_MATERIAL_TAP_INDEX_MASK)!=0u) {
             let tap=material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m);
             float3 tangent;float3 axis;float handedness;
-            let valid=surface_tangent_frame(v,normal,tap.dx,tap.dy,tap.basis,k,tangent,axis,handedness);
+            let valid=surface_tangent_frame(v,object_front,normal,tap.dx,tap.dy,tap.basis,k,tangent,axis,handedness);
             result=tangent;
             if (valid) {
                 let sample_=material_sample(tap).xyz*2.-1.;
@@ -371,7 +365,7 @@ Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v,
     let discarded=!material_covers_side<V>(v,object_front);
     let geometric=surface_geometric(v,object_front);
     var normal_variance=float2(0.);var n=geometric;var tangent=v.TANGENT.xyz;
-    if(table) {n=surface_normal<V,MATERIAL_NORMAL,MATERIAL_NORMAL_WORD>(v,geometric,m,k,normal_variance);tangent=surface_tangent<V,MATERIAL_TANGENT,MATERIAL_TANGENT_WORD>(v,n,m,k);}
+    if(table) {n=surface_normal<V,MATERIAL_NORMAL,MATERIAL_NORMAL_WORD>(v,object_front,geometric,m,k,normal_variance);tangent=surface_tangent<V,MATERIAL_TANGENT,MATERIAL_TANGENT_WORD>(v,object_front,n,m,k);}
     var c=closure_defaults(n,tangent);
     if(table) {c=material_closure<V>(record,m,n,tangent);}
     if (any(normal_variance>float2(0.))) {
@@ -381,8 +375,8 @@ Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v,
     c.geometry_coat_normal=geometric;c.geometry_coat_tangent=v.TANGENT.xyz;
     if (table && V.has_coat) {
         float2 coat_variance;
-        c.geometry_coat_normal=surface_normal<V,MATERIAL_COAT_NORMAL,MATERIAL_COAT_NORMAL_WORD>(v,geometric,m,k,coat_variance);
-        c.geometry_coat_tangent=surface_tangent<V,MATERIAL_COAT_TANGENT,MATERIAL_COAT_TANGENT_WORD>(v,c.geometry_coat_normal,m,k);
+        c.geometry_coat_normal=surface_normal<V,MATERIAL_COAT_NORMAL,MATERIAL_COAT_NORMAL_WORD>(v,object_front,geometric,m,k,coat_variance);
+        c.geometry_coat_tangent=surface_tangent<V,MATERIAL_COAT_TANGENT,MATERIAL_COAT_TANGENT_WORD>(v,object_front,c.geometry_coat_normal,m,k);
         if (any(coat_variance>float2(0.))) {
             c.coat_roughness=filtered_ggx_roughness(c.coat_roughness,coat_variance);
         }

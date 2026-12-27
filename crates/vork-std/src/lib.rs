@@ -20,6 +20,7 @@ mod sky;
 mod skin_curves;
 pub use skin_curves::{SKIN_CURVES_PROGRAM, SURFACE_CURVES_PROGRAM};
 mod sweep;
+pub mod tangent_space;
 mod text;
 #[cfg(test)]
 pub(crate) use vork_limits::test_heap;

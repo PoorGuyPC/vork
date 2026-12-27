@@ -282,8 +282,8 @@ impl Geometry {
                             let t = bake.transform_vector3(DVec3::new(t.x, t.y, t.z));
                             let t = (t - n * n.dot(t)).normalize_or_zero();
                             let b = bake.transform_vector3(DVec3::new(b.x, b.y, b.z));
-                            // Emitted UVs reverse V, so increasing V follows the negative bitangent.
-                            let sign = if n.cross(t).dot(b) > 0. { -1. } else { 1. };
+                            // FBX V grows towards the picture's top; the emitted V grows downwards.
+                            let sign = vork_std::tangent_space::handedness(n, t, -b) as f32;
                             tangents.push([t.x as f32, t.y as f32, t.z as f32, sign]);
                         }
                         for (set, values) in mesh.uv_sets.iter().zip(&mut uvs) {

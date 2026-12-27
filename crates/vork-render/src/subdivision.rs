@@ -966,11 +966,7 @@ fn tangent_frames(geometry: &mut crate::geometry::Geometry, t: &mut [Vec3], b: &
         let n = Vec3::from(v.NORMAL);
         let tangent = (t[i] - n * n.dot(t[i])).normalize_or_zero();
         v.TANGENT = tangent
-            .extend(if n.cross(tangent).dot(b[i]) < 0. {
-                -1.
-            } else {
-                1.
-            })
+            .extend(vork_std::tangent_space::handedness(n.as_dvec3(), tangent.as_dvec3(), b[i].as_dvec3()) as f32)
             .to_array();
     }
 }

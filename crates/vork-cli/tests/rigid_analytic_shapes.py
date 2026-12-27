@@ -10,11 +10,15 @@ horizontal capsule settle with sub-millimetre drift and fall asleep; a rolling
 sphere strikes and knocks over an upright cylinder; two cylinders collide and
 transfer momentum cleanly.
 
+Floor contact: 800 cylinders of four sizes, half standing and half leaning by
+up to 20 degrees, stay on top of a wide floor instead of sinking into it.
+
 Run with VORK_BIN set; pass --report to print every measured number."""
 import json
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -53,17 +57,23 @@ def simulate(name, bodies, colliders, gravity, seconds, work, hz=HZ):
         input=json.dumps({"scene": scene, "options": options}).encode(),
     ))["scene"]
     n = len(bodies)
-    count = 2 * n
+    count = 3 * n
     scene["buffers"]["probe_out"] = {"type": "vec3", "data": [[0, 0, 0]] * count}
     scene["programs"]["probe"] = {"schedule": "frame", "dispatch": count, "source": """
 struct Inputs { uint bodies; };
 void compute(ComputeContext c, Inputs i) {
     uint k = c.id.x;
     if (k < i.bodies) p_store(k, x_load(k));
-    else p_store(k, v_load(k - i.bodies));
+    else if (k < 2u * i.bodies) p_store(k, v_load(k - i.bodies));
+    else {
+        float4 q = q_load(k - 2u * i.bodies);
+        // The body's own Y axis, along which cylinders and capsules lie.
+        p_store(k, float3(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x)));
+    }
 }"""}
     scene["materials"]["probe"] = {"program": "probe", "inputs": {
-        "bodies": n, "p": {"buffer": "probe_out"}, "x": {"buffer": "rig_position"}, "v": {"buffer": "rig_velocity"}}}
+        "bodies": n, "p": {"buffer": "probe_out"}, "x": {"buffer": "rig_position"}, "v": {"buffer": "rig_velocity"},
+        "q": {"buffer": "rig_rotation"}}}
     scene["geometry"]["probe"] = {"topology": "points", "attributes": {"POSITION": "probe_out"},
                                   "widths": {"type": "f32", "data": [0.001] * count}}
     scene["nodes"].append({"name": "probe", "type": "mesh", "geometry": "probe"})
@@ -79,7 +89,7 @@ void compute(ComputeContext c, Inputs i) {
         column = next(c for c in sample["columns"] if c["array"]["semantic"] == "POSITION")
         values = [v for v, in struct.iter_unpack("<f", data[column["offset"]:column["offset"] + 12 * count])]
         rows = [values[3 * i:3 * i + 3] for i in range(count)]
-        frames.append((rows[:n], rows[n:]))
+        frames.append((rows[:n], rows[n:2 * n], rows[2 * n:]))
     return frames
 
 
@@ -155,7 +165,7 @@ def check_stack_and_impacts(work):
                    "translation": [1.0, 0.06, 1.0], "mass": 0.5, "friction": 0.2})
 
     frames = simulate("stack_impacts", bodies, colliders, [0.0, -G, 0.0], 1.2, work)
-    first, (x, v) = frames[0][0], frames[-1]
+    first, (x, v, _) = frames[0][0], frames[-1]
     for i, pos in enumerate(x):
         if not all(math.isfinite(c) for c in pos):
             failures.append(f"body {i} produced non-finite position {pos}")
@@ -185,10 +195,51 @@ def check_stack_and_impacts(work):
     return failures
 
 
+def check_floor_contact(work):
+    """No cylinder may sink into a wide floor, standing or tipping over.
+
+    Rounding can hide an overlap in two ways: a wrong extent along the cylinder's
+    own axis, and a distance search that stalls on the wide floor and reports a
+    gap. Both depend on the exact rotation, so this tries many of them.
+    """
+    rng = random.Random(0)
+    colliders = [{"node": "floor", "shape": {"type": "box", "size": [8.0, 0.1, 8.0]},
+                  "translation": [0.0, -0.05, 0.0], "friction": 0.45}]
+    sizes = [(0.015, 0.06), (0.008, 0.03), (0.03, 0.015), (0.05, 0.2)]
+
+    def reach(i, up):
+        """How far cylinder i extends below its centre when its axis has height `up`."""
+        radius, height = sizes[i % 4]
+        up = min(1.0, abs(up))
+        return 0.5 * height * up + radius * math.sqrt(1.0 - up * up)
+
+    bodies = []
+    for i in range(800):
+        radius, height = sizes[i % 4]
+        # The first half stand, the second half lean and rock or fall over.
+        lean = rng.uniform(0.0, 0.008) if i < 400 else rng.uniform(0.02, 0.35)
+        yaw, way = rng.uniform(-math.pi, math.pi), rng.uniform(0.0, 2.0 * math.pi)
+        s, c = math.sin(0.5 * lean), math.cos(0.5 * lean)
+        q = [s * math.cos(way), 0.0, s * math.sin(way), c]
+        ys, yc = math.sin(0.5 * yaw), math.cos(0.5 * yaw)
+        q = [q[0] * yc - q[2] * ys, c * ys, q[2] * yc + q[0] * ys, c * yc]
+        bodies.append({
+            "geometry": "piece", "shape": {"type": "cylinder", "radius": radius, "height": height},
+            "translation": [(i % 25 - 12.0) * 0.3, reach(i, math.cos(lean)), (i // 25 - 15.5) * 0.24], "rotation": q,
+            "mass": 680.0 * math.pi * radius * radius * height, "friction": 0.45})
+    frames = simulate("floor_contact", bodies, colliders, [0.0, -G, 0.0], 0.25, work, hz=480)
+    depth = [max(reach(i, up[i][1]) - x[i][1] for x, _, up in frames) for i in range(len(bodies))]
+    if REPORT:
+        for name, part in (("standing", depth[:400]), ("leaning", depth[400:])):
+            print(f"{name} cylinders: deepest {max(part) * 1e3:.3f} mm, {sum(d > 1e-3 for d in part)} over 1 mm")
+    return [f"{'standing' if i < 400 else 'leaning'} cylinder {i} sank {d * 1e3:.2f} mm into the floor"
+            for i, d in enumerate(depth) if d > 1e-3]
+
+
 def main():
     failures = []
     with tempfile.TemporaryDirectory() as directory:
-        for case in (check_slopes, check_stack_and_impacts):
+        for case in (check_slopes, check_stack_and_impacts, check_floor_contact):
             failures += case(Path(directory))
     if failures:
         sys.exit("\n".join(failures))

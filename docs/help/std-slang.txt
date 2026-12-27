@@ -131,6 +131,15 @@ n3: fourth normal in the four-sample footprint
 variance: output normal dispersion along the two principal axes
 roughness: perceptual GGX roughness
 normal_variance: principal normal dispersions from filtered_normal
+normal: unperturbed unit surface normal
+tangent: surface direction of increasing texture U
+position_dv: surface direction of increasing texture V, which runs down the picture
+position_dx: change of position across one pixel
+position_dy: change of position down one pixel
+uv_dx: change of UV across one pixel
+uv_dy: change of UV down one pixel
+handedness: sign w in bitangent = cross(normal, tangent) * w, with the bitangent towards the picture's top
+front: true where the viewer is on the side the surface normal points to
 
 [std/openpbr_core]
 roughness: perceptual GGX roughness

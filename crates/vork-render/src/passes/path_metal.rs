@@ -8,10 +8,21 @@ use crate::binding_abi::{PATH_MATERIAL_FIRST, PATH_MATERIAL_TEXTURES, PATH_MATER
 const RESOURCES: &[(u32,&str)] = &[(0,"constant"),(1,"device"),(7,"device"),
     (12,"device"),(15,"device"),(17,"device"),(PATH_MATERIAL_FIRST,"device"),(PATH_MATERIAL_TEXTURES,"constant"),(PATH_MATERIAL_SAMPLERS,"constant"),(PATH_MATERIAL_FIRST+3,"device"),(PATH_MATERIAL_FIRST+4,"device"),(PATH_RAY_HITS,"constant")];
 
-fn bindings() -> String {
+/// Frame textures a material unit can read: Metal slot, type and binding name.
+/// The general emission unit reads the layer albedo fits. Only stages with
+/// such a unit carry them, so every other stage keeps its source.
+const LOOKUPS: &[(&str,&str,&str)] = &[("texture(3)","texture3d<float, access::sample>","scattering_fits"),
+    ("sampler(0)","sampler","env_sampler")];
+
+fn bindings(lookups: bool) -> String {
     let mut text=String::from("struct VorkBindings {\n");
     for (slot,space) in RESOURCES {writeln!(text,"    {space} void* b{slot};").unwrap();}
-    text.push_str("    metal::raytracing::acceleration_structure<metal::raytracing::instancing> scene;\n};\nusing VorkFunction = void(thread void*, thread const VorkBindings*);\n");
+    text.push_str("    metal::raytracing::acceleration_structure<metal::raytracing::instancing> scene;\n");
+    // They follow the shared fields, whose offsets every unit relies on.
+    if lookups {
+        text.push_str("    metal::texture3d<float, metal::access::sample> scattering_fits;\n    metal::sampler env_sampler;\n");
+    }
+    text.push_str("};\nusing VorkFunction = void(thread void*, thread const VorkBindings*);\n");
     text
 }
 
@@ -25,6 +36,33 @@ fn buffer(parameter:&str) -> Option<(&str,&str,u32)> {
     Some((ty,name,slot.strip_suffix(')')?.parse().ok()?))
 }
 
+/// The type and name of the parameter with this attribute.
+fn attributed<'a>(parameter:&'a str,attribute:&str) -> Option<(&'a str,&'a str)> {
+    let (parameter,found)=parameter.split_once(" [[")?;
+    if found!=attribute {return None;}
+    parameter.rsplit_once(' ')
+}
+
+fn material_entry(source:&str) -> Result<(&str,&str,&str)> {
+    let (prefix,tail)=source.split_once("[[kernel]] void path_material(").context("missing Metal material entry")?;
+    let (signature,body)=tail.split_once(")\n{").context("malformed Metal material entry")?;
+    Ok((prefix,signature,body))
+}
+
+fn signature_reads_lookups(signature:&str) -> bool {
+    parameters(signature).any(|p| LOOKUPS.iter().any(|&(slot,..)| attributed(p,slot).is_some()))
+}
+
+/// Whether any of these material units reads a frame texture.
+pub(crate) fn units_read_lookups<'a>(units:impl IntoIterator<Item=&'a super::StageCode>) -> Result<bool> {
+    for unit in units {
+        if unit.is_unused() {continue;}
+        // `material` reports a malformed entry.
+        if material_entry(std::str::from_utf8(&unit.bytes)?).is_ok_and(|(_,signature,_)|signature_reads_lookups(signature)) {return Ok(true);}
+    }
+    Ok(false)
+}
+
 // Keep leading MSL floating-point pragmas (such as fp contract(off)) before
 // assembly directives and headers so they cover the entire translation unit.
 fn with_assembly_prefix(source: &str, assembly: &str) -> String {
@@ -34,11 +72,11 @@ fn with_assembly_prefix(source: &str, assembly: &str) -> String {
     format!("{preamble}{assembly}{body}")
 }
 
-pub(crate) fn caller(source:&str, callable_table:bool, has_callables:bool) -> Result<String> {
-    caller_with_dispatch(source, callable_table, has_callables, None)
+pub(crate) fn caller(source:&str, callable_table:bool, has_callables:bool, lookups:bool) -> Result<String> {
+    caller_with_dispatch(source, callable_table, has_callables, lookups, None)
 }
 
-fn caller_with_dispatch(source: &str, callable_table: bool, has_callables: bool, direct: Option<&str>) -> Result<String> {
+fn caller_with_dispatch(source: &str, callable_table: bool, has_callables: bool, lookups: bool, direct: Option<&str>) -> Result<String> {
     if !callable_table {return Ok(source.to_owned());}
     let table_arg = "uint device* vork_table_args_1 [[buffer(30)]]";
     if !has_callables {
@@ -75,12 +113,20 @@ fn caller_with_dispatch(source: &str, callable_table: bool, has_callables: bool,
         .map(|(_,name,_)|name.to_owned()).unwrap_or_else(||"vork_scene".into());
     if scene=="vork_scene" {write!(signature,", metal::raytracing::acceleration_structure<metal::raytracing::instancing> {scene} [[buffer(6)]]")?;}
     writeln!(setup,"    invocation.bindings.scene={scene};")?;
+    for &(slot,ty,field) in LOOKUPS.iter().filter(|_| lookups) {
+        let name=parameters(&signature).find_map(|p|attributed(p,slot)).map(|(_,name)|name.to_owned());
+        let name=match name {
+            Some(name)=>name,
+            None=>{let name=format!("vork_{field}");write!(signature,", {ty} {name} [[{slot}]]")?;name}
+        };
+        writeln!(setup,"    invocation.bindings.{field}={name};")?;
+    }
     ensure!(signature.contains(table_arg),"missing Metal table binding");
     let (signature, prefix) = if let Some(dispatch) = direct {
-        (signature.replace(&format!(", {table_arg}"), ""), format!("{}\nstruct VorkDispatch {{ VorkBindings bindings; }};\n{dispatch}", bindings()))
+        (signature.replace(&format!(", {table_arg}"), ""), format!("{}\nstruct VorkDispatch {{ VorkBindings bindings; }};\n{dispatch}", bindings(lookups)))
     } else {
         (signature.replace(table_arg,"visible_function_table<VorkFunction> table [[buffer(30)]]"),
-            format!("{}\nstruct VorkDispatch {{ visible_function_table<VorkFunction> table; VorkBindings bindings; }};\ntemplate<typename T> T vork_metal_call(uint slot,T value,thread VorkDispatch* d) {{ d->table[slot](&value,&d->bindings);return value; }}\ntemplate<typename T> void vork_metal_call(uint slot,thread T* value,thread VorkDispatch* d) {{ d->table[slot](value,&d->bindings); }}\n",bindings()))
+            format!("{}\nstruct VorkDispatch {{ visible_function_table<VorkFunction> table; VorkBindings bindings; }};\ntemplate<typename T> T vork_metal_call(uint slot,T value,thread VorkDispatch* d) {{ d->table[slot](&value,&d->bindings);return value; }}\ntemplate<typename T> void vork_metal_call(uint slot,thread T* value,thread VorkDispatch* d) {{ d->table[slot](value,&d->bindings); }}\n",bindings(lookups)))
     };
     let before=before.replacen("struct KernelContext_0\n{",&format!("{prefix}struct KernelContext_0\n{{"),1);
     Ok(format!("{before}{entry}{signature})\n{{{setup}{}",body.replace("= vork_table_args_1;","= &invocation;")))
@@ -153,12 +199,17 @@ pub(crate) fn filtered_caller(source: &str, evaluator: &str, (textures,samplers)
 }
 
 pub(crate) fn material(source:&str,name:&str) -> Result<String> {
-    let (prefix,tail)=source.split_once("[[kernel]] void path_material(").context("missing Metal material entry")?;
-    let (signature,body)=tail.split_once(")\n{").context("malformed Metal material entry")?;
+    let (prefix,signature,body)=material_entry(source)?;
     let mut setup=String::new();
     let mut payload=None;
     for parameter in parameters(signature) {
-        let (ty,variable,slot)=buffer(parameter).context("unexpected Metal material parameter")?;
+        let lookup=LOOKUPS.iter().find_map(|&(slot,ty,field)|attributed(parameter,slot).map(|found|(found,ty,field)));
+        if let Some(((ty,variable),expected,field))=lookup {
+            ensure!(ty==expected,"unexpected Metal material texture {parameter}");
+            writeln!(setup,"    {ty} {variable}=bindings->{field};")?;
+            continue;
+        }
+        let (ty,variable,slot)=buffer(parameter).with_context(||format!("unexpected Metal material parameter {parameter}"))?;
         if slot==29 {
             let ty=ty.strip_suffix(" device*").context("unexpected material payload")?;
             payload=Some(ty);
@@ -179,7 +230,7 @@ template<typename T> struct VorkResourceTable {
 template<typename T, typename P> T vork_load_payload(T, thread P* p) { return *reinterpret_cast<thread T*>(p); }
 template<typename T, typename P> void vork_store_payload(T v, thread P* p) { *reinterpret_cast<thread T*>(p)=v; }
 "#,1);
-    let code=format!("{prefix}\n{}[[visible]] void {name}(thread void* payload, thread const VorkBindings* bindings)\n{{\n{setup}{body}",bindings());
+    let code=format!("{prefix}\n{}[[visible]] void {name}(thread void* payload, thread const VorkBindings* bindings)\n{{\n{setup}{body}",bindings(signature_reads_lookups(signature)));
     let code=code.replace(&format!("{ty} device*"),&format!("{ty} thread*"));
     let mut native=String::new();
     for line in code.lines() {
@@ -210,7 +261,7 @@ fn specialized(code: &[super::StageCode]) -> Result<(String, wgpu::ShaderMathMod
         let namespace = format!("unit_{}", unit.digest.to_hex());
         if seen.insert(unit.digest) {
             let text = material(std::str::from_utf8(&unit.bytes)?, "evaluate")?
-                .replace(&bindings(), "").replace("[[visible]] void evaluate", "[[clang::always_inline]] inline void evaluate");
+                .replace(&bindings(true), "").replace(&bindings(false), "").replace("[[visible]] void evaluate", "[[clang::always_inline]] inline void evaluate");
             writeln!(dispatch, "namespace {namespace} {{")?;
             for line in text.lines() {
                 if line.starts_with("#include") {
@@ -226,7 +277,7 @@ fn specialized(code: &[super::StageCode]) -> Result<(String, wgpu::ShaderMathMod
     }
     writeln!(dispatch, "template<typename T> T vork_metal_call(uint slot,T value,thread VorkDispatch* d) {{ switch(slot) {{ {cases} }} return value; }}")?;
     writeln!(dispatch, "template<typename T> void vork_metal_call(uint slot,thread T* value,thread VorkDispatch* d) {{ switch(slot) {{ {ptr_cases} }} }}")?;
-    let stage = caller_with_dispatch(std::str::from_utf8(&code[0].bytes)?, code[0].callable_table, true, Some(&dispatch))?;
+    let stage = caller_with_dispatch(std::str::from_utf8(&code[0].bytes)?, code[0].callable_table, true, units_read_lookups(&code[1..])?, Some(&dispatch))?;
     let headers = includes.into_iter().map(|line| format!("{line}\n")).collect::<String>();
     Ok((with_assembly_prefix(&stage, &headers), wgpu::ShaderMathMode::from_safe(safe_math)))
 }
@@ -317,7 +368,10 @@ fn stage_sources(
             let math_mode = wgpu::ShaderMathMode::from_safe(code[0].math_mode.is_safe() || filter.math_mode.is_safe());
             (filtered_caller(source,std::str::from_utf8(&filter.bytes)?,capacity)?, math_mode, &code[0..0])
         } else {
-            (caller(source, callable_table, effective_table)?, code[0].math_mode, &code[1..])
+            let active = code[1..].iter().enumerate()
+                .filter(|&(slot, _)| active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32))));
+            let lookups = effective_table && callable_table && units_read_lookups(active.map(|(_, unit)| unit))?;
+            (caller(source, callable_table, effective_table, lookups)?, code[0].math_mode, &code[1..])
         };
         let functions = if effective_table && callable_table && !filtered {
             let mut materials=Vec::new();
@@ -518,6 +572,76 @@ mod tests {
         Ok(())
     }
 
+    /// A lamp over a floor. Its program emits light and has `extra` closure fields and hooks.
+    fn emitter_scene(extra: &str, hooks: &str) -> Result<vork_scene::v2::Scene> {
+        let source = format!("import vork;\nstruct Inputs {{}};\nClosure surface(ShadingContext ctx, Inputs i) {{ Closure c = {{}}; c.base_color = float3(.2); c.emission_color = float3(1.,.5,.25); c.emission_luminance = 4.; {extra} return c; }}\n{hooks}");
+        Ok(vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "render":{"resolution":[32,32],"settings":{"integrator":"path","samples":64,"denoiser":null}},
+            "geometry":{"quad":{"topology":"triangles","attributes":{"POSITION":{"type":"vec3",
+                "data":[[-1,0,1],[1,0,1],[1,0,-1],[-1,0,1],[1,0,-1],[-1,0,-1]]}}}},
+            "materials":{"floor":{"inputs":{"base_color":[0.5,0.5,0.5],"specular_weight":0}},
+                "lamp":{"program":"lamp","double_sided":true}},
+            "programs":{"lamp":{"source":source}},
+            "nodes":[{"type":"camera","name":"camera","translation":[0,1.5,0],"rotation":[-0.70710678,0,0,0.70710678]},
+                {"type":"mesh","geometry":"quad","materials":["floor"],"scale":[3,3,3]},
+                {"type":"mesh","geometry":"quad","materials":["lamp"],"translation":[0,3,0]}]
+        }))?)
+    }
+
+    const LIT: &str = "Closure lit(ShadingContext ctx, Inputs i, Lighting light) { return unlit(light.direct); }";
+    const COAT: &str = "c.coat_weight = 1.; c.coat_roughness = .3;";
+    const FUZZ: &str = "c.fuzz_weight = 1.; c.fuzz_roughness = .5;";
+
+    #[test]
+    fn emission_units_receive_the_layer_lookups_they_read() -> Result<()> {
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        for (name, extra, hooks, reads) in [("plain", "", "", false), ("lit", "", LIT, true), ("coat", COAT, "", true), ("fuzz", FUZZ, "", true)] {
+            let scene = emitter_scene(extra, hooks)?;
+            let instance = crate::programs::instance(&scene, "lamp")?.context("lamp program")?;
+            renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+            let programs = crate::programs::install(&renderer, &scene, std::iter::once(("lamp", &instance)), std::path::Path::new("."), false)?
+                .context("lamp programs")?;
+            renderer.adapter_info.backend = wgpu::Backend::Metal;
+            let code = crate::slang_forward::SlangScene::queued_mesh().path_stage_code(&renderer, &programs, 8, false, None)
+                .with_context(|| name.to_owned())?;
+            assert_eq!(units_read_lookups(&code[1..])?, reads, "{name}");
+            let built = stage_sources(std::str::from_utf8(&code[0].bytes)?, &code, (1, 1), true, false, None)
+                .with_context(|| name.to_owned())?;
+            let functions = built.functions.context("material functions")?;
+            assert_eq!(built.caller.contains("invocation.bindings.scattering_fits="), reads, "{name}");
+            assert_eq!(functions.iter().any(|(_, source, _)| source.contains("=bindings->scattering_fits;")), reads, "{name}");
+            // Units without lookups keep the shared fields at the same offsets.
+            let (shared, all) = (bindings(false), bindings(true));
+            assert!(all.starts_with(shared.split_once("};").unwrap().0));
+            assert!(built.caller.contains(&bindings(reads)), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Metal ray-query GPU, pinned Slang and VORK_GPU_TESTS=1"]
+    fn metal_contract_emitting_programs_light_the_scene() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let floor = |extra: &str, hooks: &str| -> Result<f32> {
+            let installed = r.install(emitter_scene(extra, hooks)?, std::path::Path::new("."))?;
+            let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            slot.submit_outputs(&installed, &r, 0., crate::ReadbackOutputs {
+                float: crate::FloatOutputs { color: true, ..Default::default() }, ..Default::default() })?;
+            let pixels = slot.collect(&r)?.linear_rgba.context("linear pixels")?;
+            Ok(pixels.iter().map(|p| p[0]).sum::<f32>() / pixels.len() as f32)
+        };
+        let plain = floor("", "")?;
+        assert!(plain > 0.05, "the lamp must light the floor: {plain}");
+        // The floor's light relative to the plain lamp, from 4,096 samples on an L4.
+        // Coat and fuzz absorb part of the emission; without their fits these are off by more.
+        for (name, extra, hooks, expected) in [("lit", "", LIT, 0.993), ("coat", COAT, "", 0.949), ("fuzz", FUZZ, "", 0.979)] {
+            let share = floor(extra, hooks)? / plain;
+            assert!((share - expected).abs() < 0.01, "{name}: {share}, expected {expected}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn medium_callers_preserve_leading_math_pragmas_and_explicit_policy() -> Result<()> {
         use super::super::StageCode;
@@ -537,9 +661,9 @@ using namespace metal;
 {
     *value = 1;
 }"#;
-        let standalone = caller(&stage, true, false)?;
+        let standalone = caller(&stage, true, false, false)?;
         assert!(standalone.starts_with(&format!("{math}#define vork_metal_call(")));
-        assert!(caller(&stage, true, true)?.starts_with(math));
+        assert!(caller(&stage, true, true, false)?.starts_with(math));
 
         let mut caller_code = StageCode::new_with_math_mode(stage.as_bytes().to_vec(), false, wgpu::ShaderMathMode::Safe);
         caller_code.callable_table = true;

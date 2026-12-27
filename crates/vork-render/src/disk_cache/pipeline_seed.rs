@@ -53,22 +53,33 @@ pub(crate) fn probe_driver_cache_families<T>(
     Some(general)
 }
 
+/// What a cached pipeline family has to hold to count.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeedCoverage {
+    /// Any programs. Unchanged shaders can use those of another version.
+    Any,
+    /// The programs published for this version, card and driver.
+    CurrentSetup,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_seed_families<T>(
     prepare: Option<impl FnOnce()>,
-    mut admit: impl FnMut(PipelineFamily) -> Option<T>,
+    mut admit: impl FnMut(PipelineFamily, SeedCoverage) -> Option<T>,
 ) -> Option<T> {
-    let general = admit(PipelineFamily::General);
-    let Some(prepare) = prepare else {
-        return general.or_else(|| admit(PipelineFamily::QueuedPath));
-    };
-    let queued = admit(PipelineFamily::QueuedPath);
-    if general.is_some() && queued.is_some() {
-        return general;
+    if let Some(prepare) = prepare {
+        // An update finds the previous version's caches in place. They must not
+        // stand in for the ones published with this version.
+        let general = admit(PipelineFamily::General, SeedCoverage::CurrentSetup);
+        if general.is_some() && admit(PipelineFamily::QueuedPath, SeedCoverage::CurrentSetup).is_some() {
+            return general;
+        }
+        prepare();
+        // Reserving a download can trim the store. Check what is available now.
     }
-    prepare();
-    // Reserving a download can trim the store. Check what is available now.
-    admit(PipelineFamily::General).or_else(|| admit(PipelineFamily::QueuedPath))
+    admit(PipelineFamily::General, SeedCoverage::Any)
+        .or_else(|| admit(PipelineFamily::QueuedPath, SeedCoverage::Any))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -261,6 +272,8 @@ fn setup_catalogue(
     for recipe in stages {
         hash.update(recipe.as_bytes());
     }
+    // The joined fog stages are their callers, listed above, and this density.
+    if path { hash.update(vork_slang::module_source("std/height_fog").context("std/height_fog")?.as_bytes()); }
     Ok(hash.finalize())
 }
 
@@ -415,26 +428,14 @@ impl NativeWriter {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn segment_prefix(&self) -> String {
-        format!("{}.segment-", self.blob.file_stem().unwrap().to_string_lossy())
+        segment_prefix(&self.blob)
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn list_segment_paths(&self) -> Vec<PathBuf> {
-        let prefix = self.segment_prefix();
-        let Ok(entries) = fs::read_dir(self.blob.parent().unwrap()) else { return Vec::new(); };
-        let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(_) = path.file_name().and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix(&prefix))
-                .and_then(|name| name.strip_suffix(".entry"))
-                .and_then(|digest| blake3::Hash::from_hex(digest).ok())
-            else { continue; };
-            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            found.push((mtime, path));
-        }
+        let mut found = segment_paths(&self.blob);
         // Newest first so recent scene segments take precedence and stale ones stay untouched.
-        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        found.sort_by(|a, b| b.cmp(a));
         found.into_iter().map(|(_, path)| path).collect()
     }
 
@@ -464,6 +465,42 @@ impl NativeWriter {
         }
     }
 
+    /// The compression dictionary of this process, for both families: that of
+    /// the archive opened first, else of the stored programs. The driver uses one
+    /// per process. Opening a donor replaces the family's stored archive, so the
+    /// second family would find other files than the first and could choose anew.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn process_dictionary(&self, opened: Option<DriverDictionary>) -> Option<DriverDictionary> {
+        static CHOSEN: Mutex<std::collections::BTreeMap<PathBuf, DriverDictionary>> = Mutex::new(std::collections::BTreeMap::new());
+        let device = self.blob.with_file_name(self.device_key()?);
+        let mut chosen = CHOSEN.lock().unwrap();
+        if let Some(dictionary) = chosen.get(&device) { return Some(*dictionary); }
+        let dictionary = opened.or_else(|| self.stored_dictionary())?;
+        chosen.insert(device, dictionary);
+        Some(dictionary)
+    }
+
+    /// The name that both families' files start with.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn device_key(&self) -> Option<&str> {
+        let name = self.blob.file_name()?.to_str()?.strip_suffix(BLOB_SUFFIX)?;
+        Some(name.split_once('.').map_or(name, |(key, _)| key))
+    }
+
+    /// The first dictionary in the device's archives, else in its newest segment.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn stored_dictionary(&self) -> Option<DriverDictionary> {
+        let key = self.device_key()?;
+        let families = [PipelineFamily::General, PipelineFamily::QueuedPath]
+            .map(|family| self.blob.with_file_name(blob_name(key, family)));
+        let archive = families.iter().find_map(|blob| stored_file_dictionary(blob, blake3::OUT_LEN));
+        archive.or_else(|| {
+            let mut segments: Vec<_> = families.iter().flat_map(|blob| segment_paths(blob)).collect();
+            segments.sort_by(|a, b| b.cmp(a));
+            segments.iter().find_map(|(_, path)| peek_segment(path)?.1)
+        })
+    }
+
     /// Index segment headers newest-first without hashing full payloads or
     /// touching mtimes. Keyed segments are returned with all their recipes
     /// for on-demand loading so stale segments from previous builds/scenes are
@@ -473,6 +510,7 @@ impl NativeWriter {
     pub(crate) fn index_segments(
         &self,
         prepared_empty: bool,
+        dictionary: Option<DriverDictionary>,
         mut import: impl FnMut(&[u8], &[[u8; 32]]) -> bool,
     ) -> Vec<(PathBuf, Vec<[u8; 32]>)> {
         const MAX_EAGER_UNKEYED_SEGMENTS: usize = 16;
@@ -485,7 +523,10 @@ impl NativeWriter {
         let (mut unseeded_count, mut unseeded_bytes) = (0usize, 0usize);
 
         for path in self.list_segment_paths() {
-            let Some(keys) = peek_segment_keys(&path) else { continue; };
+            let Some((keys, own)) = peek_segment(&path) else { continue; };
+            // The driver finds nothing in it here. It stays unread, so ordinary
+            // eviction removes it before the segments in use.
+            if own.is_some() && own != dictionary { continue; }
             if keys.is_empty() {
                 if unkeyed_count < MAX_EAGER_UNKEYED_SEGMENTS && unkeyed_bytes < MAX_EAGER_UNKEYED_BYTES {
                     if let Some(bytes) = self.load_segment(&path, &mut import) {
@@ -613,6 +654,16 @@ fn read_pair(blob: &Path, ledger: &Path) -> Option<Pair> {
         .filter(|(digest, keys)| *digest == &data.0[..32] && keys.len() % 32 == 0)
         .map_or_else(Vec::new, |(_, keys)| keys.to_vec());
     Some((data, keys))
+}
+
+/// An archive's driver bytes and the recipes they were recorded for.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn read_archive(blob: &Path) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+    let (data, keys) = read_pair(blob, &ledger_path(blob)?)?;
+    let (keys, []) = keys.as_chunks::<32>() else { return None; };
+    // With wgpu's header the driver would take the archive for another device's
+    // and silently start an empty cache.
+    Some((data.strip_prefix(WGPU_MAGIC)?.get(WGPU_HEADER - WGPU_MAGIC.len()..)?.to_vec(), keys.to_vec()))
 }
 
 /// A donor is offered directly from its immutable package mapping. Its native
@@ -1469,6 +1520,67 @@ fn current_segment_header_tag() -> u64 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+fn segment_prefix(blob: &Path) -> String {
+    format!("{}.segment-", blob.file_stem().unwrap().to_string_lossy())
+}
+
+/// An archive's segments with their last use, in no particular order.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn segment_paths(blob: &Path) -> Vec<(SystemTime, PathBuf)> {
+    let prefix = segment_prefix(blob);
+    let Ok(entries) = fs::read_dir(blob.parent().unwrap()) else { return Vec::new(); };
+    entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        let digest = path.file_name()?.to_str()?.strip_prefix(&prefix)?.strip_suffix(".entry")?;
+        blake3::Hash::from_hex(digest).ok()?;
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        Some((mtime, path))
+    }).collect()
+}
+
+/// wgpu puts a header of its own before a whole archive, but not before a segment.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const WGPU_MAGIC: &[u8] = b"WGPUPLCH";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const WGPU_HEADER: usize = 64;
+
+/// Identifies the dictionary that NVIDIA's driver compressed a cache with.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) type DriverDictionary = [u8; 8];
+
+/// NVIDIA stores its compression dictionary as one more entry of the cache. A
+/// cache holds one dictionary and a process uses one, so programs compressed
+/// with another are never found, and merging them makes the whole archive
+/// unreadable. None: another vendor, an unknown layout, or no dictionary yet.
+/// Entries without a dictionary go with any.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn driver_dictionary(data: &[u8]) -> Option<DriverDictionary> {
+    const NVIDIA: u32 = 0x10de;
+    let data = if data.starts_with(WGPU_MAGIC) { data.get(WGPU_HEADER..)? } else { data };
+    let word = |at: usize| Some(u32::from_le_bytes(*data.get(at..)?.first_chunk()?));
+    if word(8)? != NVIDIA { return None; }
+    let header = word(0)? as usize;
+    let mut at = header.checked_add(4)?;
+    for _ in 0..word(header)? {
+        // key (16), size (4), then magic, zero, key, identity (8), size, zero and the data.
+        let entry = data.get(at..)?.first_chunk::<60>()?;
+        if entry[20..24] != *b"CPKV" { return None; }
+        if entry[8..16] == *b"_NVDICT_" { return entry[44..52].try_into().ok(); }
+        at = at.checked_add(60 + word(at + 16)? as usize)?;
+    }
+    None
+}
+
+/// Reads only the entry headers. The checksum is verified when the file is loaded.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn stored_file_dictionary(path: &Path, start: usize) -> Option<DriverDictionary> {
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: store entries are immutable once published.
+    let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    driver_dictionary(data.get(start..)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn encode_segment_header(count: usize, tag: u64) -> Option<[u8; 8]> {
     let count = u32::try_from(count).ok()?;
     Some((tag | u64::from(count)).to_le_bytes())
@@ -1484,7 +1596,7 @@ fn decode_segment_header(raw: [u8; 8], expected_tag: u64) -> Option<usize> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn peek_segment_keys(path: &Path) -> Option<Vec<[u8; 32]>> {
+fn peek_segment(path: &Path) -> Option<(Vec<[u8; 32]>, Option<DriverDictionary>)> {
     const MAX_HEADER_KEYS: usize = 65_536;
     let expected_tag = current_segment_header_tag();
     let mut file = fs::File::open(path).ok()?;
@@ -1503,12 +1615,123 @@ fn peek_segment_keys(path: &Path) -> Option<Vec<[u8; 32]>> {
     let mut raw = vec![0u8; key_bytes];
     file.read_exact(&mut raw).ok()?;
     let (keys, []) = raw.as_chunks::<32>() else { unreachable!("recipe alignment") };
-    Some(keys.to_vec())
+    Some((keys.to_vec(), stored_file_dictionary(path, header_len as usize)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    use std::collections::BTreeSet;
+
+    /// A cache in NVIDIA's layout: one program, and its dictionary if any.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn nvidia_cache(program: &[u8], dictionary: Option<DriverDictionary>) -> Vec<u8> {
+        let entry = |key: &[u8; 8], identity: &[u8; 8], data: &[u8]| {
+            let size = (data.len() as u32).to_le_bytes();
+            [&b"a device"[..], key, &size, b"CPKV", &[0; 4], b"a device", key, identity, &size, &[0; 4], data].concat()
+        };
+        let mut entries = vec![entry(b"program ", b"contents", program)];
+        entries.extend(dictionary.map(|identity| entry(b"_NVDICT_", &identity, b"dictionary")));
+        let words = [32u32, 1, 0x10de, 0x27b8].map(u32::to_le_bytes);
+        [words.as_flattened(), &[7; 16], &(entries.len() as u32).to_le_bytes(), &entries.concat()].concat()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn dictionary_is_read_from_nvidia_caches_only() {
+        let cache = nvidia_cache(b"compressed", Some([5; 8]));
+        assert_eq!(driver_dictionary(&cache), Some([5; 8]));
+        let mut archive = b"WGPUPLCH".to_vec();
+        archive.resize(64, 0);
+        archive.extend(&cache);
+        assert_eq!(driver_dictionary(&archive), Some([5; 8]));
+        assert_eq!(driver_dictionary(&nvidia_cache(b"plain", None)), None);
+        let mut other_vendor = cache.clone();
+        other_vendor[8..12].copy_from_slice(&0x1002u32.to_le_bytes());
+        assert_eq!(driver_dictionary(&other_vendor), None);
+        for end in 0..cache.len() {
+            let _ = driver_dictionary(&cache[..end]);
+        }
+        assert_eq!(driver_dictionary(&[0xff; 256]), None);
+    }
+
+    /// The driver cannot read programs compressed with another dictionary, and
+    /// one such file merged into an archive makes all of it unreadable.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn segments_with_another_dictionary_stay_out() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::for_test(dir.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"dictionary driver");
+        let writer = NativeWriter::new(blob.clone(), ledger.clone());
+        let (current, previous) = ([1; 8], [2; 8]);
+        for (dictionary, keyed, unkeyed) in [(Some(current), 0xA0, b"current"), (None, 0xB0, b"without"), (Some(previous), 0xC0, b"another")] {
+            for (program, keys) in [(&unkeyed[..], &[][..]), (b"keyed", &[[keyed; 32]][..])] {
+                assert!(writer.publish_segment(&nvidia_cache(program, dictionary), keys)?);
+            }
+        }
+        // Loading a file marks it as used now, so later is the most recent use.
+        let later = SystemTime::now() + std::time::Duration::from_secs(1000);
+        for path in writer.list_segment_paths() {
+            if peek_segment(&path).unwrap().1 == Some(previous) {
+                fs::OpenOptions::new().write(true).open(&path)?.set_times(fs::FileTimes::new().set_modified(later))?;
+            }
+        }
+        let indexed = |reader: &NativeWriter, dictionary: Option<DriverDictionary>| {
+            let mut merged = BTreeSet::new();
+            let dictionary = dictionary.or_else(|| reader.stored_dictionary());
+            let deferred = reader.index_segments(false, dictionary, |data, _| merged.insert(data.to_vec()));
+            (merged, deferred.into_iter().flat_map(|(_, keys)| keys).map(|key| key[0]).collect::<BTreeSet<_>>())
+        };
+        let expected = |dictionary: DriverDictionary, name: &[u8], keyed: u8| (
+            BTreeSet::from([nvidia_cache(name, Some(dictionary)), nvidia_cache(b"without", None)]),
+            BTreeSet::from([keyed, 0xB0]),
+        );
+        let times = || writer.list_segment_paths().into_iter().filter(|path| peek_segment(path).unwrap().1 == Some(previous))
+            .map(|path| fs::metadata(path).unwrap().modified().unwrap()).collect::<Vec<_>>();
+        let before = times();
+        assert_eq!(before.len(), 2);
+
+        let reader = NativeWriter::new(blob.clone(), ledger);
+        assert_eq!(indexed(&reader, Some(current)), expected(current, b"current", 0xA0));
+        // Left on disk and not marked as used, so eviction takes them first.
+        assert_eq!(times(), before);
+        assert!(reader.generation.lock().unwrap().absorbed_segments.iter()
+            .all(|path| peek_segment(path).unwrap().1 != Some(previous)));
+
+        // Without an archive of its own, a family follows the other one.
+        let key = blob.file_name().unwrap().to_str().unwrap().strip_suffix(BLOB_SUFFIX).unwrap();
+        let queued = blob.with_file_name(blob_name(key, PipelineFamily::QueuedPath));
+        super::super::publish_locked(&queued, &[&nvidia_cache(b"archive", Some(current))])?;
+        assert_eq!(indexed(&reader, None), expected(current, b"current", 0xA0));
+        // Without any archive, the most recent programs decide.
+        fs::remove_file(queued)?;
+        assert_eq!(indexed(&reader, None), expected(previous, b"another", 0xC0));
+        Ok(())
+    }
+
+    /// Opening a donor without a dictionary moves the family's own archive away.
+    /// The other family still has to follow what the first one chose from it.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn both_families_use_the_dictionary_chosen_first() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::for_test(dir.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"two families");
+        let general = NativeWriter::new(blob.clone(), ledger);
+        let queued = blob.with_file_name(blob_name(general.device_key().unwrap(), PipelineFamily::QueuedPath));
+        let path = NativeWriter::new(queued.clone(), ledger_path(&queued).unwrap());
+        let (archive, newest) = ([3; 8], [4; 8]);
+        assert_eq!(general.process_dictionary(None), None, "nothing is stored yet");
+        super::super::publish_locked(&queued, &[&nvidia_cache(b"archive", Some(archive))])?;
+        assert!(path.publish_segment(&nvidia_cache(b"scene", Some(newest)), &[[0xD0; 32]])?);
+        assert_eq!(general.process_dictionary(None), Some(archive));
+        super::super::publish_locked(&queued, &[&nvidia_cache(b"donor", None)])?;
+        assert_eq!(path.stored_dictionary(), Some(newest));
+        assert_eq!(path.process_dictionary(None), Some(archive));
+        Ok(())
+    }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
@@ -1524,7 +1747,7 @@ mod tests {
         assert!(writer.publish_segment(b"already-in-prepared", &[prepared_key])?);
         assert!(writer.publish_segment(b"older-shared", &[shared_key, stale_key])?);
         let old_path = writer.list_segment_paths().into_iter()
-            .find(|p| peek_segment_keys(p).as_deref() == Some(&[shared_key, stale_key]))
+            .find(|p| peek_segment(p).is_some_and(|(keys, _)| keys == [shared_key, stale_key]))
             .unwrap();
         let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         fs::OpenOptions::new().write(true).open(&old_path)?
@@ -1535,7 +1758,7 @@ mod tests {
 
         let reader = NativeWriter::new(blob, ledger);
         let mut eager = Vec::new();
-        let deferred = reader.index_segments(false, |data, keys| {
+        let deferred = reader.index_segments(false, None, |data, keys| {
             eager.push((data.to_vec(), keys.to_vec()));
             true
         });
@@ -1558,7 +1781,7 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&old_path, bytes)?;
         loaded.clear();
-        for (path, keys) in reader.index_segments(false, |_, _| true) {
+        for (path, keys) in reader.index_segments(false, None, |_, _| true) {
             if keys.contains(&shared_key) {
                 reader.load_segment(&path, |data, _| { loaded.push(data.to_vec()); true });
             }
@@ -2297,21 +2520,23 @@ mod tests {
     #[test]
     fn setup_fetches_only_if_a_family_needs_the_seed() {
         use std::cell::Cell;
+        use SeedCoverage::{Any, CurrentSetup};
 
-        for (general, queued) in [(true, true), (true, false), (false, true), (false, false)] {
+        // None: nothing cached. Any: programs of another version.
+        let holdings = [None, Some(Any), Some(CurrentSetup)];
+        for (general, queued) in holdings.into_iter().flat_map(|general| holdings.map(|queued| (general, queued))) {
             let fetches = Cell::new(0);
-            let admitted = probe_seed_families(
-                Some(|| fetches.set(fetches.get() + 1)),
-                |family| {
-                    let covered = match family {
-                        PipelineFamily::General => general,
-                        PipelineFamily::QueuedPath => queued,
-                    };
-                    (covered || fetches.get() > 0).then_some(())
-                },
-            );
-            assert_eq!(admitted, Some(()));
-            assert_eq!(fetches.get(), usize::from(!(general && queued)));
+            let admitted = |family, needed| {
+                let held = match family {
+                    PipelineFamily::General => general,
+                    PipelineFamily::QueuedPath => queued,
+                };
+                (fetches.get() > 0 || held == Some(CurrentSetup) || held == Some(needed)).then_some(())
+            };
+            assert_eq!(probe_seed_families(None::<fn()>, admitted), general.or(queued).map(|_| ()));
+            assert_eq!(probe_seed_families(Some(|| fetches.set(fetches.get() + 1)), admitted), Some(()));
+            let current = (general, queued) == (Some(CurrentSetup), Some(CurrentSetup));
+            assert_eq!(fetches.get(), usize::from(!current));
         }
     }
 
@@ -2428,7 +2653,7 @@ mod tests {
         // Current mode v2 segment.
         assert!(writer.publish_segment(b"current-mode-bytes", &[current_key]).unwrap());
 
-        let indexed = writer.index_segments(false, |_, _| {
+        let indexed = writer.index_segments(false, None, |_, _| {
             panic!("keyed segments must not be eagerly imported when prepared is seeded")
         });
         assert_eq!(indexed.len(), 1);

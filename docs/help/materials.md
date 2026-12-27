@@ -91,7 +91,7 @@ Thick subsurface transport freezes homogeneous coefficients at entry and uses an
 index-matched diffuse boundary; zero mean-free-path channels retain local response.
 geometry_normal and geometry_coat_normal accept tangent-space XYZ vectors or
 linear RGB textures. An omitted coat normal stays unperturbed by the base normal map.
-Normal-map frames follow glTF/MikkTSpace (vork help geometry).
+Normal maps follow glTF: green tilts towards the picture's top (vork help geometry).
 Raster ambient/GI reserves the same dielectric diffuse response as direct/path
 shading, including mixed metals and thin subsurface. Raster transport remains an
 approximation; use std/path to assess indirect lighting.

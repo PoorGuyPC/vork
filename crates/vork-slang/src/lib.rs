@@ -44,7 +44,14 @@ pub use stdlib_cache::set_stdlib_cache_dir;
 pub use identity::{ClosedInputIdentity, InputIdentity, InstalledInputs, MissingDependency, PreparedModules, PreparedProgram};
 pub mod metal_source;
 pub mod spirv;
+pub mod splice;
 mod counted_loop;
+mod engine;
+pub use engine::{Engine, Library};
+use engine::INITIALIZATION;
+#[cfg(test)]
+#[path = "../engine_identity.rs"]
+mod engine_identity;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -220,8 +227,6 @@ fn reject_reserved_dependencies(work: &Workspace, dependencies: &[PathBuf]) -> R
     Ok(())
 }
 pub const VERSION: &str = "2026.21";
-// WGSL and native code must agree on implicit locals and declared field defaults.
-const INITIALIZATION: &str = "-zero-initialize";
 /// Kernel functions a compiled program may call; implemented by the scene shader.
 pub const MATERIAL_WORD: &str = "vork_material_word";
 pub const SAMPLE_IMAGE: &str = "vork_sample_image";
@@ -1631,91 +1636,6 @@ impl Compiler {
         Ok(version)
     }
 
-    /// Compile renderer shader modules to one native shader module. `modules` are
-    /// `(name, source)` pairs written as `<name>.slang` into a fresh workspace; `main`
-    /// names the module declaring `entries`, `(entry, stage)`. `args` carry the
-    /// target and its flags; the output file's bytes are returned.
-    pub fn compile_modules(
-        &self,
-        modules: &[(&str, &str)],
-        main: &str,
-        entries: &[(&str, &str)],
-        args: &[&str],
-    ) -> Result<Vec<u8>> {
-        self.compile_modules_with_work(
-            modules,
-            main,
-            entries,
-            args,
-            compile_memory::SlangStage::Default,
-        )
-    }
-
-    pub fn compile_modules_with_work(
-        &self,
-        modules: &[(&str, &str)],
-        main: &str,
-        entries: &[(&str, &str)],
-        args: &[&str],
-        stage: compile_memory::SlangStage,
-    ) -> Result<Vec<u8>> {
-        self.version()?;
-        let work = Workspace::new()?;
-        for (name, source) in modules {
-            let path = work.0.join(format!("{name}.slang"));
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, source)?;
-        }
-        let output = work.0.join("out");
-        let _progress = progress::Job::start(false).named(main);
-        let mut command = Command::new(&self.executable);
-        command
-            .arg(work.0.join(format!("{main}.slang")))
-            .arg(INITIALIZATION)
-            .current_dir(&work.0)
-            .arg("-I")
-            .arg(&work.0)
-            .args(args);
-        for (entry, stage) in entries {
-            command.args(["-entry", entry, "-stage", stage]);
-        }
-        let metal = args.windows(2).any(|pair| pair == ["-target", "metal"]);
-        // Metal's system shader cache keys compiled libraries by source text.
-        // `#line` directives would embed this per-process workspace path and
-        // miss that cache in every new process.
-        if metal && !args.contains(&"-line-directive-mode") {
-            command.args(["-line-directive-mode", "none"]);
-        }
-        let depfile = work.0.join("out.d");
-        command.arg("-depfile").arg(&depfile).arg("-o").arg(&output);
-        let slang_work = compile_memory::SlangWork::Codegen(stage);
-        let (result, snapshot) = if main == "path_raygen" && entries == [("path_raygen", "raygeneration")] {
-            let (output, snapshot) = identity::capture_unit_command(
-                &work, &mut command, &depfile, Some(filesystem::CheckedImport::Engine), slang_work,
-            )?;
-            (output, Some(snapshot))
-        } else if self.expected.is_some() || self.captured.is_some() {
-            let (output, snapshot) = identity::capture_command(&work, &mut command, &depfile, slang_work)?;
-            (output, Some(snapshot))
-        } else { (filesystem::compile(&command, None, slang_work)?.0, None) };
-        ensure!(
-            result.status.success(),
-            "slangc {}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        // Native-only branches (e.g. VORK_NATIVE_MEDIUM) may import authored modules the WGSL probe never saw.
-        let dependencies = snapshot.as_ref().map(|s| s.dependencies())
-            .unwrap_or(depfile_paths(&read_compiler_text(&depfile)?));
-        reject_reserved_dependencies(&work, &dependencies)?;
-        if let Some(snapshot) = &snapshot {
-            identity::check_imports(self, &work, snapshot)?;
-        }
-        let code=fs::read(output)?;
-        if metal {metal_source::validate(std::str::from_utf8(&code)?)?;}
-        metal_source::finalize(args, code)
-    }
-
     /// Compile one program. `source` is the module text, `origin` the path used
     /// in diagnostics (its directory resolves relative imports). Bundled modules
     /// are embedded and installed in every workspace. `tag` makes identifiers unique
@@ -2193,7 +2113,7 @@ float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth
         let mut dependencies = snapshot.dependencies();
         dependencies.retain(|d| d != &program_file && !d.starts_with(&work.0));
         let native = format!("{}{}", program_text(source, origin), wrapper);
-        let diagnostics = String::from_utf8_lossy(&res.stderr).into_owned();
+        let diagnostics = work.messages(&res.stderr);
         Ok(Some(Compiled {
             native,
             inputs: inputs.clone(),
@@ -2494,7 +2414,7 @@ float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth
                     {
                         record_surface_return(&expected.identity, ret);
                     }
-                    let diagnostics = String::from_utf8_lossy(&res.stderr).into_owned();
+                    let diagnostics = work.messages(&res.stderr);
                     let dependencies = snapshot.dependencies();
                     for (path, bytes) in snapshot.external_sources(work) {
                         let source = std::str::from_utf8(bytes)
@@ -2587,7 +2507,7 @@ float vork_surface_depth(Closure c) {{return {depth};}} float vork_surface_depth
             }
             (output, None)
         };
-        let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+        let diagnostics = work.messages(&output.stderr);
         let dependencies = snapshot.as_ref().map(|s| s.dependencies())
             .unwrap_or(depfile_paths(&read_compiler_text(&depfile)?));
         let mut medium_dependencies_stable = true;
@@ -2891,6 +2811,16 @@ mod ast_tests {
         assert!(!text.contains('\r'));
         assert_eq!(isolate(&text, "test", false)?, "");
         Ok(())
+    }
+
+    #[test]
+    fn compiler_messages_do_not_name_the_temporary_folder() {
+        let [first, second] = [Workspace::virtual_only().unwrap(), Workspace::virtual_only().unwrap()].map(|work| {
+            let file = work.0.join("sim").join("closest.slang");
+            work.messages(format!("warning\n   --> {}:135:29\n", file.display()).as_bytes())
+        });
+        assert_eq!(first, second);
+        assert!(first.contains("--> sim") && first.contains("closest.slang:135:29"), "{first}");
     }
 
     #[test]
@@ -3483,6 +3413,13 @@ impl Workspace {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("vork-slang-{}-{serial}", std::process::id()));
         Ok(Self(path, std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    /// Compiler messages without this temporary folder: a program's record keeps its
+    /// warnings, and the same program has to give the same record every time.
+    fn messages(&self, stderr: &[u8]) -> String {
+        let folder = format!("{}{}", self.0.display(), std::path::MAIN_SEPARATOR);
+        String::from_utf8_lossy(stderr).replace(&folder, "")
     }
 
     fn on_disk(&self) -> bool {

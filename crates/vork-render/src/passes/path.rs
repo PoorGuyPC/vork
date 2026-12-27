@@ -1675,7 +1675,7 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
             let callable_table = units[0].callable_table;
             let plan = metal_caller_plan(mode, callable_table, false);
             for table in plan.warm_tables(false).into_iter().flatten() {
-                let source = metal::caller(source, callable_table, table)?;
+                let source = metal::caller(source, callable_table, table, false)?;
                 // These are the fixed Path layout's texture, sampler, and hit
                 // buffer argument tables. Larger scene layouts have other keys.
                 use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY, RAY_HIT_BUFFERS};
@@ -1834,61 +1834,58 @@ fn first_picture_job((scene, mode, flight): &WarmJob) -> bool {
         && queues.stages(false).any(|(_, shader, _)| shader == *mode)
 }
 
-// Only fixed engine inputs belong in a donor. Scene programs and resources
-// stay with the render. The private installation test derives the table by
-// comparing actual stage keys against desktop setup and these projections.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum ReleaseFeature { Photons, Sensor, Spatial, Volume, Fields, Direction, Thin, Film, Split, World, Repeated, Dispersion }
-
-fn release_scene(features: &[ReleaseFeature]) -> slang_forward::SlangScene {
-    use ReleaseFeature::*;
-    let mut scene = slang_forward::SlangScene::queued_mesh();
-    scene.setup_catalogue = true;
-    scene.gltf_dielectric_specular = true;
-    if !features.contains(&Film) { scene.surface_response = slang_forward::SurfaceResponse::NoFilm; }
-    scene.path_photons = features.contains(&Photons);
-    scene.path_field_sources = features.contains(&Fields);
-    scene.setup_lit_direction = features.contains(&Direction);
-    scene.thin_sheet_connection = features.contains(&Thin);
-    scene.dispersion_only = features.contains(&Dispersion);
-    scene.split_shadow = features.contains(&Split);
-    if features.contains(&Sensor) {
-        std::sync::Arc::make_mut(scene.camera.as_mut().unwrap()).sensor = true;
-    }
-    if features.iter().any(|f| matches!(f, Spatial | Volume | World | Repeated)) {
-        scene.medium = Some(std::sync::Arc::new(crate::medium::Native {
-            spatial_majorants: features.contains(&Spatial),
-            volume_emitters: features.contains(&Volume),
-            world_only: features.contains(&World),
-            repeated_homogeneous_binding: features.contains(&Repeated),
-            ..Default::default()
-        }));
-    }
-    scene
+/// One reason the ready-made Vulkan caches leave a program of the exhaustive
+/// catalogue out, and the programs it covers.
+struct ReleaseOmission {
+    #[cfg(test)]
+    reason: &'static str,
+    applies: fn(&slang_forward::SlangScene, u32, bool) -> bool,
 }
 
-const RELEASE_STAGES: &[(u32, &[ReleaseFeature])] = {
-    use ReleaseFeature::*;
-    include!("path/release_stages.rs")
-};
-
-#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-fn release_base_jobs(backend: wgpu::Backend) -> Result<Vec<WarmJob>> {
-    let mut jobs = setup_jobs(backend, &[], false)?;
-    if backend != wgpu::Backend::Vulkan { return Ok(jobs); }
-
-    let outputs = MediumFirstOutputs::VARIANTS.map(|variant| variant as u32);
-    jobs.extend(setup_jobs(backend, &outputs, false)?);
-    Ok(jobs)
+macro_rules! omit {
+    ($reason:literal, $applies:expr) => {
+        ReleaseOmission { #[cfg(test)] reason: $reason, applies: $applies }
+    };
 }
+
+/// The ready-made Vulkan caches carry every program of the exhaustive catalogue
+/// except these. A new program therefore ships unless someone writes down here
+/// why it should not; `ready_made_programs_cover_installed_scenes` holds the
+/// catalogue to what scenes install and the count to its budget. Each program
+/// adds to the download and to the time a cache takes to make. A left-out one
+/// is rare in real scenes and compiles at the first picture that needs it.
+const RELEASE_OMISSIONS: &[ReleaseOmission] = &[
+    omit!("curved light needs an authored propagation program and a second copy of most stages",
+        |_, _, flight| flight),
+    omit!("Vulkan renders with the general lamp and Fresnel engines until these are warm",
+        |scene, mode, _| scene.shared_lamp_hits || can_generalize_surface(scene, mode)),
+    omit!("extra EXR passes are requested by name, and each one changes a dozen stages",
+        |scene, _, _| scene.surface_passes || scene.path_aov_passes),
+    omit!("a path view has raster lighting only when a camera program promotes a raster profile",
+        |scene, _, _| scene.studio_lighting || scene.center_lighting),
+    omit!("sunlight through flat, perfectly smooth solid glass, which no scene in the repository has",
+        |scene, _, _| scene.pane_connection),
+    omit!("film together with another special surface: dispersion, rough thin sheets or implicit fields",
+        |scene, mode, _| PathStage::of(mode).film && !scene.surface_response.no_film()
+            && (scene.dispersion_only || scene.thin_sheet_connection || scene.path_field_sources || scene.path_fields)),
+    omit!("a camera sensor program together with world-only, spatial or repeated fog",
+        |scene, _, _| scene.camera.as_ref().is_some_and(|c| c.sensor)
+            && scene.medium.as_ref().is_some_and(|m| m.world_only || m.spatial_majorants || m.repeated_homogeneous_binding)),
+    omit!("subsurface by thickness, an integrator setting that is off by default",
+        |_, mode, _| mode == 41),
+    omit!("implicit fields always trace the general shadow query, never the split one",
+        |scene, _, _| scene.split_shadow && scene.path_fields),
+    omit!("photon caustics inside thick uneven fog or repeated puffs of fog",
+        |scene, mode, _| mode == slang_forward::MEDIUM_INTEGRATION_STAGE && scene.path_photons
+            && scene.medium.as_ref().is_some_and(|m| m.spatial_majorants || m.repeated_homogeneous_binding)),
+];
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 fn release_jobs(backend: wgpu::Backend) -> Result<Vec<WarmJob>> {
-    let mut jobs = release_base_jobs(backend)?;
-    if backend != wgpu::Backend::Vulkan { return Ok(jobs); }
-    for &(mode, features) in RELEASE_STAGES {
-        jobs.push((std::sync::Arc::new(release_scene(features)), mode, false));
-    }
+    // Mac caches carry what plain setup prepares there, film included.
+    if backend != wgpu::Backend::Vulkan { return setup_jobs(backend, &[], false); }
+    let mut jobs = setup_jobs(backend, &[], true)?;
+    jobs.retain(|(scene, mode, flight)| !RELEASE_OMISSIONS.iter().any(|omission| (omission.applies)(scene, *mode, *flight)));
     Ok(jobs)
 }
 
@@ -1897,6 +1894,29 @@ pub(crate) fn common_vulkan_jobs(release: bool) -> Result<(Vec<WarmJob>, Vec<War
     let backend = wgpu::Backend::Vulkan;
     let batches = if release { release_jobs(backend)? } else { setup_jobs(backend, &[], false)? };
     Ok(batches.into_iter().partition(first_picture_job))
+}
+
+/// The straight medium stages a world of `std/height_fog` runs, for the ready-made
+/// caches. Its density is a scene program, so the catalogue's own copies of these
+/// stages only call it; scenes run them joined (see `join_medium_programs`).
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn fog_world_jobs(fog: &crate::medium::Native) -> Result<Vec<WarmJob>> {
+    let mut jobs = release_jobs(wgpu::Backend::Vulkan)?;
+    jobs.retain(|(scene, mode, _)| match *mode {
+        slang_forward::MEDIUM_INTEGRATION_STAGE => scene.medium.as_ref().is_some_and(|m| m.world_only),
+        slang_forward::MEDIUM_CONNECTION_STAGE => scene.medium.is_none(),
+        _ => false,
+    } && scene.camera.as_ref().is_none_or(|camera| !camera.sensor));
+    let fog = std::sync::Arc::new(fog.clone());
+    for (scene, _, _) in &mut jobs {
+        std::sync::Arc::make_mut(scene).medium = Some(fog.clone());
+    }
+    Ok(jobs)
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+pub(crate) fn warm_fog_world(r: &Renderer, fog: &crate::medium::Native) -> Result<()> {
+    warm_engine_jobs(r, &fog_world_jobs(fog)?, true)
 }
 
 /// Warm straight-ray engines and representative propagation pipelines.
@@ -2424,7 +2444,8 @@ pub(crate) fn install_trace(
                 for (slot, unit) in units.iter().enumerate() {
                     let source = std::str::from_utf8(&unit.bytes)?;
                     let source = if slot == 0 {
-                        metal::caller(source, unit.callable_table, metal_caller_plan(shader, unit.callable_table, units.len() > 1).table)?
+                        metal::caller(source, unit.callable_table, metal_caller_plan(shader, unit.callable_table, units.len() > 1).table,
+                            metal::units_read_lookups(&units[1..])?)?
                     } else {
                         metal::material(source, &format!("material_{}", unit.digest.to_hex()))?
                     };
@@ -2689,7 +2710,12 @@ impl PathSpecialization {
         let traversal = cfg!(not(target_os="macos"))
             && matches!(mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE)
             && scene.stage_active_callables(mode).is_some_and(|s| (1..=8).contains(&s.len()));
-        self.variants.specialize_path_calls(self.retained) && (surface || traversal || scene.single_density_stage(mode))
+        // Vulkan joins compiled programs, however many there are. Metal compiles
+        // the one density into the stage from source.
+        let density = if cfg!(target_os="macos") { scene.single_density_stage(mode) } else {
+            PathStage::of(mode).straight_medium && scene.medium.as_ref().is_some_and(|m| needs_density_dispatch(m))
+        };
+        self.variants.specialize_path_calls(self.retained) && (surface || traversal || density)
     }
 }
 
@@ -2733,25 +2759,21 @@ fn metal_active_code<'a>(scene: &crate::slang_forward::SlangScene, shader_mode: 
     if has_active { code } else { &code[..1] }
 }
 
-/// Compile a specialized Vulkan path stage on the background worker
-/// after the first frame submits on `fallback`, cancelling cooperatively if the
-/// foreground render drops before completion.
+/// Build a direct form of a Vulkan path stage on the background worker after the
+/// first frame submits on `fallback`, cancelling cooperatively if the foreground
+/// render drops before completion.
 #[cfg(any(target_os="linux",target_os="windows"))]
 #[allow(clippy::too_many_arguments)]
 fn background_vulkan_stage(
     r: &Renderer,
     fallback: std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>,
-    scene: crate::slang_forward::SlangScene,
-    programs: crate::programs::Programs,
     layout: wgpu::PipelineLayout,
     key: crate::path_trace::LayoutKey,
     mode: u32,
     shader_mode: u32,
-    flight: bool,
-    retained: Option<(Vec<StageCode>, Vec<usize>)>,
     working_set: u64,
+    units: impl FnOnce(&crate::pipelines::VariantCancel) -> Result<Vec<StageCode>> + Send + 'static,
 ) -> crate::graph::TraceVariant {
-    let target = crate::slang_forward::PathTarget::new(r);
     let device = r.device.clone();
     let libraries = r.path_libraries.clone();
     crate::pipelines::Drawn::after_first_submit(
@@ -2762,15 +2784,7 @@ fn background_vulkan_stage(
         move |compiler, mut permit, cancel| {
             cancel.check()?;
             permit.use_per_call_admission();
-            let retain = retained.as_ref().map(|(code, changed)| (code.as_slice(), changed.as_slice()));
-            let code = scene.path_stage_units_cancellable(
-                &target,
-                &programs,
-                shader_mode,
-                flight,
-                retain,
-                &cancel,
-            )?;
+            let code = units(&cancel)?;
             cancel.check()?;
             let has_active = code[1..].iter().any(|unit| !unit.is_unused());
             let linked = if code[0].builtin_compute || !has_active { &code[..1] } else { &code[..] };
@@ -2782,33 +2796,31 @@ fn background_vulkan_stage(
     )
 }
 
-// A bounded-only miss exits before evaluation. With world fog every ray still
-// needs a sample, even when the candidate mask is empty. If all domains share
-// one evaluator, the direct caller needs no density dispatch at all.
-fn use_direct_density(adapter: &wgpu::AdapterInfo, scene: &slang_forward::SlangScene, mode: u32) -> bool {
-    requires_direct_density(adapter, mode)
-        || (scene.single_density_evaluator(mode) && scene.medium.as_ref().is_some_and(|m| m.has_world))
+/// A straight medium stage and the scene programs its segment loop calls (the
+/// densities, then a camera's sensor), as one program without calls. Surface
+/// programs come first in the bank and are never called from this loop.
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn join_medium_programs(code: &[StageCode], surface_slots: usize) -> Result<Vec<StageCode>> {
+    let programs: Vec<_> = code.iter().enumerate().skip(1 + surface_slots)
+        .map(|(unit, code)| (unit as u32 - 1, &*code.bytes)).collect();
+    let bytes = vork_slang::splice::splice_callables(&code[0].bytes, &programs)
+        .context("joining the medium's programs into a path stage")?;
+    let mut joined = code[0].clone();
+    joined.digest = StageCode::digest_for(&bytes, joined.math_mode);
+    joined.bytes = bytes.into();
+    joined.fixed = false;
+    Ok(vec![joined])
 }
 
+/// The units a Vulkan stage links before its first submission.
 #[cfg(any(target_os="linux",target_os="windows"))]
 fn vulkan_link_units<'a>(
-    adapter: &wgpu::AdapterInfo, target: &slang_forward::PathTarget,
-    scene: &slang_forward::SlangScene, programs: &crate::programs::Programs,
-    shader_mode: u32, flight: bool, code: &'a [StageCode], installed_only: bool,
+    adapter: &wgpu::AdapterInfo, scene: &slang_forward::SlangScene, programs: &crate::programs::Programs,
+    shader_mode: u32, code: &'a [StageCode],
 ) -> Result<std::borrow::Cow<'a, [StageCode]>> {
-    // NVIDIA 595 corrupts interval state across density calls in integrate_medium and
-    // medium_connection, up to a GPU context timeout. Use the existing direct
-    // dispatcher for these stages before the first submission.
-    // A uniform world has neither finite boundaries nor a varying majorant.
-    // Keep the setup caller for it, including on the installed-only probe.
-    let code = if use_direct_density(adapter, scene, shader_mode)
-        && let Some(medium) = scene.medium.as_ref().filter(|m| needs_density_dispatch(m))
-    {
-        let mut direct = scene.direct_density_units(target, programs, shader_mode,
-            flight, code, installed_only)?;
-        retire_density_callables(&mut direct, programs.callable_count() as usize, medium.point_entries.len());
-        std::borrow::Cow::Owned(direct)
-    } else { std::borrow::Cow::Borrowed(code) };
+    if requires_direct_density(adapter, shader_mode) && runs_density(scene, shader_mode) {
+        return Ok(join_medium_programs(code, programs.callable_count() as usize)?.into());
+    }
     // Other stages and retained edits still need the full material bank. Only
     // this executable uses the single-unit Vulkan compute layout. Stages whose
     // callable slots are all unreachable use the warmed 0-callable link.
@@ -2816,15 +2828,7 @@ fn vulkan_link_units<'a>(
     let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
         !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
     });
-    Ok(if code[0].builtin_compute || !has_active {
-        match code {
-            std::borrow::Cow::Owned(mut units) => {
-                units.truncate(1);
-                std::borrow::Cow::Owned(units)
-            }
-            std::borrow::Cow::Borrowed(units) => std::borrow::Cow::Borrowed(&units[..1]),
-        }
-    } else { code })
+    Ok(if code[0].builtin_compute || !has_active { &code[..1] } else { code }.into())
 }
 
 // Only selected arms can be embedded. Retired density slots contribute no
@@ -2853,8 +2857,7 @@ fn vulkan_stage(
     layout: &wgpu::PipelineLayout, key: crate::path_trace::LayoutKey, mode: u32, shader_mode: u32,
     code: &[StageCode], flight: bool, specialize: bool,
 ) -> Result<(crate::graph::TraceVariant, u32)> {
-    let target = slang_forward::PathTarget::new(r);
-    let linked = vulkan_link_units(&r.adapter_info, &target, scene, programs, shader_mode, flight, code, false)?;
+    let linked = vulkan_link_units(&r.adapter_info, scene, programs, shader_mode, code)?;
     let code = linked.as_ref();
     let active_callables = scene.stage_active_callables(shader_mode);
     let slot = r.path_libraries.link_slot(mode, key, code, active_callables);
@@ -2881,21 +2884,19 @@ fn vulkan_stage(
     if std::env::var_os("VORK_TRACE_OPEN").is_some() {
         diagnostic!("path stage {shader_mode} direct dispatch: {} caller bytes, {direct_bytes} selected callable bytes", code[0].bytes.len());
     }
-    let retain = (!matches!(shader_mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE))
-        .then(|| (code.to_vec(), vec![0usize]));
-    let specialized = background_vulkan_stage(
-        r,
-        generic.current(true).clone(),
-        scene.clone(),
-        programs.callable_bank(),
-        layout.clone(),
-        key,
-        mode,
-        shader_mode,
-        flight,
-        retain,
-        direct_working_set(code[0].bytes.len(), direct_bytes),
-    );
+    let retained = code.to_vec();
+    let units: Box<dyn FnOnce(&crate::pipelines::VariantCancel) -> Result<Vec<StageCode>> + Send> =
+        if PathStage::of(shader_mode).straight_medium {
+            let surface_slots = programs.callable_count() as usize;
+            Box::new(move |_| join_medium_programs(&retained, surface_slots))
+        } else {
+            let traversal = matches!(shader_mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE);
+            let (target, scene, programs) = (slang_forward::PathTarget::new(r), scene.clone(), programs.callable_bank());
+            Box::new(move |cancel| scene.path_stage_units_cancellable(&target, &programs, shader_mode, flight,
+                (!traversal).then_some((retained.as_slice(), &[0usize][..])), cancel))
+        };
+    let specialized = background_vulkan_stage(r, generic.current(true).clone(), layout.clone(), key, mode, shader_mode,
+        direct_working_set(code[0].bytes.len(), direct_bytes), units);
     Ok((specialized, *limit))
 }
 
@@ -2910,23 +2911,25 @@ fn nvidia_density_integrator_first(info: &wgpu::AdapterInfo) -> bool {
     matches!(nvidia_vulkan_branch(info), Some(595..=620))
 }
 
-// Direct evaluation replaces the density bank only. Keep the holes so
-// arrival sensors following that bank retain their shader binding indices.
-#[cfg(any(target_os="linux", target_os="windows", test))]
-fn retire_density_callables(code: &mut [StageCode], surface_slots: usize, densities: usize) {
-    let first = 1 + surface_slots;
-    code[first..first + densities].fill(StageCode::unused());
+/// Whether a stage's segment loop evaluates densities in this scene.
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn runs_density(scene: &slang_forward::SlangScene, mode: u32) -> bool {
+    PathStage::of(mode).straight_medium && scene.medium.as_ref().is_some_and(|m| needs_density_dispatch(m))
 }
 
-#[cfg(any(target_os="linux",target_os="windows"))]
+// A uniform world has neither finite boundaries nor a varying majorant, so its
+// density is never called where a call could lose state or cost time.
 fn needs_density_dispatch(medium: &crate::medium::Native) -> bool {
     !medium.point_entries.is_empty() && !(medium.world_only && medium.homogeneous)
 }
 
 // The straight segment loop needs live cursor and rate values to survive
 // CallShader. In mixed_height_proposals_match_slab_survival on L4 595.91.07
-// the cursor can resume as the candidate and the rate as zero. L4 620.70.06
-// preserves both. Vulkan exposes no feature bit for this compiler defect.
+// the cursor can resume as the candidate and the rate as zero, and with two
+// density programs the GPU context can time out. L4 620.70.06 preserves both.
+// Vulkan exposes no feature bit for this compiler defect. These drivers join
+// the density before the first submission. Others start on the prepared caller
+// and join behind it, because calls cost frame time there too.
 fn requires_direct_density(info: &wgpu::AdapterInfo, mode: u32) -> bool {
     PathStage::of(mode).straight_medium && nvidia_vulkan_branch(info) == Some(595)
 }
@@ -3036,7 +3039,7 @@ fn mask_stage_units(
     }
 }
 
-#[cfg(any(target_os="linux",target_os="windows"))]
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 fn can_generalize_surface(scene: &crate::slang_forward::SlangScene, shader_mode: u32) -> bool {
     matches!(
         shader_mode,
@@ -3304,7 +3307,7 @@ fn path_stages_warm(
         #[cfg(not(target_os="macos"))]
         {
             mask_stage_units(scene, programs, queues, inline_first_guides, mode, shader_mode, &mut code);
-            let Ok(linked) = vulkan_link_units(&r.adapter_info, &target, scene, programs, shader_mode, flight, &code, true) else {
+            let Ok(linked) = vulkan_link_units(&r.adapter_info, scene, programs, shader_mode, &code) else {
                 return Ok(false);
             };
             let active_callables = scene.stage_active_callables(shader_mode);
@@ -3363,6 +3366,9 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
             let (scene, mode, flight) = (&**scene, *mode, *flight);
             let input_start = started.elapsed();
             let code = scene.path_stage_code(r,programs,mode,flight,None)?;
+            // Only fog worlds bring a density. Scenes run these stages joined.
+            #[cfg(not(target_os="macos"))]
+            let code = if runs_density(scene, mode) { join_medium_programs(&code, programs.callable_count() as usize)? } else { code };
             let driver_start = started.elapsed();
             let _stage = vork_slang::progress::announce("path stage", &mode.to_string());
             #[cfg(target_os="macos")]
@@ -3524,14 +3530,10 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     };
     let bank_seed = remaining.iter().copied()
         .find(|&(mode, shader_mode, _)| uses_surface_bank(mode, shader_mode));
-    // Compile the shared direct evaluator alongside the other stages. The
-    // link-order constraint below applies to the general callable integrator.
-    let parallel_density = scene.single_density_stage(slang_forward::MEDIUM_INTEGRATION_STAGE)
-        && scene.medium.as_ref().is_some_and(|m| m.has_world)
-        && use_direct_density(&r.adapter_info, scene, slang_forward::MEDIUM_INTEGRATION_STAGE);
-    let density_integrator_first = !parallel_density
-        && nvidia_density_integrator_first(&r.adapter_info)
-        && scene.medium.as_ref().is_some_and(|medium| !medium.point_entries.is_empty());
+    // The link-order constraint applies to the callable integrator only.
+    let density_integrator_first = nvidia_density_integrator_first(&r.adapter_info)
+        && scene.medium.as_ref().is_some_and(|medium| !medium.point_entries.is_empty()
+            && !(requires_direct_density(&r.adapter_info, slang_forward::MEDIUM_INTEGRATION_STAGE) && needs_density_dispatch(medium)));
     let workers = crate::programs::preparation_workers();
 
     let (builtin_compute, (executable, mut max_invocations), built, bank_source) = {
@@ -5799,17 +5801,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn direct_density_preserves_the_arrival_sensor_slot() {
-        let mut units = (1..=5).map(|id| super::StageCode::new(vec![id], false)).collect::<Vec<_>>();
-        units[4].unit = "path_camera_unit";
-        super::retire_density_callables(&mut units, 1, 2);
-        assert_eq!(units[0].bytes.as_ref(), &[1]);
-        assert_eq!(units[1].bytes.as_ref(), &[2]);
-        assert!(units[2].is_unused() && units[3].is_unused());
-        assert_eq!(units[4].bytes.as_ref(), &[5]);
-    }
-
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn uniform_world_uses_the_prepared_density_caller() {
@@ -5827,9 +5818,24 @@ mod tests {
         assert!(super::needs_density_dispatch(&medium));
     }
 
+    fn count_op_execute_callable(bytes: &[u8]) -> usize {
+        assert_eq!(bytes.len() % 4, 0);
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut i = 5;
+        let mut hits = 0;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            assert!(wc > 0 && i + wc <= words.len());
+            if op == 4446 { hits += 1; }
+            i += wc;
+        }
+        hits
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn warm_probe_reuses_callable_and_direct_density_links() -> anyhow::Result<()> {
+    fn density_is_joined_only_where_calls_lose_state() -> anyhow::Result<()> {
         let mut r = pollster::block_on(crate::Renderer::create(
             crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
         ))?;
@@ -5877,52 +5883,52 @@ mod tests {
         let mut target = crate::slang_forward::PathTarget::new(&r);
         // The sensor caller exceeds the static site screen for V710 raygen qualification.
         target.check_spirv_shape = false;
-        for mode in [MEDIUM_INTEGRATION_STAGE, MEDIUM_CONNECTION_STAGE] {
-            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = false;
-            let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
-            let installed = scene.installed_stage_units(&target, &programs, mode, false)?;
-            assert!(!units[1].is_unused());
-            if mode == MEDIUM_INTEGRATION_STAGE {
-                assert_eq!(units[2].unit, "path_camera_unit");
-                assert!(!units[2].is_unused());
+        let validator = vork_slang::Compiler::discover();
+        for several in [false, true] {
+            let medium = std::sync::Arc::make_mut(scene.medium.as_mut().unwrap());
+            if several {
+                medium.point_entries.push(medium.point_entries[0].clone());
+                medium.modules.push(medium.modules[0].clone());
+                scene.camera = None;
             }
+            let bank = 1..1 + medium.point_entries.len();
+            for mode in [MEDIUM_INTEGRATION_STAGE, MEDIUM_CONNECTION_STAGE] {
+                let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
+                let installed = scene.installed_stage_units(&target, &programs, mode, false)?;
+                let link = |driver: &str, scene: &crate::slang_forward::SlangScene, units: &[super::StageCode]| {
+                    let mut adapter = r.adapter_info.clone();
+                    adapter.driver_info = driver.into();
+                    super::vulkan_link_units(&adapter, scene, &programs, mode, units).map(|units| units.into_owned())
+                };
+                let digests = |units: &[super::StageCode]| units.iter().map(|u| u.digest).collect::<Vec<_>>();
 
-            r.adapter_info.driver_info = "620.70.06".into();
-            let callable = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &units, false)?;
-            assert!(callable.iter().map(|u| u.digest).eq(units.iter().map(|u| u.digest)));
-            assert_eq!(super::specialization_bytes(&scene, &programs, mode, &callable), units[1].bytes.len());
-            let warm = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
-            assert!(callable.iter().map(|u| u.digest).eq(warm.iter().map(|u| u.digest)));
+                // A driver that keeps state across the call starts on the prepared caller.
+                let called = link("620.70.06", &scene, &units)?;
+                assert_eq!(digests(&called), digests(&units));
+                let density: usize = units[bank.clone()].iter().map(|u| u.bytes.len()).sum();
+                assert_eq!(super::specialization_bytes(&scene, &programs, mode, &called), density);
 
-            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = true;
-            // Constant coefficients use the prepared caller even with a world.
-            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).homogeneous = true;
-            for installed_only in [false, true] {
-                let linked = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &units, installed_only)?;
-                assert!(linked.iter().map(|u| u.digest).eq(callable.iter().map(|u| u.digest)));
+                // 595 gets one program without any call, a sensor's included.
+                let sensors = units[bank.end..].iter().filter(|u| u.unit == "path_camera_unit").count();
+                assert_eq!(sensors, usize::from(!several && mode == MEDIUM_INTEGRATION_STAGE));
+                let joined = link("595.91.07", &scene, &units)?;
+                assert_eq!(joined.len(), 1);
+                assert!(count_op_execute_callable(&units[0].bytes) > 0);
+                assert_eq!(count_op_execute_callable(&joined[0].bytes), 0);
+                validator.validate_spirv(&joined[0].bytes)?;
+                assert_eq!(super::specialization_bytes(&scene, &programs, mode, &joined), 0);
+                // The background worker links the same program elsewhere.
+                assert_eq!(super::join_medium_programs(&units, 0)?[0].digest, joined[0].digest);
+                // A warm probe finds what installation linked.
+                assert_eq!(digests(&link("595.91.07", &scene, &installed)?), digests(&joined));
+
+                // A uniform world never calls its density in the segment loop.
+                let mut uniform = scene.clone();
+                let medium = std::sync::Arc::make_mut(uniform.medium.as_mut().unwrap());
+                medium.homogeneous = true;
+                medium.world_only = true;
+                assert_eq!(digests(&link("595.91.07", &uniform, &units)?), digests(&units));
             }
-            r.adapter_info.driver_info = "595.91.07".into();
-            assert!(super::use_direct_density(&r.adapter_info, &scene, mode));
-            r.adapter_info.driver_info = "620.70.06".into();
-            // A shared varying evaluator can bypass dispatch even on a driver
-            // that supports the callable version.
-            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).homogeneous = false;
-            let direct = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &units, false)?;
-            assert_ne!(direct[0].digest, callable[0].digest);
-            assert_eq!(super::specialization_bytes(&scene, &programs, mode, &direct), 0);
-            if mode == MEDIUM_INTEGRATION_STAGE {
-                assert!(direct[1].is_unused());
-                assert_eq!(direct[2].digest, units[2].digest);
-            } else {
-                assert_eq!(direct.len(), 1);
-            }
-            let warm = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
-            assert!(direct.iter().map(|u| u.digest).eq(warm.iter().map(|u| u.digest)));
-
-            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = false;
-            r.adapter_info.driver_info = "595.91.07".into();
-            let required = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
-            assert!(direct.iter().map(|u| u.digest).eq(required.iter().map(|u| u.digest)));
         }
         Ok(())
     }
@@ -6252,81 +6258,185 @@ mod tests {
         Ok(())
     }
 
-    /// Path stages that installing small scenes of each kind asks for: plain
-    /// triangles, curves, a world medium, glass implicit fields, thin film and
-    /// glass dispersion. Installation runs on the no-op device and compiles nothing.
+    /// One thing a scene can contain that changes which path programs it
+    /// installs. Scenes are built from these alone and in pairs.
+    struct SceneFeature {
+        name: &'static str,
+        /// The feature needs its own copies of shared programs. The ready-made
+        /// caches may leave out the copies that need two such features at once.
+        special: bool,
+        add: fn(&mut serde_json::Value),
+    }
+
+    const SCENE_FEATURES: &[SceneFeature] = {
+        use serde_json::{Value, json};
+        const fn plain(name: &'static str, add: fn(&mut Value)) -> SceneFeature { SceneFeature { name, special: false, add } }
+        const fn special(name: &'static str, add: fn(&mut Value)) -> SceneFeature { SceneFeature { name, special: true, add } }
+        fn mesh(doc: &mut Value, name: &str, geometry: &str, z: f32, material: Value) {
+            doc["materials"][name] = material;
+            doc["nodes"].as_array_mut().unwrap()
+                .push(json!({"type":"mesh","geometry":geometry,"materials":[name],"translation":[0,0,z]}));
+        }
+        fn field(doc: &mut Value, name: &str, z: f32, material: Value) {
+            let samples: Vec<f32> = (0..512).map(|i| {
+                let p = [i % 8, i / 8 % 8, i / 64].map(|v| 2. * v as f32 / 7. - 1.);
+                p.iter().map(|v| v * v).sum::<f32>().sqrt() - 0.7
+            }).collect();
+            doc["buffers"]["field"] = json!({"type":"f32","dims":[8,8,8],"data":samples});
+            doc["geometry"]["field"] = json!({"topology":"implicit","attributes":{"field":"field"}});
+            mesh(doc, name, "field", z, material);
+        }
+        fn fog(density: &str) -> Value {
+            json!({"program":{"source":format!("import vork;\nstruct Inputs {{}};\n\
+                MediumCoefficients medium(MediumContext ctx, Inputs inputs) {{ MediumCoefficients m; m.absorption = float3({density});\
+                m.scattering = float3(0.05); m.emission = float3(0.); m.anisotropy = 0.; return m; }}")}})
+        }
+        fn glass(inputs: Value) -> Value {
+            let mut all = json!({"base_weight":0,"transmission_weight":1,"specular_ior":1.5,"specular_roughness":0.02});
+            all.as_object_mut().unwrap().extend(inputs.as_object().unwrap().clone());
+            json!({"inputs":all})
+        }
+        fn surface(body: &str, lit: &str) -> Value {
+            json!({"program":{"source":format!("import vork; struct Inputs {{}};\n\
+                Closure surface(ShadingContext ctx, Inputs i) {{ {body} }}\n{lit}")}})
+        }
+        fn lit(body: &str) -> Value {
+            surface("return unlit(float3(0.));", &format!("Closure lit(ShadingContext ctx, Inputs i, Lighting light) {{ {body} }}"))
+        }
+        fn camera(doc: &mut Value, extra: &str) {
+            doc["nodes"][2]["material"] = json!({"program":{"source":format!("struct Inputs {{}};
+                CameraRay camera(CameraContext c, Inputs i) {{ CameraRay r = {{}}; r.origin=c.origin;
+                    r.direction=c.forward; r.t_min=.001; r.t_max=100.; return r; }}\n{extra}")}});
+        }
+        &[
+            plain("lamp", |doc| doc["nodes"].as_array_mut().unwrap()
+                .push(json!({"type":"light","shape":"rectangle","energy":3,"translation":[0,0,2],"size":0.2}))),
+            plain("unlit", |doc| mesh(doc, "unlit", "quad", -0.9, surface("return unlit(float3(.4));", ""))),
+            plain("emitter", |doc| mesh(doc, "emitter", "quad", -0.8,
+                surface("return unlit(float3(1. + abs(ctx.POSITION.x)));", ""))),
+            plain("half opacity", |doc| mesh(doc, "half", "quad", 0.3,
+                json!({"inputs":{"base_color":[0.8,0.2,0.2],"geometry_opacity":0.5}}))),
+            plain("cut-out", |doc| mesh(doc, "cut", "quad", 0.35, surface("Closure c = {}; c.base_color = float3(.1,.4,1.);\
+                c.geometry_opacity = step(.5, frac(ctx.POSITION.y * 4.)); return c;", ""))),
+            plain("cut-out glass", |doc| mesh(doc, "cut glass", "quad", 0.45, surface("Closure c = {}; c.transmission_weight = 1.;\
+                c.specular_roughness = 0.; c.geometry_opacity = step(.5, frac(ctx.POSITION.y * 4.)); return c;", ""))),
+            plain("glass sheet", |doc| mesh(doc, "sheet", "quad", 0.5,
+                glass(json!({"geometry_thin_walled":true,"specular_roughness":0})))),
+            plain("glass", |doc| mesh(doc, "glass", "box", 0.6, glass(json!({})))),
+            // Two solids whose boundary varies over the surface.
+            plain("patterned glass", |doc| {
+                doc["geometry"]["patterned"] = json!({"attributes":{"POSITION":"box p","pattern":"box mask"},"indices":"box i"});
+                for (name, z) in [("etched", 0.7), ("ground", 0.9)] {
+                    mesh(doc, name, "patterned", z, glass(json!({"specular_weight":{"attribute":"pattern"}})));
+                }
+            }),
+            plain("subsurface", |doc| mesh(doc, "skin", "box", -0.3,
+                json!({"inputs":{"subsurface_weight":1,"subsurface_color":[0.8,0.3,0.2]}}))),
+            plain("points", |doc| {
+                doc["buffers"]["sizes"] = json!({"type":"f32","data":[0.1,0.1]});
+                doc["buffers"]["ends"] = json!({"type":"vec3","data":[[0,-1,0],[0,1,0]]});
+                doc["geometry"]["points"] = json!({"topology":"points","widths":"sizes","attributes":{"POSITION":"ends"}});
+                mesh(doc, "dust", "points", 0., json!({"inputs":{"base_color":[0.5,0.5,0.5]}}));
+            }),
+            plain("curves", |doc| {
+                doc["buffers"]["sizes"] = json!({"type":"f32","data":[0.1,0.1]});
+                doc["buffers"]["ends"] = json!({"type":"vec3","data":[[0,-1,0],[0,1,0]]});
+                doc["buffers"]["counts"] = json!({"type":"u32","data":[2]});
+                doc["geometry"]["strand"] = json!({"topology":"curves","widths":"sizes","curve_vertex_counts":"counts",
+                    "attributes":{"POSITION":"ends"}});
+                mesh(doc, "strand", "strand", 0., json!({"inputs":{"base_color":[0.5,0.5,0.5]}}));
+            }),
+            plain("hair", |doc| {
+                doc["buffers"]["hair sizes"] = json!({"type":"f32","data":[0.01,0.01]});
+                doc["buffers"]["hair ends"] = json!({"type":"vec3","data":[[0.5,-1,0],[0.5,1,0]]});
+                doc["buffers"]["hair counts"] = json!({"type":"u32","data":[2]});
+                doc["geometry"]["hair"] = json!({"topology":"curves","widths":"hair sizes","curve_vertex_counts":"hair counts",
+                    "attributes":{"POSITION":"hair ends"}});
+                mesh(doc, "hair", "hair", 0., json!({"program":"std/hair","inputs":{}}));
+            }),
+            plain("lit", |doc| mesh(doc, "lit", "box", 0.1, lit("return unlit(light.direct);"))),
+            special("lit direction", |doc| mesh(doc, "toon", "box", 0.12, lit("return unlit(light.direct * light.direct_direction.z);"))),
+            // A reflecting lit closure can answer with film.
+            special("reflecting lit", |doc| mesh(doc, "gloss", "box", 0.15,
+                lit("Closure c = {}; c.base_color = light.direct; c.specular_roughness = .1; return c;"))),
+            special("film", |doc| mesh(doc, "film", "quad", 0., json!({"inputs":{"base_color":[0.8,0.8,0.8],"specular_roughness":0.2,
+                "thin_film_weight":1,"thin_film_thickness":0.42,"thin_film_ior":1.33}}))),
+            special("film glass", |doc| mesh(doc, "bubble", "box", 0.8,
+                glass(json!({"thin_film_weight":1,"thin_film_ior":2.2,"thin_film_thickness":0.12})))),
+            special("dispersion", |doc| mesh(doc, "prism", "box", 0.9, glass(json!({"transmission_dispersion_scale":1})))),
+            special("rough sheet", |doc| mesh(doc, "frosted", "quad", 1.,
+                glass(json!({"geometry_thin_walled":true,"specular_roughness":0.3})))),
+            special("sunlit pane", |doc| mesh(doc, "pane", "box", 1.1, glass(json!({"specular_roughness":0})))),
+            special("implicit field", |doc| field(doc, "water", -0.2, glass(json!({"specular_ior":1.333})))),
+            special("emitting field", |doc| field(doc, "glow", -0.4,
+                json!({"inputs":{"emission_luminance":8,"emission_color":[1,1,1]}}))),
+            special("world fog", |doc| doc["nodes"].as_array_mut().unwrap()
+                .push(json!({"type":"light","shape":"environment","color":[0.2,0.2,0.2],"energy":1,"medium":fog("0.02")}))),
+            special("bounded fog", |doc| mesh(doc, "mist", "box", 1.2, fog("0.02"))),
+            special("fog puffs", |doc| for z in [-3., -5.5] { mesh(doc, "puff", "box", z, fog("0.3")); }),
+            special("spatial fog", |doc| {
+                mesh(doc, "cloud", "box", 0., fog("200. * (1. + 5. * ctx.position.z)"));
+                doc["nodes"].as_array_mut().unwrap().last_mut().unwrap()["scale"] = json!([5,5,5]);
+            }),
+            special("image lamp", |doc| doc["nodes"].as_array_mut().unwrap().push(json!({"type":"light","shape":"rectangle","energy":3,
+                "translation":[0,0,2],"size":0.2,"face_image":{"file":"../vork-cli/tests/fixtures/ask-asset/paint.png"}}))),
+            special("spectral camera", |doc| camera(doc, "float3 sensor(SensorContext c, Inputs i) { return float3(c.path_length); }")),
+            special("curved light", |doc| {
+                doc["programs"]["bend"] = json!({"source":"import vork; struct Inputs {};\
+                    PropagationStep propagation(PropagationContext c, Inputs i) { PropagationStep s;\
+                    s.direction=normalize(c.direction+float3(.018,0,0)); s.distance=0.5; return s; }"});
+                doc["propagation"] = json!({"program":"bend","bounds":[[-8,-8,-8],[8,8,8]]});
+            }),
+        ]
+    };
+
+    /// One named scene document per list of feature names.
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    fn representative_installed_stages(backend: wgpu::Backend)
-        -> anyhow::Result<Vec<(&'static str, Vec<(crate::slang_forward::SlangScene, crate::programs::Programs, super::StageQueues)>)>> {
+    fn scene_documents(scenes: &[Vec<&'static str>]) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
         use serde_json::json;
-        let quad = json!({
-            "p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]]},
-            "n":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]]},
-            "i":{"type":"u32","data":[0,1,2,0,2,3]}});
-        let scene = |extra_buffers: serde_json::Value, geometry: serde_json::Value, materials: serde_json::Value,
-            nodes: serde_json::Value| {
-            let mut buffers = quad.clone();
-            buffers.as_object_mut().unwrap().extend(extra_buffers.as_object().unwrap().clone());
-            let mut all_geometry = json!({"quad":{"attributes":{"POSITION":"p","NORMAL":"n"},"indices":"i"}});
-            all_geometry.as_object_mut().unwrap().extend(geometry.as_object().unwrap().clone());
-            let mut all_nodes = vec![
-                json!({"type":"mesh","geometry":"quad","materials":["floor"],"translation":[0,0,-1],"scale":[4,4,1]}),
-                json!({"type":"light","shape":"sun","energy":2}),
-                json!({"type":"camera","name":"camera","translation":[0,0,6],"target":[0,0,0]})];
-            all_nodes.extend(nodes.as_array().unwrap().iter().cloned());
-            let mut all_materials = json!({"floor":{"inputs":{"base_color":[0.6,0.6,0.6]}}});
-            all_materials.as_object_mut().unwrap().extend(materials.as_object().unwrap().clone());
-            json!({"version":2, "buffers":buffers, "geometry":all_geometry, "materials":all_materials, "nodes":all_nodes,
-                "render":{"camera":"camera","resolution":[16,16],"background":[0.1,0.1,0.1]}})
-        };
-        let mut field = Vec::new();
-        for z in 0..8 { for y in 0..8 { for x in 0..8 {
-            let p = [x, y, z].map(|v| 2. * v as f32 / 7. - 1.);
-            field.push(p.iter().map(|v| v * v).sum::<f32>().sqrt() - 0.7);
-        }}}
-        let medium = "import vork;\nstruct Inputs {};\nMediumCoefficients medium(MediumContext ctx, Inputs inputs) {\
-            MediumCoefficients m; m.absorption = float3(0.02); m.scattering = float3(0.05); m.emission = float3(0.); m.anisotropy = 0.; return m;}";
-        let (positions, indices) = crate::modelling::box_columns([2.; 3]);
-        let mut sensor_carrier = scene(
-            json!({"positions":{"type":"vec3","data":positions},"indices":{"type":"u32","data":indices}}),
-            json!({"carrier":{"attributes":{"POSITION":"positions"},"indices":"indices"}}),
-            json!({"fog":{"program":{"source":medium.replace("float3(0.02)", "float3(200. * (1. + ctx.position.z))")}}}),
-            json!([{"type":"mesh","geometry":"carrier","materials":["fog"]}]));
-        sensor_carrier["nodes"][2]["material"] = json!({"program":{"source":"struct Inputs {};
-            CameraRay camera(CameraContext c, Inputs i) { CameraRay r = {}; r.origin=c.origin;
-                r.direction=c.forward; r.t_min=.001; r.t_max=100.; return r; }
-            float3 sensor(SensorContext c, Inputs i) { return float3(c.path_length); }"}});
-        let documents = [
-            ("spatial sensor", sensor_carrier),
-            ("plain triangles", scene(json!({}), json!({}), json!({}), json!([]))),
-            ("multiple lamps", scene(json!({}), json!({}), json!({}),
-                json!([{"type":"light","shape":"rectangle","energy":3,"translation":[0,0,2]}]))),
-            ("curves", scene(
-                json!({"cp":{"type":"vec3","data":[[0,-1,0],[0,1,0]]},"cw":{"type":"f32","data":[0.1,0.1]},"cn":{"type":"u32","data":[2]}}),
-                json!({"strand":{"topology":"curves","widths":"cw","curve_vertex_counts":"cn","attributes":{"POSITION":"cp"}}}),
-                json!({}), json!([{"type":"mesh","geometry":"strand","materials":["floor"]}]))),
-            ("medium", scene(json!({}), json!({}),
-                json!({"fog":{"program":{"source":medium}}}),
-                json!([{"type":"light","shape":"environment","color":[0.2,0.2,0.2],"energy":1,"medium":"fog"}]))),
-            ("fog with emitting field", scene(
-                json!({"field":{"type":"f32","dims":[8,8,8],"data":field}}),
-                json!({"field":{"topology":"implicit","attributes":{"field":"field"}}}),
-                json!({"fog":{"program":{"source":medium}}, "glow":{"inputs":{"emission_luminance":8,"emission_color":[1,1,1]}}}),
-                json!([{"type":"light","shape":"environment","energy":1,"medium":"fog"},
-                    {"type":"mesh","geometry":"field","materials":["glow"]}]))),
-            ("implicit fields", scene(
-                json!({"field":{"type":"f32","dims":[8,8,8],"data":field}}),
-                json!({"field":{"topology":"implicit","attributes":{"field":"field"}}}),
-                json!({"glass":{"inputs":{"base_weight":0,"transmission_weight":1,"specular_ior":1.333}}}),
-                json!([{"type":"mesh","geometry":"field","materials":["glass"]}]))),
-            ("film", scene(json!({}), json!({}),
-                json!({"film":{"inputs":{"base_color":[0.8,0.8,0.8],"specular_roughness":0.2,
-                    "thin_film_weight":1,"thin_film_thickness":0.42,"thin_film_ior":1.33}}}),
-                json!([{"type":"mesh","geometry":"quad","materials":["film"]}]))),
-            ("dispersion", scene(json!({}), json!({}),
-                json!({"prism":{"inputs":{"base_weight":0,"transmission_weight":1,"specular_ior":1.5,"transmission_dispersion_scale":1}}}),
-                json!([{"type":"mesh","geometry":"quad","materials":["prism"]}]))),
-        ];
+        let (positions, indices) = crate::modelling::box_columns([0.4; 3]);
+        let base = json!({"version":2,
+            "buffers":{
+                "p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]]},
+                "n":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]]},
+                "i":{"type":"u32","data":[0,1,2,0,2,3]},
+                "box mask":{"type":"f32","data":vec![0.5; positions.len()]}, "box p":{"type":"vec3","data":positions}, "box i":{"type":"u32","data":indices}},
+            "geometry":{
+                "quad":{"attributes":{"POSITION":"p","NORMAL":"n"},"indices":"i"},
+                "box":{"attributes":{"POSITION":"box p"},"indices":"box i"}},
+            "materials":{"floor":{"inputs":{"base_color":[0.6,0.6,0.6]}}},
+            "nodes":[
+                {"type":"mesh","geometry":"quad","materials":["floor"],"translation":[0,0,-1],"scale":[4,4,1]},
+                {"type":"light","shape":"sun","energy":2},
+                {"type":"camera","name":"camera","translation":[0,0,6],"target":[0,0,0]}],
+            "render":{"camera":"camera","resolution":[16,16],"background":[0.1,0.1,0.1]}});
+        let mut documents = Vec::new();
+        for features in scenes {
+            let name = if features.is_empty() { "plain triangles".into() } else { features.join(" + ") };
+            let mut document = base.clone();
+            for &feature in features {
+                let feature = SCENE_FEATURES.iter().find(|f| f.name == feature)
+                    .ok_or_else(|| anyhow::anyhow!("unknown scene feature {feature}"))?;
+                (feature.add)(&mut document);
+            }
+            documents.push((name, document));
+        }
+        Ok(documents)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[allow(clippy::type_complexity)]
+    fn installed_scenes(backend: wgpu::Backend, scenes: &[Vec<&'static str>])
+        -> anyhow::Result<Vec<(String, Vec<(crate::slang_forward::SlangScene, crate::programs::Programs, super::StageQueues)>)>> {
+        installed_documents(backend, scene_documents(scenes)?)
+    }
+
+    /// Install each document on the no-op device, compiling nothing, and return
+    /// the path stages each install asked for.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[allow(clippy::type_complexity)]
+    fn installed_documents(backend: wgpu::Backend, documents: Vec<(String, serde_json::Value)>)
+        -> anyhow::Result<Vec<(String, Vec<(crate::slang_forward::SlangScene, crate::programs::Programs, super::StageQueues)>)>> {
         let mut renderer = pollster::block_on(crate::Renderer::create(
             crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
         ))?;
@@ -6334,7 +6444,8 @@ mod tests {
         let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
         let mut installed = Vec::new();
         for (name, document) in documents {
-            let mut scene: vork_scene::v2::Scene = vork_scene::v2::from_test_value(document)?;
+            let mut scene: vork_scene::v2::Scene = vork_scene::v2::from_test_value(document)
+                .map_err(|error| anyhow::Error::from(error).context(format!("read {name}")))?;
             scene.render.settings = settings.clone();
             super::INSTALLED_STAGES.set(Some(Vec::new()));
             let result = renderer.install(scene, std::path::Path::new("."));
@@ -6379,9 +6490,185 @@ mod tests {
         Ok(())
     }
 
+    /// A program of the exhaustive catalogue, and why the ready-made caches
+    /// leave it out (`None` when they carry it).
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    struct CatalogueProgram { job: super::WarmJob, left_out: Option<&'static str> }
+
+    /// The exhaustive catalogue by cache key.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    fn ready_made_programs(backend: wgpu::Backend, target: &crate::slang_forward::PathTarget)
+        -> anyhow::Result<std::collections::BTreeMap<String, CatalogueProgram>> {
+        let empty = crate::programs::Programs::default();
+        let key = |(scene, mode, flight): &super::WarmJob| {
+            anyhow::Context::context(scene.path_stage_engine_key(target, &empty, *mode, *flight)?, "a catalogue stage is not a fixed engine")
+        };
+        let mut programs = std::collections::BTreeMap::new();
+        for job in super::setup_jobs(backend, &[], true)? {
+            let left_out = if backend == wgpu::Backend::Vulkan {
+                super::RELEASE_OMISSIONS.iter().find(|o| (o.applies)(&job.0, job.1, job.2)).map_or("left out without a reason", |o| o.reason)
+            } else { "left to exhaustive setup" };
+            programs.insert(key(&job)?, CatalogueProgram { job, left_out: Some(left_out) });
+        }
+        for job in super::release_jobs(backend)? {
+            programs.get_mut(&key(&job)?).expect("ready-made programs come from the exhaustive catalogue").left_out = None;
+        }
+        // An optional program that plain setup prepares must not be left out.
+        for job in super::setup_jobs(backend, &[], false)? {
+            anyhow::ensure!(programs[&key(&job)?].left_out.is_none(), "{backend:?}: plain setup prepares stage {} but the ready-made caches lack it", job.1);
+        }
+        Ok(programs)
+    }
+
+    /// The fixed programs one installation renders with. Vulkan uses the general
+    /// lamp and Fresnel engines when an exact specialization is not warm.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    fn installed_programs(backend: wgpu::Backend, target: &crate::slang_forward::PathTarget,
+        scene: &crate::slang_forward::SlangScene, programs: &crate::programs::Programs, queues: super::StageQueues)
+        -> anyhow::Result<Vec<(u32, String)>> {
+        let mut scene = scene.clone();
+        if backend == wgpu::Backend::Vulkan {
+            scene.shared_lamp_hits = false;
+            scene = super::general_surface_scene(&scene, crate::slang_forward::SURFACE_STAGE, true);
+        }
+        let mut keys = Vec::new();
+        for (_, mode, flight) in queues.stages(scene.medium.is_some()) {
+            keys.extend(scene.path_stage_engine_key(target, programs, mode, flight)?.map(|key| (mode, key)));
+        }
+        Ok(keys)
+    }
+
+    /// Features with programs that no catalogue prepares: curved light traces
+    /// with programs that follow the scene's geometry, and a lamp that shows an
+    /// image changes every stage.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    const UNPREPARED_FEATURES: [&str; 2] = ["curved light", "image lamp"];
+
+    /// Single features whose own programs the ready-made caches leave out.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    fn left_out_features(backend: wgpu::Backend) -> &'static [&'static str] {
+        if backend == wgpu::Backend::Vulkan { &["sunlit pane", "curved light", "image lamp"] }
+        else { &["dispersion", "rough sheet", "sunlit pane", "implicit field", "emitting field", "curved light", "image lamp"] }
+    }
+
+    /// The ready-made caches carry every program a scene installs with any one
+    /// special feature next to anything ordinary. Only the features named above
+    /// and programs that need two special features at once may be left out.
+    /// `RELEASE_OMISSIONS` says why for Vulkan; Metal ships its plain setup.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn ready_made_programs_cover_installed_scenes() -> anyhow::Result<()> {
+        let mut scenes = vec![vec![]];
+        for (i, a) in SCENE_FEATURES.iter().enumerate() {
+            scenes.push(vec![a.name]);
+            scenes.extend(SCENE_FEATURES[i + 1..].iter().filter(|b| a.special || b.special).map(|b| vec![a.name, b.name]));
+        }
+        // Growth is a decision: each program adds to every download and to setup.
+        let check = |backend: wgpu::Backend, ready_made: usize| -> anyhow::Result<()> {
+            use std::collections::BTreeSet;
+            let store = tempfile::tempdir()?;
+            let target = crate::slang_forward::PathTarget::for_keys(backend == wgpu::Backend::Metal, true,
+                crate::disk_cache::Store::for_test(store.path().into()));
+            let catalogue = ready_made_programs(backend, &target)?;
+            let mut used = BTreeSet::new();
+            let mut wrong = BTreeSet::new();
+            let mut incomplete = BTreeSet::new();
+            for (features, (name, installs)) in scenes.iter().zip(installed_scenes(backend, &scenes)?) {
+                let special = features.iter().filter(|&&f| SCENE_FEATURES.iter().any(|s| s.special && s.name == f)).count();
+                let left_out = features.iter().any(|f| left_out_features(backend).contains(f));
+                for (scene, programs, queues) in installs {
+                    for (mode, key) in installed_programs(backend, &target, &scene, &programs, queues)? {
+                        // Caustics from ordinary glass are a second special feature inside fog.
+                        let special = special
+                            + usize::from(scene.path_photons && mode == crate::slang_forward::MEDIUM_INTEGRATION_STAGE);
+                        let reason = match catalogue.get(&key) {
+                            None if special > 1 => continue,
+                            None if features.iter().any(|f| UNPREPARED_FEATURES.contains(f)) => "not in the exhaustive catalogue",
+                            // Sunlit panes trace inline rays here, which `check_compute_surface` refuses in a prepared program.
+                            None if scene.pane_connection && mode == crate::slang_forward::PHOTON_SURFACE_STAGE => "not in the exhaustive catalogue",
+                            None => { wrong.insert(format!("{name}: stage {mode}: not in the exhaustive catalogue")); continue }
+                            Some(CatalogueProgram { left_out: Some(reason), .. }) => reason,
+                            Some(_) => { used.insert(key); continue }
+                        };
+                        if let [feature] = features[..] { incomplete.insert(feature); }
+                        if !left_out && special < 2 {
+                            wrong.insert(format!("{name}: stage {mode}: {reason}"));
+                        }
+                    }
+                }
+            }
+            for feature in left_out_features(backend) {
+                if !incomplete.contains(feature) { wrong.insert(format!("{feature}: named as left out, but ready-made")); }
+            }
+            let ready: Vec<_> = catalogue.iter().filter(|(_, program)| program.left_out.is_none()).collect();
+            if backend == wgpu::Backend::Vulkan {
+                for omission in super::RELEASE_OMISSIONS {
+                    if !catalogue.values().any(|p| (omission.applies)(&p.job.0, p.job.1, p.job.2)) {
+                        wrong.insert(format!("omission matches no program: {}", omission.reason));
+                    }
+                }
+                for (key, CatalogueProgram { job: (scene, mode, _), .. }) in &ready {
+                    // Kept sessions pick the first-output walker, and only burning
+                    // grids make a volume emit; the emitting-volume test covers both.
+                    let elsewhere = super::MediumFirstOutputs::from_stage(*mode).is_some()
+                        || scene.medium.as_ref().is_some_and(|m| m.volume_emitters)
+                        || scene.path_field_sources && scene.medium.as_ref().is_some_and(|m| m.spatial_majorants);
+                    if !used.contains(*key) && !elsewhere { wrong.insert(format!("stage {mode} is ready-made but no scene installs it: {key}")); }
+                }
+            }
+            if ready.len() != ready_made { wrong.insert(format!("{} ready-made programs, expected {ready_made}", ready.len())); }
+            anyhow::ensure!(wrong.is_empty(), "{backend:?}:\n{}", wrong.into_iter().collect::<Vec<_>>().join("\n"));
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let metal = scope.spawn(|| check(wgpu::Backend::Metal, 122));
+            let vulkan = check(wgpu::Backend::Vulkan, 84);
+            metal.join().unwrap().and(vulkan)
+        })
+    }
+
+    /// Every program a world of `std/height_fog` joins is in the ready-made caches,
+    /// and they carry no other joined program.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn ready_made_programs_cover_height_fog() -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        let mut documents = scene_documents(&[vec![], vec!["glass"]])?;
+        for (_, document) in &mut documents {
+            document["materials"]["fog"] = serde_json::json!({"program": "std/height_fog", "inputs": {"density": 0.05}});
+            document["nodes"].as_array_mut().unwrap()
+                .push(serde_json::json!({"type": "light", "shape": "environment", "energy": 0.5, "medium": "fog"}));
+        }
+        let mut r = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        r.adapter_info.backend = wgpu::Backend::Vulkan;
+        let joined = |scene: &crate::slang_forward::SlangScene, programs: &crate::programs::Programs, mode| -> anyhow::Result<_> {
+            let code = scene.path_stage_code(&r, programs, mode, false, None)?;
+            Ok((mode, super::join_medium_programs(&code, programs.callable_count() as usize)?[0].digest.to_hex().to_string()))
+        };
+        let mut ready = BTreeSet::new();
+        for (scene, mode, _) in super::fog_world_jobs(&crate::std_warm::fog_world(&r)?)? {
+            anyhow::ensure!(super::runs_density(&scene, mode), "stage {mode} would ship without its density");
+            anyhow::ensure!(ready.insert(joined(&scene, &Default::default(), mode)?), "stage {mode} is listed twice");
+        }
+        let mut used = BTreeSet::new();
+        for (_, installs) in installed_documents(wgpu::Backend::Vulkan, documents)? {
+            for (scene, programs, queues) in installs {
+                for (_, mode, _) in queues.stages(true).filter(|&(_, mode, _)| super::runs_density(&scene, mode)) {
+                    used.insert(joined(&scene, &programs, mode)?);
+                }
+            }
+        }
+        assert_eq!(ready, used);
+        Ok(())
+    }
+
+    /// The release scenes, the examples and the private cold-start corpus open
+    /// from the ready-made Vulkan caches without compiling a fixed program.
     #[cfg(all(vork_private_tests, target_os = "linux"))]
     #[test]
-    fn release_seed_covers_installed_path_engines() -> anyhow::Result<()> {
+    fn ready_made_programs_cover_the_release_corpus() -> anyhow::Result<()> {
         use std::collections::BTreeSet;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../scripts/release-shader-scenes.json"))?;
@@ -6395,20 +6682,16 @@ mod tests {
             .arg(root.join("bench/cold-corpus/release-scenes.py")).arg(generated.path()).status()?;
         anyhow::ensure!(status.success(), "could not generate release scenes");
         let paths: Vec<std::path::PathBuf> = serde_json::from_reader(std::fs::File::open(generated.path().join("paths.json"))?)?;
+        let backend = wgpu::Backend::Vulkan;
         let mut renderer = pollster::block_on(crate::Renderer::create(
             crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
         ))?;
-        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        renderer.adapter_info.backend = backend;
         let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
         let store = tempfile::tempdir()?;
         let target = crate::slang_forward::PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
-        let empty = crate::programs::Programs::default();
-        let mut keys = BTreeSet::new();
-        for (scene, mode, flight) in super::release_base_jobs(wgpu::Backend::Vulkan)? {
-            keys.extend(scene.path_stage_engine_key(&target, &empty, mode, flight)?);
-        }
-        use super::ReleaseFeature::*;
-        let mut rows = BTreeSet::new();
+        let catalogue = ready_made_programs(backend, &target)?;
+        let mut misses = BTreeSet::new();
         for path in scenes.chain(paths).collect::<BTreeSet<_>>() {
             let name = path.display();
             let mut scene = crate::load_scene_document(&path)?;
@@ -6419,67 +6702,15 @@ mod tests {
             let result = renderer.install(scene, path.parent().unwrap());
             let installed = super::INSTALLED_STAGES.take().unwrap();
             result.map_err(|e| e.context(format!("install {name}")))?;
-            for (mut scene, programs, queues) in installed {
-                // Vulkan falls back to the general lamp and Fresnel engines
-                // when the exact specialization has not been warmed.
-                scene.shared_lamp_hits = false;
-                scene = super::general_surface_scene(&scene, crate::slang_forward::SURFACE_STAGE, true);
-                // Emission proposals are independent of the optical thickness
-                // that selects spatial tracking. Exercise both layouts.
-                let thin = scene.medium.as_ref().filter(|m| m.volume_emitters && m.spatial_majorants).map(|_| {
-                    let mut thin = scene.clone();
-                    std::sync::Arc::make_mut(thin.medium.as_mut().unwrap()).spatial_majorants = false;
-                    thin
-                });
-                for scene in std::iter::once(scene).chain(thin) {
-                    for (_, mode, flight) in queues.stages(scene.medium.is_some()) {
-                        if let Some(key) = scene.path_stage_engine_key(&target, &programs, mode, flight)?
-                            && !keys.contains(&key) {
-                            anyhow::ensure!(!flight, "{name}: unexpected flight stage {mode}");
-                            let mut features = Vec::new();
-                            if scene.path_photons { features.push(Photons); }
-                            if scene.camera.as_ref().is_some_and(|c| c.sensor) { features.push(Sensor); }
-                            if let Some(m) = &scene.medium {
-                                if m.spatial_majorants { features.push(Spatial); }
-                                if m.volume_emitters { features.push(Volume); }
-                                if m.world_only { features.push(World); }
-                                if m.repeated_homogeneous_binding { features.push(Repeated); }
-                            }
-                            if scene.path_field_sources { features.push(Fields); }
-                            if programs.has_lit_direction() { features.push(Direction); }
-                            if scene.thin_sheet_connection { features.push(Thin); }
-                            if !scene.surface_response.no_film() || programs.has_reflecting_lit() { features.push(Film); }
-                            if scene.split_shadow { features.push(Split); }
-                            if scene.dispersion_only { features.push(Dispersion); }
-                            let matches = |flags: &[_]| -> anyhow::Result<bool> {
-                                Ok(super::release_scene(flags).path_stage_engine_key(&target, &empty, mode, false)?.as_ref() == Some(&key))
-                            };
-                            anyhow::ensure!(matches(&features)?, "{name}: cannot project stage {mode} {features:?}");
-                            // Drop inputs that do not affect this stage's compiler key.
-                            for i in (0..features.len()).rev() {
-                                let f = features.remove(i);
-                                if !matches(&features)? { features.insert(i, f); }
-                            }
-                            keys.insert(key);
-                            rows.insert((mode, features));
-                        }
-                    }
+            for (scene, programs, queues) in installed {
+                for (mode, key) in installed_programs(backend, &target, &scene, &programs, queues)? {
+                    let reason = catalogue.get(&key).map_or(Some("not in the exhaustive catalogue"), |program| program.left_out);
+                    if let Some(reason) = reason { misses.insert(format!("{name}: stage {mode}: {reason}")); }
                 }
             }
         }
-        let mut table = String::from("// Generated by release_seed_covers_installed_path_engines.\n&[\n");
-        for (mode, features) in rows {
-            table.push_str(&format!("    ({mode}, &{features:?}),\n"));
-        }
-        table.push_str("]\n");
-        if let Some(output) = std::env::var_os("VORK_TEST_RELEASE_STAGES_DUMP") {
-            std::fs::write(output, &table)?;
-        }
-        let mut warmed = BTreeSet::new();
-        for (scene, mode, flight) in super::release_jobs(wgpu::Backend::Vulkan)? {
-            warmed.extend(scene.path_stage_engine_key(&target, &empty, mode, flight)?);
-        }
-        anyhow::ensure!(keys.is_subset(&warmed), "missing installed engines, regenerate release_stages.rs with VORK_TEST_RELEASE_STAGES_DUMP:\n{table}");
+        anyhow::ensure!(misses.is_empty(), "scenes compile fixed programs at their first picture:\n{}",
+            misses.into_iter().collect::<Vec<_>>().join("\n"));
         Ok(())
     }
 
@@ -6554,18 +6785,21 @@ mod tests {
             }));
             let key = sensor_fog.path_stage_engine_key(&target, &empty, 32, false)?.unwrap();
             anyhow::ensure!(all.contains(&key), "{backend:?}: missing fixed stage 32 for sensor and repeated binding");
-            for (name, installs) in representative_installed_stages(backend)? {
+            for (name, installs) in installed_scenes(backend, &[
+                vec![], vec!["lamp"], vec!["curves"], vec!["film"], vec!["dispersion"], vec!["implicit field"], vec!["world fog"],
+                vec!["world fog", "emitting field"], vec!["spatial fog", "spectral camera"],
+            ])? {
                 // Each scene must keep the fact it stands for and reach the stage it specializes.
                 use crate::slang_forward::{SHADOW_SHADING_STAGE, SURFACE_STAGE, SurfaceResponse};
-                let (represents, stage): (fn(&crate::slang_forward::SlangScene) -> bool, u32) = match name {
-                    "spatial sensor" => (|scene| scene.medium.as_ref().is_some_and(|m| m.spatial_majorants)
+                let (represents, stage): (fn(&crate::slang_forward::SlangScene) -> bool, u32) = match name.as_str() {
+                    "spatial fog + spectral camera" => (|scene| scene.medium.as_ref().is_some_and(|m| m.spatial_majorants)
                         && scene.camera.as_ref().is_some_and(|c| c.sensor), 32),
-                    "multiple lamps" => (|scene| scene.shared_lamp_hits, SURFACE_STAGE),
+                    "lamp" => (|scene| scene.shared_lamp_hits, SURFACE_STAGE),
                     "curves" => (|scene| scene.native_curves, SURFACE_STAGE),
-                    "medium" => (|scene| scene.medium.is_some(), SURFACE_STAGE),
-                    "fog with emitting field" => (|scene| scene.medium.is_some() && scene.path_field_sources,
+                    "world fog" => (|scene| scene.medium.is_some(), SURFACE_STAGE),
+                    "world fog + emitting field" => (|scene| scene.medium.is_some() && scene.path_field_sources,
                         crate::slang_forward::MEDIUM_LIGHT_SOURCES_STAGE),
-                    "implicit fields" => (|scene| scene.path_fields, SHADOW_SHADING_STAGE),
+                    "implicit field" => (|scene| scene.path_fields, SHADOW_SHADING_STAGE),
                     "film" => (|scene| scene.surface_response == SurfaceResponse::Full, SURFACE_STAGE),
                     "dispersion" => (|scene| scene.dispersion_only, SURFACE_STAGE),
                     _ => (|_| true, SURFACE_STAGE),
@@ -6584,13 +6818,13 @@ mod tests {
                         } else { key.clone() };
                         fixed += 1;
                         lines.push(format!("{backend:?} scene={name:?} stage={mode} flight={flight} plain={} {key}", plain.contains(&plain_key)));
-                        if backend == wgpu::Backend::Vulkan && matches!(name, "plain triangles" | "multiple lamps" | "film") && plain.contains(&plain_key) {
+                        if backend == wgpu::Backend::Vulkan && matches!(name.as_str(), "plain triangles" | "lamp" | "film") && plain.contains(&plain_key) {
                             anyhow::ensure!(first_picture_keys.contains(&plain_key),
                                 "{name}: plain setup defers first-picture stage {mode}");
                         }
                         let plain_required = name == "plain triangles"
                             || (backend == wgpu::Backend::Metal && mode == crate::slang_forward::MEDIUM_LIGHT_SOURCES_STAGE
-                                && matches!(name, "medium" | "fog with emitting field"));
+                                && matches!(name.as_str(), "world fog" | "world fog + emitting field"));
                         if !all.contains(&key) || plain_required && !plain.contains(&plain_key) {
                             misses.push(format!("{backend:?} {name}: stage {mode} (flight {flight}) installs an engine \
                                 {} setup does not prepare: {key}", if all.contains(&key) { "plain" } else { "exhaustive" }));
@@ -6798,7 +7032,7 @@ mod tests {
                 if !filtered {
                     let plan = super::metal_caller_plan(mode, stage.callable_table, false);
                     for table in plan.warm_tables(false).into_iter().flatten() {
-                        super::metal::caller(source, stage.callable_table, table)
+                        super::metal::caller(source, stage.callable_table, table, false)
                             .with_context(|| format!("metal::caller failed for mode={mode} flight={flight} table={table}"))?;
                     }
                 }
@@ -6895,8 +7129,9 @@ mod tests {
         medium.homogeneous = true;
         medium.repeated_homogeneous_binding = true;
         assert!(bg.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE));
+        // Joining takes any number of compiled programs. Metal compiles one from source.
         std::sync::Arc::get_mut(scene.medium.as_mut().unwrap()).unwrap().point_entries.push("smoke".into());
-        assert!(!bg.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE));
+        assert_eq!(bg.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE), cfg!(not(target_os = "macos")));
 
         // Non-macOS also specializes authored surface (non-empty direct slots) and
         // traversal stages with 1..=8 active callables, declining >8 or empty sets.
@@ -7379,20 +7614,6 @@ mod tests {
         assert!(flight_surface[0].builtin_compute, "flight=true SURFACE_STAGE must also use callable-free compute");
         assert_eq!(authored.len(), 1);
         assert!(!authored[0].builtin_compute);
-        let count_op_execute_callable = |bytes: &[u8]| -> usize {
-            assert_eq!(bytes.len() % 4, 0);
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let mut i = 5;
-            let mut hits = 0;
-            while i < words.len() {
-                let wc = (words[i] >> 16) as usize;
-                let op = words[i] & 0xffff;
-                assert!(wc > 0 && i + wc <= words.len());
-                if op == 4446 { hits += 1; }
-                i += wc;
-            }
-            hits
-        };
         assert_eq!(count_op_execute_callable(&surface[0].bytes), 0, "SURFACE_STAGE must not invoke OpExecuteCallableKHR");
         assert_eq!(count_op_execute_callable(&flight_surface[0].bytes), 0, "flight=true SURFACE_STAGE must not invoke OpExecuteCallableKHR");
         assert!(count_op_execute_callable(&authored[0].bytes) > 0, "AUTHORED_SURFACE_STAGE must invoke OpExecuteCallableKHR");

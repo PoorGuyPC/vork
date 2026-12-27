@@ -547,8 +547,12 @@ fn create_vulkan_pipeline(
         let _driver = vork_slang::progress::driver_guard();
         let _progress = vork_slang::progress::Job::pipeline(&label);
         let driver_start = std::time::Instant::now();
+        // A lookup forbids the driver to compile, so the last call tells where
+        // the pipeline came from.
+        let compiled = std::cell::Cell::new(true);
         let create = |cache: Option<&wgpu::hal::vulkan::PipelineCache>| {
-            let call = |raw, flags| unsafe {
+            let call = |raw, flags: vk::PipelineCreateFlags| unsafe {
+                compiled.set(!flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
                 match info {
                     PipelineInfo::Compute(info) => {
                         device.create_compute_pipelines(raw, &[info.flags(info.flags | flags)], None)
@@ -587,6 +591,10 @@ fn create_vulkan_pipeline(
                 crate::failure::PipelineFailure::error(message)
             })?;
         let driver_end = std::time::Instant::now();
+        if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+            let origin = if compiled.get() { "compiled" } else { "found" };
+            vork_slang::progress::line(format!("path pipeline {origin}: {label} {recipe}"));
+        }
         unsafe { hal.set_object_name(pipelines[0], &label) };
         crate::timing::creation(
             d,

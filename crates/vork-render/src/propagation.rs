@@ -72,7 +72,7 @@ mod tests {
                 let stage = &code[0];
                 let source = std::str::from_utf8(&stage.bytes)?;
                 assert_eq!(stage.callable_table, source.contains("[[buffer(30)]]"), "stage {mode}, coverage={coverage}");
-                passes::path::metal::caller(source, stage.callable_table, code.len() > 1)?;
+                passes::path::metal::caller(source, stage.callable_table, code.len() > 1, passes::path::metal::units_read_lookups(&code[1..])?)?;
             }
         }
         Ok(())

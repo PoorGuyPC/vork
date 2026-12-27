@@ -207,7 +207,7 @@ impl Mesh {
             let (du, dv) = (v - u, w - u);
             let determinant = du.perp_dot(dv);
             let tangent = (ab * dv.y - ac * du.y) * determinant.signum();
-            let bitangent = (ac * du.x - ab * dv.x) * determinant.signum();
+            let position_dv = (ac * du.x - ab * dv.x) * determinant.signum();
             let geometric = ab
                 .cross(ac)
                 .try_normalize()
@@ -226,10 +226,8 @@ impl Mesh {
                     .unwrap_or_else(|| normal.any_orthonormal_vector());
                 let sign = if authored.is_some() && frame[3] != 0. {
                     frame[3].signum()
-                } else if normal.cross(t).dot(bitangent) < 0. {
-                    -1.
                 } else {
-                    1.
+                    crate::tangent_space::handedness(normal, t, position_dv) as f32
                 };
                 self.channels.0[tangent_channel].1.values[i as usize] = [t.x as f32, t.y as f32, t.z as f32, sign];
             }

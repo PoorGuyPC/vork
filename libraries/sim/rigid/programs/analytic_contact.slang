@@ -96,12 +96,14 @@ float3 coreSupportWorld(BodyShape s, float3 dir) {
         return s.pos + signY * s.axisY;
     }
     if (s.kind == SHAPE_CYLINDER) {
-        float c = dot(s.axisY, dir);
-        float signY = c >= 0.0 ? s.halfHeight : -s.halfHeight;
-        float3 rad = dir - c * s.axisY;
-        float r2 = dot(rad, rad);
-        float3 rim = r2 > 1e-16 ? (s.radius * rsqrt(r2)) * rad : float3(0.0);
-        return s.pos + signY * s.axisY + rim;
+        // Resolve the rim in the cylinder's own frame, where it lies in the cap
+        // plane by construction. Subtracting the axial part of a world direction
+        // instead leaves rounding along the axis when dir is the axis, and
+        // normalising that residue moves the cap by a whole radius.
+        float3 d = unrotVec(s.rot, dir);
+        float r2 = dot(d.xz, d.xz);
+        float2 rim = r2 > 1e-16 ? (s.radius * rsqrt(r2)) * d.xz : float2(0.0);
+        return s.pos + rotVec(s.rot, float3(rim.x, d.y >= 0.0 ? s.halfHeight : -s.halfHeight, rim.y));
     }
     float3 localDir = unrotVec(s.rot, dir);
     return s.pos + rotVec(s.rot, localSupportPoint(s.id, localDir));
@@ -270,6 +272,11 @@ void simplexClosest4(inout Simplex s, out float3 v, out float3 pa, out float3 pb
     v = bestV; pa = bestA; pb = bestB;
 }
 
+// Returns true only when the support plane across v proves the separation that v
+// claims. Ordinary convergence proves it to 1e-6 (absolute, relative above length 1).
+// On a wide face rounding can stall the walk on a v that is too long, even for cores
+// that overlap. So a walk that repeats a point or runs out of steps must prove 99% of
+// |v|, and an unproven v is left to the axis search.
 bool runGjk(BodyShape sa, BodyShape sb, inout Simplex s,
             out float3 v, out float3 pa, out float3 pb) {
     float3 dir = sa.pos - sb.pos;
@@ -299,7 +306,7 @@ bool runGjk(BodyShape sa, BodyShape sb, inout Simplex s,
         for (uint i = 0u; i < s.n; ++i) {
             if (dot(s.w[i] - w, s.w[i] - w) <= 1e-12) dup = true;
         }
-        if (dup) return true;
+        if (dup) return -wDot > 0.99 * sqrt(dist2);
         s.w[s.n] = w; s.a[s.n] = supA; s.b[s.n] = supB;
         s.n++;
         bool inside = false;
@@ -310,7 +317,8 @@ bool runGjk(BodyShape sa, BodyShape sb, inout Simplex s,
             if (inside) return false;
         }
     }
-    return dot(v, v) > 1e-12;
+    float3 last = safeNormalize(-v, dir);
+    return dot(coreSupportWorld(sb, -last) - coreSupportWorld(sa, last), last) > 0.99 * length(v);
 }
 
 // Signed separation along unit axis u (pointing A -> B).
@@ -815,6 +823,21 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         float3 satNormal;
         satProbe(pose, sa, sb, satSep, satNormal);
         minkowskiPenetrationRefine(sa, sb, satSep, satNormal);
+        // Every axis gives a proven lower bound, so GJK's own directions can only
+        // improve the result. The simplex normal stays accurate where v is tiny.
+        float gjkSep = -3.4028234e38;
+        float3 gjkNormal = satNormal;
+        testSatAxis(sa, sb, gjkV, gjkSep, gjkNormal);
+        if (simplex.n == 3u) {
+            testSatAxis(sa, sb, cross(simplex.w[1] - simplex.w[0], simplex.w[2] - simplex.w[0]), gjkSep, gjkNormal);
+        } else if (simplex.n == 2u) {
+            float3 e = safeNormalize(simplex.w[1] - simplex.w[0], float3(0.0));
+            testSatAxis(sa, sb, gjkV - dot(gjkV, e) * e, gjkSep, gjkNormal);
+        }
+        if (gjkSep > satSep + 2e-5) {
+            satSep = gjkSep;
+            satNormal = gjkNormal;
+        }
         n = satNormal;
         gap = satSep;
     }

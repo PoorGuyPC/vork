@@ -27,15 +27,11 @@ public float4 texture_sample(Image image, TextureFootprint f, ShadingContext ctx
            +(texture_one(image,subtap(f,2u),ctx)+texture_one(image,subtap(f,3u),ctx)))*.25;
 }
 bool tangent_frame(ShadingContext ctx,float3 normal,TextureFootprint f,bool derived,out float3 tangent,out float3 axis,out float handedness) {
-    tangent=ctx.TANGENT*select(ctx.front_facing,1.,-1.);handedness=ctx.tangent_sign;var valid=true;
+    // The context's own tangent and sign already face the viewer.
+    tangent=ctx.TANGENT;handedness=ctx.tangent_sign;var valid=true;
     if (derived || !ctx.has_tangent) {
-        let determinant=f.dx.x*f.dy.y-f.dx.y*f.dy.x;
-        if(abs(determinant)<1e-12) valid=false;
-        else {
-            tangent=(ctx.position_dx*f.dy.y-ctx.position_dy*f.dx.y)/determinant;
-            let bitangent=(ctx.position_dy*f.dx.x-ctx.position_dx*f.dy.x)/determinant;
-            handedness=sign(dot(cross(normal,tangent),bitangent));
-        }
+        valid=derived_tangent(normal*select(ctx.front_facing,1.,-1.),ctx.position_dx,ctx.position_dy,f.dx,f.dy,tangent,handedness);
+        if (valid) face_tangent(ctx.front_facing,tangent,handedness);
     }
     let projected=tangent-normal*dot(normal,tangent);
     valid=valid && !(dot(projected,projected)<1e-12);

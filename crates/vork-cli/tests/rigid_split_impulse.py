@@ -293,7 +293,8 @@ def main():
         failures += check_overlap_regimes(work, floor)
         failures += check_inelastic_drops(work, floor)
     if failures:
-        sys.exit("\n".join(failures))
+        # scripts/check-metal-contracts reads these lines.
+        sys.exit("\n".join(f"failure: {line}" for line in failures))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 A bundle holds each entry as one XZ stream, `<entry name>.xz` (disk_cache.rs
 reads it): a render expands only the few entries it needs.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
 import hashlib
 import io
@@ -675,12 +675,86 @@ def read_render_seed_archive(archive, *, staging=None):
     return sorted(members)
 
 
+# The first split of the release catalogue, and how many parts compile at once.
+# Parts that turn out too large for the driver are split again.
+SEED_PARTS = 8
+SEED_PROCESSES = 4
+
+
+def needs_driver_dictionary(paths):
+    """Whether NVIDIA's driver compressed programs with a dictionary of its own.
+
+    Only a process with the same dictionary can read those. The driver keeps it in
+    its cache folder, so on any other machine such programs compile again.
+    """
+    for path in paths:
+        with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data.find(b'_NVDICT_') >= 0:
+                return True
+    return False
+
+
 def warm_release_seed(binary, env):
     """Run the unsupervised donor catalogue for every release seed producer."""
     command = [binary, "setup", "--warmup-worker"]
-    if sys.platform in ("linux", "win32"):
-        command.append("--record-seed-coverage")
-    subprocess.run(command, env=env, check=True)
+    if sys.platform not in ("linux", "win32"):
+        subprocess.run(command, env=env, check=True)
+        return
+    command.append("--record-seed-coverage")
+    cache = Path(env['VORK_CACHE_DIR'])
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='seed-parts-', dir=cache.parent) as scratch:
+        scratch = Path(scratch)
+
+        def warm(name, store, *arguments):
+            """Compile with neither programs nor a dictionary from before; True if the driver made one."""
+            driver = scratch / f'driver-{name}'
+            driver.mkdir()
+            subprocess.run([*command, *arguments], check=True, env={
+                **env, 'VORK_CACHE_DIR': str(store), '__GL_SHADER_DISK_CACHE_PATH': str(driver)})
+            return needs_driver_dictionary(store.glob('*' + BLOB_SUFFIX))
+
+        def warm_part(index, count):
+            store = scratch / f'part-{index}-{count}'
+            store.mkdir()
+            return warm(f'{index}-{count}', store, '--seed-part', f'{index}/{count}'), store
+
+        # The driver starts a dictionary once a process has handled enough programs.
+        # INDEX/COUNT takes every COUNTth one, so a part divides evenly into two.
+        parts = []
+        with ThreadPoolExecutor(SEED_PROCESSES) as pool:
+            running = {pool.submit(warm_part, index, SEED_PARTS): (index, SEED_PARTS) for index in range(SEED_PARTS)}
+            try:
+                while running:
+                    done = next(as_completed(running))
+                    index, count = running.pop(done)
+                    bound, store = done.result()
+                    if not bound:
+                        parts.append(store)
+                    elif count < 64 * SEED_PARTS:
+                        print(f'seed part {index}/{count} needs a driver dictionary; splitting it', flush=True)
+                        for half in ((index, 2 * count), (index + count, 2 * count)):
+                            running[pool.submit(warm_part, *half)] = half
+                    else:
+                        raise ValueError(f'the driver uses a dictionary even for seed part {index}/{count} alone')
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
+        parts.sort()
+        for path in cache.iterdir():
+            if native_cache_file(path):
+                path.unlink()
+        if warm('merge', cache, *(word for part in parts for word in ('--seed-from', str(part)))):
+            raise ValueError('the merged release cache needs a driver dictionary, so other machines could not read it')
+        # Compiled shaders are named by their content, so the parts' add up.
+        for part in parts:
+            for path in part.glob('*.entry'):
+                if not native_cache_file(path):
+                    path.replace(cache / path.name)
+
+
+def native_cache_file(path):
+    return '.pipeline-v3.' in path.name or path.name.endswith(LEDGER_SUFFIX)
 
 
 def write_pipeline_seeds(binary, cache, directory, *, include_portable=True, require_pair=False, allow_partial=False):

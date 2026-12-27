@@ -5,6 +5,15 @@ For breaking changes by version and how to rewrite older scenes, use vork help u
 Breaking changes, newest first.
 
 Next release (from 0.8.0)
+- Up to 0.9.6, meshes without tangents had normal maps upside down in green: bumps
+  became dents. They now follow glTF, as meshes with tangents always did: green
+  tilts towards the picture's top (vork help geometry). If you flipped green to make
+  up for it, take the flip out again. Recheck base and coat normals and tangent maps
+  (anisotropy) on meshes without tangents, and normal maps on every FBX.
+- The backs of double-sided surfaces (leaves, cloth) now show the relief of the front
+  from behind; before, their normal maps leaned the wrong way, tangents or not. In
+  programs tangent_sign now changes sign on back faces, together with TANGENT: use
+  cross(ctx.NORMAL,ctx.TANGENT)*ctx.tangent_sign on both sides, without extra flips.
 - Move profile settings.samples and settings.seed into sampling. Replace settings.denoise
   with reconstruct (oidn for required denoising, auto for a preferred denoiser,
   film for native raster, or none for raw samples).
@@ -290,8 +299,6 @@ Scene and script changes
 Look changes (rerender representative frames)
 - Set material.priority for overlapping solids; remove artificial air gaps at
   touching glass/liquid boundaries. Ownership: vork help field material.priority.
-- Normal maps follow glTF/MikkTSpace. Remove compensating green-channel flips or
-  incorrect tangent.w signs; recheck base/coat normals and anisotropy.
 - Path indirect clamping uses mean absolute RGB, limit 10; saturated indirect
   lighting can brighten. Direct light and raster GI are unchanged by this fix.
 - Raster ambient/GI uses the dielectric diffuse response consistently. Recheck

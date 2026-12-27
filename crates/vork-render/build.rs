@@ -1,5 +1,7 @@
 #[path = "../vork-slang/build_tool_path.rs"]
 mod build_tool_path;
+#[path = "../vork-slang/engine_identity.rs"]
+mod engine_identity;
 #[path = "src/path_queue_tail.rs"]
 mod path_queue_tail;
 #[path = "src/object_abi.rs"]
@@ -161,6 +163,9 @@ fn main() {
         shaders.update(&bytes);
     }
     println!("cargo:rustc-env=VORK_SHADER_ID={}", shaders.finalize());
+    println!("cargo:rerun-if-changed=../vork-slang/engine_identity.rs");
+    let engines = engine_identity::engine_identity(Path::new("../vork-slang/src"), &slang);
+    println!("cargo:rustc-env=VORK_ENGINE_ID={engines}");
     hash.update(slang.as_bytes());
     hash.update(shader_sources.as_bytes());
     for file in [

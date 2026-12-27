@@ -1,5 +1,28 @@
-// Spherical normal moments and GGX roughness filtering. Shared by table and program materials.
+// Tangent frames of normal maps, spherical normal moments and GGX roughness filtering. Shared by table and program materials.
 import vork_openpbr_constants;
+
+// The one place where UV directions become a tangent frame (tangent_space.rs is its host twin).
+// A normal map's X follows texture U. Its Y (green) points up in the picture, while image V grows
+// downwards, so the map's bitangent is MINUS dP/dV. The handedness is glTF's TANGENT.w:
+// bitangent = cross(normal, tangent) * handedness. Raw MikkTSpace on glTF UVs gives the opposite sign.
+public float tangent_handedness(float3 normal,float3 tangent,float3 position_dv) {
+    return -sign(dot(cross(normal,tangent),position_dv));
+}
+// The frame of a surface without usable tangents, from screen or ray derivatives. `normal` is the
+// unperturbed normal. False, leaving both outputs alone, where the UVs do not span the surface.
+public bool derived_tangent(float3 normal,float3 position_dx,float3 position_dy,float2 uv_dx,float2 uv_dy,inout float3 tangent,inout float handedness) {
+    let determinant=uv_dx.x*uv_dy.y-uv_dx.y*uv_dy.x;
+    if(abs(determinant)<1e-12) return false;
+    tangent=(position_dx*uv_dy.y-position_dy*uv_dx.y)/determinant;
+    handedness=tangent_handedness(normal,tangent,(position_dy*uv_dx.x-position_dx*uv_dy.x)/determinant);
+    return true;
+}
+// Turns an outward frame towards a viewer behind the surface, as the shading normal already is.
+// The mapped normal must come out negated as a whole, which takes the opposite tangent and the
+// opposite handedness: cross(-n,-t)*-w = -cross(n,t)*w. Flipping only the tangent inverts green.
+public void face_tangent(bool front,inout float3 tangent,inout float handedness) {
+    tangent*=select(front,1.,-1.);handedness*=select(front,1.,-1.);
+}
 
 public float3 normal_map_unit(float3 n) {let squared=dot(n,n);return squared>0. ? n*rsqrt(squared) : float3(0.,0.,1.);}
 public float3 filtered_normal(float3 n0,float3 n1,float3 n2,float3 n3,out float2 variance) {

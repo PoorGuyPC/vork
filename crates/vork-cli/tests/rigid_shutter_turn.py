@@ -14,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from render_exr import read_exr
+
 VORK = os.environ["VORK_BIN"]
 
 
@@ -235,12 +238,9 @@ void compute(ComputeContext c, Inputs i) {{
             assert wind_err < 1e-3, f"body {b}: fixed-axis winding lost ({turn} vs {want}, err={wind_err})"
 
 
-def read_exr(path):
-    raw = subprocess.check_output([
-        "ffmpeg", "-v", "error", "-i", str(path),
-        "-pix_fmt", "gbrpf32le", "-f", "rawvideo", "-",
-    ])
-    return struct.unpack(f"<{len(raw) // 4}f", raw)
+def read_rgb(path):
+    channels, _, _ = read_exr(path)
+    return [value for name in "RGB" for value in channels[name]]
 
 
 def mean_abs_diff(a, b):
@@ -258,9 +258,9 @@ def render_endpoint_pair(doc, work, prefix):
     out_pre = work / f"{prefix}-pre-%06d.exr"
     requests = [
         {"id": 1, "op": "open", "document": d_end, "base": str(work)},
-        {"id": 2, "op": "render", "at": 0.25, "out": [str(out_end)], "profile": "std/path", "set": {"samples": 1, "denoise": False}},
+        {"id": 2, "op": "render", "at": 0.25, "out": [str(out_end)], "profile": "std/path", "exr_codec": "none", "set": {"samples": 1, "denoise": False}},
         {"id": 3, "op": "open", "document": d_pre, "base": str(work)},
-        {"id": 4, "op": "render", "at": 0.2495, "out": [str(out_pre)], "profile": "std/path", "set": {"samples": 1, "denoise": False}},
+        {"id": 4, "op": "render", "at": 0.2495, "out": [str(out_pre)], "profile": "std/path", "exr_codec": "none", "set": {"samples": 1, "denoise": False}},
         {"id": 5, "op": "close"},
     ]
     replies = subprocess.check_output(
@@ -272,8 +272,8 @@ def render_endpoint_pair(doc, work, prefix):
         reply = json.loads(line)
         assert reply["ok"], reply
     return (
-        read_exr(next(work.glob(f"{prefix}-pre-*.exr"))),
-        read_exr(next(work.glob(f"{prefix}-end-*.exr"))),
+        read_rgb(next(work.glob(f"{prefix}-pre-*.exr"))),
+        read_rgb(next(work.glob(f"{prefix}-end-*.exr"))),
     )
 
 

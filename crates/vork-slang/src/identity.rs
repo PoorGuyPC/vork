@@ -80,6 +80,8 @@ impl InputIdentity {
             }));
             if missing.len() == before { return None; }
         }
+        // Observations are in order of their absolute paths, which differ between installations.
+        missing.sort();
         Some(ClosedInputIdentity { identity: self.identity.clone(), roots: roots.len(), missing })
     }
     /// Verify that all receipts can describe one installation. Different stages

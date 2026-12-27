@@ -631,6 +631,19 @@ pub(crate) fn warm_environment_map(r: &Renderer) -> Result<()> {
     Ok(())
 }
 
+/// A world of `std/height_fog` as path stages see it. They don't depend on the
+/// fog's inputs, nor on what else is in the scene.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn fog_world(r: &Renderer) -> Result<medium::Native> {
+    let mut scene = v2::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
+        "version": 2, "nodes": [{"type": "camera", "name": "camera"}],
+        "materials": {"fog": {"program": "std/height_fog"}}
+    }))?)?;
+    scene.render.settings = setup_profile(r, "std/path")?;
+    Ok(medium::install(r, &scene, Some("fog"), Path::new("."), &Default::default())?
+        .context("std/height_fog has no density")?.native)
+}
+
 pub(crate) fn warm_startup_canvas(r: &Renderer) -> Result<()> {
     // Plain 8-bit paths, shapes and vector text use the normal drawing and
     // delivery pipelines. Other precisions and effects belong to exhaustive setup.

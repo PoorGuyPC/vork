@@ -1231,10 +1231,9 @@ impl SlangScene {
             ("Programs", None)
         } else {
             let cov = programs.for_coverage();
-            let retained = cov.retained_program_count();
-            if retained == 0 {
+            if cov.retained == 0 {
                 ("NoPrograms", None)
-            } else if retained < programs.camera.len() {
+            } else if cov.retained < programs.camera.len() {
                 let mut prefixed = cov.clone();
                 prefixed.prefix_modules("coverage_", Some("CoveragePrograms"));
                 ("CoveragePrograms", Some(prefixed))
@@ -3973,17 +3972,6 @@ impl SlangScene {
             .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
     }
 
-    /// Only replace the caller. A warm probe must use the same inputs as
-    /// installation without starting a compiler on a cache miss.
-    #[cfg(any(target_os="linux", target_os="windows"))]
-    pub(crate) fn direct_density_units(&self, target: &PathTarget, programs: &programs::Programs,
-        mode: u32, flight: bool, retained: &[crate::passes::path::StageCode], installed_only: bool,
-    ) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
-        let build = if installed_only { StageBuild::Installed } else { StageBuild::Code };
-        self.build_path_stage_units(target, programs, mode, flight, Some((retained, &[0])), true, build, None, None)?
-            .into_iter().map(|unit| unit.context("missing direct density stage")).collect()
-    }
-
     /// Build path stage units for a background specialization worker, stopping
     /// before unstarted Slang compiles once `cancel` trips.
     pub(crate) fn path_stage_units_cancellable(
@@ -4534,22 +4522,18 @@ impl SlangScene {
                         code.callable_table = callable_table;
                         code
                     };
-                    let engine_inputs = |args: &[&str]| {
-                        let mut hash = transforms.prefix((0,0,0));
-                        for part in args.iter().copied().chain(modules.iter().flat_map(|&(name, text)| [name, text])) {
-                            hash.update(&(part.len() as u64).to_le_bytes());
-                            hash.update(part.as_bytes());
-                        }
-                        hash.finalize()
-                    };
-                    let engine_path = |args: &[&str]| target.disk_cache.path("path-engine", 1, engine_inputs(args));
+                    static LIBRARY: std::sync::LazyLock<vork_slang::Library> = std::sync::LazyLock::new(||
+                        vork_slang::Library::new(native::SOURCES));
+                    let engine = vork_slang::Engine::new(
+                        &LIBRARY, modules, main, entry, &args, transforms.localize_blends, transforms.driver_inline);
+                    let engine_inputs = engine.identity();
                     let read_engine = |path: &Path| {
                         if check { crate::disk_cache::read(path) }
                         else { crate::disk_cache::read_artifact(path, Some) }
                     };
-                    let path = engine_path(&args);
+                    let path = target.disk_cache.path("path-engine", 1, engine_inputs);
                     if key_only {
-                        let key = format!("{} {}", engine_inputs(&args).to_hex(), args.join(" "));
+                        let key = format!("{} {}", engine_inputs.to_hex(), args.join(" "));
                         return Ok(fixed.then(|| code(key.into_bytes())));
                     }
                     if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
@@ -4567,23 +4551,14 @@ impl SlangScene {
                     }
                     let flight = path_compile_lock(&path);
                     let _flight = flight.lock().unwrap();
+                    let _claim = crate::disk_cache::claim(&path);
                     if let Some(cancel) = cancel { cancel.check()?; }
                     if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
                     let start = std::time::Instant::now();
                     if fixed && medium_first_outputs && !self.setup_catalogue {
                         vork_slang::progress::line("Render: compiling the medium first-output pipeline for first use".into());
                     }
-                    let mut bytes = compiler.compile_modules_with_work(
-                        modules,
-                        main,
-                        &entries,
-                        &args,
-                        vork_slang::compile_memory::SlangStage::Path,
-                    )?;
-                    if transforms.localize_blends { bytes = compiler.localize_native_blends(&bytes)?; }
-                    if transforms.driver_inline {
-                        vork_slang::spirv::allow_driver_inlining(&mut bytes)?;
-                    }
+                    let bytes = compiler.compile_engine(&engine)?;
                     let _ = crate::disk_cache::write(&path, &bytes);
                     trace_compile(main, start);
                     return Ok(Some(code(bytes)));
@@ -4852,6 +4827,7 @@ fn secondary_hit_roles_separate_coverage_and_shadow_subsets() {
     empty_cov.code = "import program_dispatch;\nstruct Programs : IProgram {}".into();
     let mut partial_cov = programs::Native::default();
     partial_cov.code = "import program_dispatch;\nstruct Programs : IProgram {}".into();
+    partial_cov.retained = 1;
     partial_cov.modules.push(("program_a".into(), String::new()));
     partial_cov.modules.push(("program_dispatch".into(), "program_dispatch".into()));
     let mut all = programs::Native {

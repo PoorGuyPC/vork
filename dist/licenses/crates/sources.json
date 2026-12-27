@@ -149,6 +149,11 @@
     "repository": "https://github.com/r-efi/r-efi",
     "version": "6.0.0"
   },
+  "rspirv": {
+    "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
+    "repository": "https://github.com/gfx-rs/rspirv",
+    "version": "0.13.0+sdk-1.4.341.0"
+  },
   "selectors": {
     "note": "MPL-2.0 licence text (the crates.io package ships none; the text is the Mozilla Public License 2.0 as cssparser ships it); review on each locked version update.",
     "repository": "https://github.com/servo/stylo",

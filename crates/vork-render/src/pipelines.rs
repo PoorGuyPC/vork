@@ -343,6 +343,8 @@ pub(crate) struct NativeCache {
     pub(crate) report: CacheReport,
     target: PipelineTarget,
     loaded: Option<blake3::Hash>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) dictionary: Option<disk_cache::DriverDictionary>,
 }
 
 impl NativeCache {
@@ -391,6 +393,8 @@ impl NativeCache {
                     cache, target,
                     report: CacheReport { path, admission },
                     loaded: if probe { None } else { input.as_deref().map(blake3::hash) },
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    dictionary: input.as_deref().and_then(disk_cache::driver_dictionary),
                 });
             };
             health.observe_source(&error);
@@ -422,6 +426,8 @@ impl NativeCache {
             };
             return Some(Self {
                 cache, target, loaded: None,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                dictionary: None,
                 report: CacheReport {
                     path,
                     admission: Admission::Rejected { bytes: input_bytes, reason: error.to_string() },
@@ -514,7 +520,7 @@ impl NativeCache {
                 hal.enable_pipeline_cache_segments(cache, known.keys.iter().copied());
                 if let PipelineTarget::Native(writer) = &known.target && let Some(writer) = writer.upgrade() {
                     let mut rank = 0;
-                    let indexed = writer.index_segments(prepared_empty, |data, recipes| {
+                    let indexed = writer.index_segments(prepared_empty, writer.process_dictionary(self.dictionary), |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
                         rank += 1;
                         if unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, rank) } {
@@ -1308,6 +1314,27 @@ impl Compiler {
         let saved = self.cache.get().persistence.saved.lock().unwrap();
         let saved = saved.as_ref().expect("live compiler");
         (saved.created, saved.hash)
+    }
+
+    /// Add this family's archive from another store of the same build and
+    /// device. The next setup checkpoint consolidates it with everything else.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn import_archive(&self, store: &std::path::Path) -> Result<()> {
+        type Vulkan = wgpu::hal::api::Vulkan;
+        let state = self.cache.get();
+        let name = state.report.path.file_name().context("driver cache without a file")?;
+        let path = store.join(name);
+        let (data, recipes) = disk_cache::read_archive(&path)
+            .with_context(|| format!("unreadable driver cache {}", path.display()))?;
+        let cache = self.cache().filter(|_| state.segmented).context("this driver cannot merge caches")?;
+        let hal = unsafe { self.device.as_hal::<Vulkan>() }.context("merging caches needs Vulkan")?;
+        // SAFETY: the name binds the archive to this driver and device, and its checksum matched.
+        let imported = cache.with_hal_cache::<Vulkan, _>(|cache| unsafe {
+            hal.import_pipeline_cache_segment(cache, &data, &recipes, 0)
+        });
+        anyhow::ensure!(imported == Some(true), "the driver refused {}", path.display());
+        state.known.lock().unwrap().keys.extend(recipes);
+        Ok(())
     }
 
     /// Explicit setup checkpoints consolidate incremental Vulkan segments into
@@ -6090,8 +6117,10 @@ mod stage_limit_tests {
         );
 
         release.wait();
+        // The oversized job falls back once nothing else in this process
+        // compiles, so it also waits for other tests' Slang calls.
         settle_b_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(120))
             .expect("compiler B settle timed out after compiler A retired")?;
         settle_b_thread.join().unwrap();
         compiler_a.settle()?;

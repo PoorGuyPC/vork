@@ -21,8 +21,9 @@ pub fn requests_safe_math<S: AsRef<OsStr>>(args: &[S]) -> bool {
 /// standard MSL directives (`math_mode(safe)` and `contract(off)`) are prepended
 /// alongside the explicit `ShaderMathMode::Safe` metadata passed to Metal's compiler.
 ///
-/// This file is hashed into the compiled-shader identity (`VORK_SHADER_ID`,
-/// vork-render's build.rs), so a change here never meets an older cache entry.
+/// This file is hashed into the compiled-shader identities (`VORK_SHADER_ID` and
+/// `VORK_ENGINE_ID`, vork-render's build.rs), so a change here never meets an
+/// older cache entry.
 pub fn finalize<S: AsRef<OsStr>>(args: &[S], code: Vec<u8>) -> Result<Vec<u8>> {
     let is_metal = args.windows(2)
         .any(|pair| pair[0].as_ref() == "-target" && pair[1].as_ref() == "metal");

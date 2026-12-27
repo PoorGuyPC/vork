@@ -322,7 +322,7 @@ impl Compiler {
         }
     }
 
-    fn spirv_opt_path(&self) -> Result<PathBuf> {
+    pub(crate) fn spirv_opt_path(&self) -> Result<PathBuf> {
         static CACHE: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> = std::sync::Mutex::new(BTreeMap::new());
         if let Some(path) = CACHE.lock().unwrap().get(&self.executable).cloned() {
             return Ok(path);

@@ -1,17 +1,21 @@
 //! The renderer's single persistent store. Callers own content keys and payload
 //! formats; this module owns location, integrity, atomic publication and eviction.
 mod pipeline_seed;
+mod preparation;
 pub(crate) mod setup_recipes;
+pub(crate) use preparation::claim;
 #[cfg(target_os = "linux")]
 pub(crate) use pipeline_seed::setup_recipe;
 pub(crate) use pipeline_seed::{RasterCapabilities, NativeWriter, PipelineFamily, PipelineInput};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use pipeline_seed::{driver_dictionary, read_archive, DriverDictionary};
 #[doc(hidden)]
 pub use pipeline_seed::{capture_release_capabilities, cloud_seed_base, cloud_seed_build, downloaded_seed_files, explicit_cloud_seed_url, has_complete_seed_pair, portable_cache_inputs, publish_downloaded_seed_pair, release_cache_inputs};
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use pipeline_seed::has_local_pipeline_seed;
 #[cfg(target_os = "linux")]
-pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_driver_cache_families, probe_seed_families, vulkan_adapter_seed_key};
+pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_driver_cache_families, probe_seed_families, vulkan_adapter_seed_key, SeedCoverage};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use pipeline_seed::pending_seed_download;
 
@@ -110,8 +114,12 @@ impl Store {
             // Slang emits native source/IR, not device machine code. Generated
             // scene text is the caller's key; embedded modules, generators and
             // pinned compiler inputs have their own content identity.
-            "slang-variant" | "path-stage" | "path-engine" => {
+            "slang-variant" | "path-stage" => {
                 key.update(env!("VORK_SHADER_ID").as_bytes());
+            }
+            // The caller's key is the whole request, with every shader module it can import.
+            "path-engine" => {
+                key.update(env!("VORK_ENGINE_ID").as_bytes());
             }
             "slang-program" => {
                 key.update(env!("VORK_PORTABLE_ID").as_bytes());
@@ -618,8 +626,9 @@ fn read_with_shaders<'a>(path: &Path, shaders: impl FnOnce() -> Option<&'a Path>
         if !portable_name(name) {
             return None;
         }
-        let packed = fs::read(shaders()?.join(format!("{name}.xz"))).ok()?;
-        let payload = expand_shader(path, &packed)?;
+        let payload = preparation::read(path).or_else(|| {
+            expand_shader(path, &fs::read(shaders()?.join(format!("{name}.xz"))).ok()?)
+        })?;
         let _ = write_entry(path, &payload);
         Some(payload)
     })
@@ -811,6 +820,7 @@ pub(crate) fn write_entry(path: &Path, payload: &[u8]) -> std::io::Result<bool> 
 }
 
 pub fn write(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    preparation::publish(path, payload);
     write_parts(path, &[payload])
 }
 

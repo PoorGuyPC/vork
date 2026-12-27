@@ -66,8 +66,10 @@ def launch(command, *args, **kwargs):
     if Path(command[0]).name == 'slangc':
         version = Path(command[0]).read_bytes()[4:].decode()
         command = [sys.executable, '-c', 'import sys; print(sys.argv[1], file=sys.stderr)', version]
-    elif Path(command[0]).name == 'vork':
-        command = [sys.executable, *command]
+    # Release preparation runs vork behind the command that mounts its checkout.
+    program = command.index('--') + 1 if command[0] == 'bwrap' else 0
+    if Path(command[program]).name == 'vork':
+        command = [*command[:program], sys.executable, *command[program:]]
     return popen(command, *args, **kwargs)
 
 sys.argv = sys.argv[1:]
@@ -915,14 +917,13 @@ class PackageReleaseTests(unittest.TestCase):
                               f'    print(json.dumps({{"portable": {CATALOGUE.decode()!r}, "native_protocol": "v2"}}))\n'
                               '    sys.exit(0)\n'
                               'assert (Path(__file__).parent / "libraries/blender/filmic.exr").is_file()\n'
-                              'assert not list((Path(__file__).parent / "shaders").glob("*.slang-program-*.entry.xz"))\n'
-                              'assert not list((Path(__file__).parent / "shaders").glob("*.slang-closed-input-*.entry.xz"))\n'
-                              'assert not list((Path(__file__).parent / "shaders").glob("*.metal-library-v1.entry.xz"))\n'
+                              'installed = [entry.name for entry in (Path(__file__).parent / "shaders").iterdir()]\n'
+                              'assert installed == ["9" * 64 + ".path-engine-v1.entry.xz"], installed\n'
                               f'Path({str(binary.with_suffix(".args"))!r}).write_text(json.dumps(sys.argv[1:]))\n'
                               'for key, program in [("a", "ignored"), ("b", "test/fog"), ("b", "test/mist"), ("a", "ignored")]:\n'
                               '    subprocess.run([os.environ["VORK_RECEIPT_PYTHON"], os.environ["VORK_RADV_RECEIPT_LOOKUP"], key * 64, "path_raygen"], input=bytes.fromhex("03022307") + key.encode(), env=dict(os.environ, VORK_RADV_PROGRAM=program + " stage-30 raygen"), check=True)\n'
                               'name = "a" * 64 + ".slang-variant-v1.entry"\n'
-                              '(Path(os.environ["VORK_CACHE_DIR"]) / name).write_bytes(lzma.decompress((Path(__file__).parent / "shaders" / (name + ".xz")).read_bytes()))\n'
+                              '(Path(os.environ["VORK_CACHE_DIR"]) / name).write_bytes((Path(os.environ["VORK_PREPARE_STORE"]) / name).read_bytes())\n'
                               'if sys.platform == "darwin":\n'
                               f'    (Path(os.environ["VORK_PREPARE_METAL_SOURCES"]) / "fast" / {metal_entry + ".metal"!r}).write_text({msl!r})\n')
 
@@ -935,16 +936,18 @@ class PackageReleaseTests(unittest.TestCase):
                 cache = cache_root / preparation_identity(binary)
             cache.mkdir(parents=True)
             shader = 'a' * 64 + '.slang-variant-v1.entry'
-            (cache / (shader + '.xz')).write_bytes(lzma.compress(envelope(shader)))
+            (cache / shader).write_bytes(envelope(shader))
             obsolete = 'b' * 64 + '.slang-variant-v1.entry'
-            (cache / (obsolete + '.xz')).write_bytes(lzma.compress(envelope(obsolete)))
-            for kind in ('slang-program-v2', 'slang-closed-input-v1'):
-                proof = 'f' * 64 + '.' + kind + '.entry'
-                (cache / (proof + '.xz')).write_bytes(lzma.compress(envelope(proof)))
-            old_metal = 'd' * 64 + '.metal-library-v1.entry'
-            packaged_metal = 'e' * 64 + '.metal-library-v1.entry'
-            (cache / (old_metal + '.xz')).write_bytes(lzma.compress(envelope(old_metal)))
-            (installed_shaders / (packaged_metal + '.xz')).write_bytes(lzma.compress(envelope(packaged_metal)))
+            (cache / obsolete).write_bytes(envelope(obsolete))
+            # The store's oldest entries, kept by another compiler, make room for this run.
+            evicted = cache_root / 'old-compiler' / obsolete
+            evicted.parent.mkdir()
+            with evicted.open('wb') as stream:
+                stream.truncate(3 * 1024**3)
+            os.utime(evicted, (0, 0))
+            for name in ('9' * 64 + '.path-engine-v1', 'f' * 64 + '.slang-program-v2',
+                         'f' * 64 + '.slang-closed-input-v1', 'e' * 64 + '.metal-library-v1'):
+                (installed_shaders / (name + '.entry.xz')).write_bytes(lzma.compress(envelope(name + '.entry')))
             gpu, driver, settings = contract(ROOT)
             rows = [
                 dict(kind='receipt', id=receipt * 64, gpu=gpu, driver=driver,
@@ -983,22 +986,25 @@ class PackageReleaseTests(unittest.TestCase):
                 packed = (root / 'shaders' / packed_name).read_bytes()
                 self.assertEqual(manifest['files'][packed_name], hashlib.sha256(packed).hexdigest())
                 self.assertEqual(lzma.decompress(packed)[32:36], b'MTLB')
-                self.assertFalse((cache / packed_name).exists())
             self.assertFalse((root / 'shaders' / (obsolete + '.xz')).exists())
-            self.assertTrue((cache / (obsolete + '.xz')).exists())
+            self.assertTrue((cache / obsolete).exists())
+            self.assertFalse(evicted.exists())
             command, *scenes = json.loads(binary.with_suffix('.args').read_text())
             self.assertEqual(command, 'prepare-release-shaders')
-            self.assertIn(str(ROOT / 'crates/vork-scene/src/starter.json'), scenes)
+            # Shader names contain the scene's folder, so it cannot depend on this checkout.
+            checkout = Path('/media/vork') if shutil.which('bwrap') else ROOT
+            scenes = [ROOT / Path(scene).relative_to(checkout) for scene in scenes]
+            self.assertIn(ROOT / 'crates/vork-scene/src/starter.json', scenes)
             from release_shader_scenes import release_shader_scenes
-            self.assertEqual(list(map(Path, scenes)), release_shader_scenes(ROOT))
+            self.assertEqual(scenes, release_shader_scenes(ROOT))
             if (ROOT / 'scripts/export-public/export.py').is_file():
                 required = {
                     'examples/orbit.json',  # export-example-private: private checkout only
                     'examples/jitter-aa.json',  # export-example-private: private checkout only
                 }
-                self.assertEqual(required - {Path(scene).relative_to(ROOT).as_posix() for scene in scenes}, set())
+                self.assertEqual(required - {scene.relative_to(ROOT).as_posix() for scene in scenes}, set())
             for scene in scenes:
-                self.assertIn('nodes', json.loads(Path(scene).read_text()))
+                self.assertIn('nodes', json.loads(scene.read_text()))
 
     def test_operator_finalization_and_notary_input(self):
         with tempfile.TemporaryDirectory() as tmp:

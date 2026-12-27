@@ -1316,6 +1316,24 @@ pub enum SetupTier {
     All,
 }
 
+/// One of the processes that share the release donor's catalogue, as `INDEX/COUNT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedPart {
+    index: usize,
+    count: usize,
+}
+
+impl std::str::FromStr for SeedPart {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
+        value.split_once('/')
+            .and_then(|(index, count)| Some(Self { index: index.parse().ok()?, count: count.parse().ok()? }))
+            .filter(|part| part.count > 1 && part.index < part.count)
+            .ok_or_else(|| format!("expected INDEX/COUNT with INDEX below COUNT and COUNT at least 2, got {value:?}"))
+    }
+}
+
 /// The backend and whether the opened device can build its path catalogue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetupBackend {
@@ -1797,10 +1815,78 @@ impl Renderer {
         self.install_setup_for(tier, false)
     }
 
-    /// Warm a release donor and record the catalogue it completed.
+    /// Warm a release donor and record the catalogue it completed. `parts` are
+    /// the stores that `install_release_seed_part` filled for it.
     #[doc(hidden)]
-    pub fn install_release_seed(self) -> Result<()> {
-        self.install_setup_for(SetupTier::Common, true)
+    pub fn install_release_seed(self, parts: &[PathBuf]) -> Result<()> {
+        if parts.is_empty() {
+            return self.install_setup_for(SetupTier::Common, true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.resolve_setup_caches()?;
+            let path = self.path_libraries.opened_cache().context("the parts of a release donor need path rendering")?;
+            for part in parts {
+                self.compiler.import_archive(part)?;
+                path.import_archive(part)?;
+            }
+            // Compiling here would give the driver reason for a dictionary.
+            self.remember_release_setup()?;
+            self.remember_native_catalogue();
+            self.finish_shader_warmup()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        anyhow::bail!("only Vulkan release donors are filled in parts")
+    }
+
+    /// Record that the donor's archives hold this device's whole setup.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn remember_release_setup(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.pipeline_cache_supported() {
+            let path = self.setup_backend.path().is_some();
+            let queued = if path {
+                Some(self.path_libraries.opened_cache().context("missing queued-path donor")?)
+            } else {
+                None
+            };
+            let recipe = disk_cache::setup_recipe(&self.device, &self.adapter, path)?;
+            self.compiler.remember(recipe);
+            if let Some(queued) = queued { queued.remember(recipe); }
+        }
+        Ok(())
+    }
+
+    /// Warm one part of the release donor's catalogue in a process of its own.
+    /// NVIDIA's driver starts to compress programs with a dictionary once a
+    /// process has made or loaded some 15 MB of them. Only processes with the
+    /// same dictionary can read those, while earlier programs work everywhere.
+    #[doc(hidden)]
+    pub fn install_release_seed_part(&self, part: SeedPart) -> Result<()> {
+        self.prepare_path_cache();
+        self.warm_slang_stdlib()?;
+        let (first_pictures, remaining) = if self.setup_path_backend().is_some() {
+            passes::path::common_vulkan_jobs(true)?
+        } else {
+            Default::default()
+        };
+        // The path jobs start with the largest engines, which end up in different parts.
+        let mut phases = WarmPhase::catalogue(SetupTier::Common);
+        phases.retain(|phase| !matches!(phase, WarmPhase::PathEngines { .. }));
+        let jobs: Vec<_> = first_pictures.into_iter().chain(remaining)
+            .skip(part.index).step_by(part.count).collect();
+        passes::path::warm_engine_jobs(self, &jobs, false)?;
+        #[cfg(target_os = "linux")]
+        let fog = phases.len();
+        for phase in phases.into_iter().skip(part.index).step_by(part.count) {
+            self.run_warm_phase(phase)?;
+        }
+        #[cfg(target_os = "linux")]
+        if fog % part.count == part.index && self.setup_path_backend().is_some() {
+            passes::path::warm_fog_world(self, &std_warm::fog_world(self)?)?;
+        }
+        self.errors.check()?;
+        self.finish_shader_warmup()
     }
 
     fn warm_slang_stdlib(&self) -> Result<()> {
@@ -2137,18 +2223,13 @@ impl Renderer {
                 }
                 pipelines::join(engines)
             })?;
+            // Ordinary setup leaves fog to the first picture that has it.
             #[cfg(target_os = "linux")]
-            if _record_seed_coverage && self.pipeline_cache_supported() {
-                let path = self.setup_backend.path().is_some();
-                let queued = if path {
-                    Some(self.path_libraries.opened_cache().context("missing queued-path donor")?)
-                } else {
-                    None
-                };
-                let recipe = disk_cache::setup_recipe(&self.device, &self.adapter, path)?;
-                self.compiler.remember(recipe);
-                if let Some(queued) = queued { queued.remember(recipe); }
+            if _record_seed_coverage && self.setup_path_backend().is_some() {
+                passes::path::warm_fog_world(self, &std_warm::fog_world(self)?)?;
             }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if _record_seed_coverage { self.remember_release_setup()?; }
             Ok(())
         }
     }
@@ -2384,19 +2465,28 @@ impl Renderer {
                 }
             }
         });
+        // Only caches published for this version, card and driver have this recipe.
+        let accepts_current = |input: &disk_cache::PipelineInput|
+            current_recipe().is_some_and(|key| input.covers_current_setup(key));
         let accepts = |input: &disk_cache::PipelineInput| match probe {
             // Ordinary setup can use any populated donor for its unchanged stages.
             PipelineSeedProbe::Available => true,
             // Turning off NVIDIA's implicit cache also affects stages absent from
             // the donor. The common warmup records this stamp in each family.
             PipelineSeedProbe::DriverCacheMode => input.covers_current_setup(Self::catalogue_stamp()),
-            PipelineSeedProbe::ReleasePair => current_recipe().is_some_and(|key| input.covers_current_setup(key)),
+            PipelineSeedProbe::ReleasePair => accepts_current(input),
         };
-        let mut admitted = |family| {
+        let dictionaries = std::cell::RefCell::new(Vec::new());
+        let mut admitted_as = |family, coverage| {
             if !supported {
                 return None;
             }
-            let cache = pipelines::NativeCache::open(&mut store, &opened.device, info, family, Some(&accepts))?;
+            let accepts: &dyn Fn(&disk_cache::PipelineInput) -> bool = match coverage {
+                disk_cache::SeedCoverage::Any => &accepts,
+                disk_cache::SeedCoverage::CurrentSetup => &accepts_current,
+            };
+            let cache = pipelines::NativeCache::open(&mut store, &opened.device, info, family, Some(accepts))?;
+            dictionaries.borrow_mut().push(cache.dictionary);
             match cache.report.admission {
                 PipelineCacheAdmission::Accepted { source: PipelineCacheSource::Donor { populated: true }, .. } => {
                     Some(match family {
@@ -2409,13 +2499,14 @@ impl Renderer {
                 _ => None,
             }
         };
-        if probe == PipelineSeedProbe::DriverCacheMode {
-            let source = disk_cache::probe_driver_cache_families(opened.path_unavailable.is_none(), admitted);
+        if probe == PipelineSeedProbe::Available {
+            let source = disk_cache::probe_seed_families(prepare, admitted_as);
             opened.errors.check()?;
             return Ok(source);
         }
-        if !require_pair {
-            let source = disk_cache::probe_seed_families(prepare, admitted);
+        let mut admitted = |family| admitted_as(family, disk_cache::SeedCoverage::Any);
+        if probe == PipelineSeedProbe::DriverCacheMode {
+            let source = disk_cache::probe_driver_cache_families(opened.path_unavailable.is_none(), admitted);
             opened.errors.check()?;
             return Ok(source);
         }
@@ -2427,6 +2518,13 @@ impl Renderer {
         anyhow::ensure!(general.is_some() && queued,
             "{} (driver {}): packaged pipeline seeds must both be accepted (general: {}, queued-path: {})",
             info.name, info.driver_info, general.is_some(), queued);
+        // A program compressed with the donor's dictionary is unreadable in every
+        // process that has another one. Release caches hold only programs without
+        // (install_release_seed_part), so every machine can read them.
+        const NVIDIA: u32 = 0x10de;
+        anyhow::ensure!(info.vendor != NVIDIA || dictionaries.into_inner().iter().all(Option::is_none),
+            "{} (driver {}): the packaged pipeline seeds need the driver dictionary of the machine that filled them. Fill them in parts, with scripts/fill-native-cache",
+            info.name, info.driver_info);
         Ok(general)
     }
 
