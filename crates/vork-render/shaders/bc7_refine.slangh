@@ -181,11 +181,12 @@ float refine_pair_residual(float a,float b,float c)
 [numthreads(THREAD_GROUP_SIZE,1,1)]
 void RefineMode56CS(uint3 id:SV_DispatchThreadID)
 {
-    uint blockID=g_start_block_id+id.x;
+    uint blockID=id.x;
     if (blockID>=g_num_total_blocks) return;
     uint original_error=g_InBuff[blockID].x;
     if (original_error==0) return;
-    uint2 base=uint2(blockID%g_num_block_x,blockID/g_num_block_x)*4;
+    uint position=g_start_block_id+blockID;
+    uint2 base=uint2(position%g_num_block_x,position/g_num_block_x)*4;
     float4 pixels[16];
     float4 mean=0;
     float min_alpha=255,max_alpha=0;

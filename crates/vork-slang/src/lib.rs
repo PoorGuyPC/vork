@@ -1071,6 +1071,9 @@ pub struct ProgramCapabilities {
     /// The hook output is independent of total and direct lighting RGB.
     #[serde(default)]
     pub lit_ignores_rgb: bool,
+    /// The `aov` stage samples an image, where the surface shows it or not.
+    #[serde(default)]
+    pub aov_reads_images: bool,
     /// A reachable authored lit hook reads the analytic light direction.
     #[serde(default)]
     pub lit_reads_direction: bool,
@@ -1785,8 +1788,9 @@ impl Compiler {
             capabilities.lit_reads_direction = reads_direction;
             slang.push_str(&abi.lit_function("public", &decode, tag, reads_direction));
         }
-        if has_aov && (!capabilities.dependencies.surface_differentials || !capabilities.dependencies.hit_reconstruction || !capabilities.dependencies.zero_footprint_hit_reconstruction) {
+        if has_aov {
             let aov = effects::program_dependencies_in(&validated.0, &format!("vork_aov_{tag}_0_{tag}"), abi)?;
+            capabilities.aov_reads_images = aov.images;
             capabilities.dependencies.surface_differentials |= aov.surface_differentials;
             capabilities.dependencies.hit_reconstruction |= aov.hit_reconstruction;
             capabilities.dependencies.zero_footprint_hit_reconstruction |= aov.zero_footprint_hit_reconstruction;

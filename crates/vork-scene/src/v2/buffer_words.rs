@@ -19,6 +19,11 @@ impl BufferType {
         matches!(self, Self::F32 | Self::Vec2 | Self::Vec3 | Self::Vec4 | Self::Mat4)
     }
 
+    /// What one component of an element holds, in words.
+    pub fn component(self) -> &'static str {
+        if self.is_float() { "a finite number" } else if self.is_signed() { "a whole number that fits i32" } else { "a whole number that fits u32" }
+    }
+
     fn is_signed(self) -> bool {
         matches!(self, Self::I32 | Self::Ivec2 | Self::Ivec3 | Self::Ivec4)
     }
@@ -54,6 +59,8 @@ impl BufferType {
 
     /// The word for an authored JSON number, read as the type reads it.
     pub fn json_word(self, value: &serde_json::Value) -> Result<u32> {
+        // The common case first: each accessor parses the number's digits.
+        if self.is_float() && let Some(number) = value.as_f64() { return self.word(RowNumber::Float(number)); }
         let number = value.as_u64().map(RowNumber::Unsigned)
             .or_else(|| value.as_i64().map(RowNumber::Signed))
             .or_else(|| value.as_f64().map(RowNumber::Float))

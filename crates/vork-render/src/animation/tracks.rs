@@ -954,13 +954,7 @@ impl Plan {
             })
     }
 
-    pub fn add_clip_curve(
-        &mut self,
-        layer: usize,
-        curve: std::sync::Arc<Curve>,
-        target: AssetTarget,
-    ) {
-        self.discrete_tracks |= curve.interpolation==Interpolation::Step;
+    pub(super) fn extend_clip_span(&mut self, layer: usize, curve: &Curve) {
         let span = (0., curve.duration());
         let layer = &mut self.layers[layer];
         layer.span = Some(
@@ -974,6 +968,17 @@ impl Plan {
             endpoints.extend([vork_time::Clock::binary(a),vork_time::Clock::binary(b)]);
             layer.time_span=Some(std::sync::Arc::new(exact::TimeSpan::new(endpoints)));
         }
+    }
+
+    pub fn add_clip_curve(
+        &mut self,
+        layer: usize,
+        curve: std::sync::Arc<Curve>,
+        target: AssetTarget,
+    ) {
+        self.discrete_tracks |= curve.interpolation==Interpolation::Step;
+        self.extend_clip_span(layer, &curve);
+        let layer = &mut self.layers[layer];
         layer.tracks.push(PropertyTrack {
             discrete_keys: (curve.interpolation == Interpolation::Step).then(||std::sync::Arc::new(exact::DiscreteKeys::new(curve.times.iter().map(|&t|vork_time::Clock::binary(t)).collect()))),
             target: None,
@@ -2866,6 +2871,11 @@ pub(crate) fn fold_material_inputs(scene: &mut v2::Scene, base: &std::path::Path
 }
 
 /// Keep the compiled layer clocks and disable the tracks baked into input records.
+/// What a track blends over when the material leaves the input out: its default. A normal map has none.
+pub(crate) fn unwritten_openpbr_input(p: &v2::OpenPbrParam) -> Vec<f32> {
+    if p.kind == v2::OpenPbrKind::Vector3 { vec![0.; 3] } else { p.default.to_vec() }
+}
+
 pub(crate) fn fold_material_inputs_in(scene: &mut v2::Scene, plan: &mut Plan) -> Result<()> {
     let constant = |channel: &Channel| match channel {
         Channel::Style(track) => track.values.iter().all(|v|v==&track.values[0]),
@@ -2904,8 +2914,7 @@ pub(crate) fn fold_material_inputs_in(scene: &mut v2::Scene, plan: &mut Plan) ->
             },
             Some(_) => continue,
             None if native => {
-                let p = v2::OpenPbrParam::find(input).unwrap();
-                if p.kind == v2::OpenPbrKind::Vector3 {vec![0.;3]} else {p.default.to_vec()}
+                unwritten_openpbr_input(v2::OpenPbrParam::find(input).unwrap())
             },
             None => {
                 let track = plan.layers.iter().flat_map(|l| &l.tracks).find(|t| matches!(&t.target, Some(v2::TrackTarget::Material {material, input: i}) if material == name && i == input)).unwrap();

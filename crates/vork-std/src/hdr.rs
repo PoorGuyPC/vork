@@ -56,6 +56,12 @@ pub fn guess_format(bytes: &[u8]) -> image::ImageResult<image::ImageFormat> {
     image::guess_format(bytes)
 }
 
+/// The format of an image file: what its first bytes say, whatever its name. Downloaded files are often
+/// misnamed. The name decides only for a format without a signature.
+pub fn file_format(path: &std::path::Path, bytes: &[u8]) -> image::ImageResult<image::ImageFormat> {
+    guess_format(bytes).or_else(|_| image::ImageFormat::from_path(path))
+}
+
 /// Open an `image::ImageDecoder` for `bytes` with `format` and `limits`,
 /// accepting both `#?RADIANCE` and `#?RGBE` signatures for Radiance HDR.
 pub fn open_decoder<'a>(

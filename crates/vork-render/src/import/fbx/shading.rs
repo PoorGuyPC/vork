@@ -8,6 +8,16 @@ fn scalar(map: &ufbx::MaterialMap, fallback: f64) -> f64 {
     }
 }
 
+/// The socket that holds a material's roughness, and whether it holds glossiness
+/// (1 - roughness) instead.
+fn roughness<'a>(
+    rough: &'a ufbx::MaterialMap,
+    gloss: &'a ufbx::MaterialMap,
+    as_gloss: &ufbx::MaterialFeatureInfo,
+) -> (&'a ufbx::MaterialMap, bool) {
+    if as_gloss.enabled { (gloss, true) } else { (rough, false) }
+}
+
 fn color(map: &ufbx::MaterialMap, fallback: [f64; 3]) -> [f64; 3] {
     if !map.has_value {
         return fallback;
@@ -76,7 +86,12 @@ fn material(file: &Path, path: &str, mat: &ufbx::Material) -> Value {
                 scalar(&p.roughness, 0.5)
             },
             scalar(&p.opacity, 1.),
-            scalar(&p.specular_factor, 1.),
+            if mat.shader_type == BlenderPhong {
+                // Blender writes half its specular level, whose neutral value is 0.5.
+                4. * scalar(&f.specular_factor, 0.25)
+            } else {
+                scalar(&p.specular_factor, 1.)
+            },
         )
     };
     for channel in &mut base {
@@ -137,6 +152,8 @@ pub(super) struct Textures<'a> {
     pub(super) uv_sets: Vec<String>,
     pub(super) available: Option<std::collections::HashSet<String>>,
     pub(super) used_sets: std::collections::HashSet<String>,
+    /// The current material's textures that a socket has read or reported.
+    seen: std::collections::HashMap<u32, usize>,
 }
 
 pub(super) fn external_image(texture: &ufbx::Texture) -> Option<(String, &'static str)> {
@@ -164,6 +181,13 @@ pub(super) fn external_image(texture: &ufbx::Texture) -> Option<(String, &'stati
 }
 
 impl Textures<'_> {
+    /// Account for a socket's texture; returns whether one is connected and on.
+    fn see(&mut self, map: &ufbx::MaterialMap) -> bool {
+        let Some(texture) = &map.texture else { return false };
+        *self.seen.entry(texture.element.typed_id).or_default() += 1;
+        map.texture_enabled && !map.feature_disabled
+    }
+
     fn binding(
         &mut self,
         file: &Path,
@@ -172,6 +196,7 @@ impl Textures<'_> {
         map: &ufbx::MaterialMap,
         geometry: &mut Geometry,
     ) -> Option<Value> {
+        self.see(map);
         let texture = map
             .texture
             .as_ref()
@@ -322,7 +347,7 @@ impl Textures<'_> {
             } else {
                 m.m01.hypot(m.m11)
             };
-            info["extensions"]["KHR_texture_transform"] = json!({"scale":[sx,sy],"rotation":(-m.m10).atan2(m.m00),"offset":[m.m03+m.m01,1.-m.m13-m.m11]});
+            info["extensions"]["KHR_texture_transform"] = json!({"scale":[sx,sy],"rotation":m.m10.atan2(m.m00),"offset":[m.m03+m.m01,1.-m.m13-m.m11]});
         }
         self.used_sets
             .insert(if uv == "default" { "" } else { uv }.to_owned());
@@ -372,6 +397,7 @@ pub(super) fn shading(
     metres_per_unit: f64,
 ) -> Value {
     let mut m = material(file, path, mat);
+    textures.seen.clear();
     if !matches!(
         mat.shader_type,
         ufbx::ShaderType::FbxPhong
@@ -380,6 +406,7 @@ pub(super) fn shading(
             | ufbx::ShaderType::ArnoldStandardSurface
             | ufbx::ShaderType::OslStandardSurface
             | ufbx::ShaderType::E3DsMaxPhysicalMaterial
+            | ufbx::ShaderType::BlenderPhong
     ) {
         loss(
             file,
@@ -424,8 +451,37 @@ pub(super) fn shading(
             m[key] = info;
         }
     }
-    let stingray = mat.shader_type == ufbx::ShaderType::ShaderfxGraph;
+    // A connected map replaces its socket's constant, which stays in the file at
+    // whatever the source tool last showed. Separate weights still scale it.
+    if !m["pbrMetallicRoughness"]["baseColorTexture"].is_null() {
+        let weight = if legacy { scalar(&mat.fbx.diffuse_factor, 1.).clamp(0., 1.) } else { 1. };
+        for channel in 0..3 {
+            m["pbrMetallicRoughness"]["baseColorFactor"][channel] = json!(weight);
+        }
+    } else if !legacy {
+        for (channel, value) in color(&p.base_color, [0.8; 3]).into_iter().enumerate() {
+            m["pbrMetallicRoughness"]["baseColorFactor"][channel] = json!(value);
+        }
+    }
+    if !m["emissiveTexture"].is_null() {
+        m["emissiveFactor"] = json!([1., 1., 1.]);
+        m["extensions"]["KHR_materials_emissive_strength"] =
+            json!({"emissiveStrength":scalar(&p.emission_factor, 1.)});
+    }
+    if mat.shader_type == ufbx::ShaderType::BlenderPhong && !m["normalTexture"].is_null() {
+        m["normalTexture"]["scale"] = json!(scalar(&mat.fbx.bump_factor, 1.));
+    }
+    let phong = mat.shader_type == ufbx::ShaderType::FbxPhong;
+    let (specular_roughness, glossy) =
+        roughness(&p.roughness, &p.glossiness, &mat.features.roughness_as_glossiness);
+    let (coat_roughness, coat_glossy) =
+        roughness(&p.coat_roughness, &p.coat_glossiness, &mat.features.coat_roughness_as_glossiness);
     let mut values = serde_json::Map::new();
+    if mat.shader_type == ufbx::ShaderType::BlenderPhong {
+        // The glTF specular extension tops out at 1. Preserve the full
+        // OpenPBR value alongside the other FBX-only material inputs.
+        values.insert("specular_weight".into(), json!([(4. * scalar(&mat.fbx.specular_factor, 0.25)).max(0.)]));
+    }
     let mut maps = serde_json::Map::new();
     for (field, map, info) in [
         (
@@ -448,7 +504,7 @@ pub(super) fn shading(
         ("geometry_opacity", &p.opacity, false),
         ("base_weight", &p.base_factor, false),
         ("base_metalness", &p.metalness, false),
-        ("specular_roughness", &p.roughness, false),
+        ("specular_roughness", specular_roughness, false),
         ("specular_color", &p.specular_color, true),
         ("specular_weight", &p.specular_factor, false),
         (
@@ -471,7 +527,7 @@ pub(super) fn shading(
         ("coat_weight", &p.coat_factor, false),
         ("coat_color", &p.coat_color, true),
         ("coat_roughness_anisotropy", &p.coat_anisotropy, false),
-        ("coat_roughness", &p.coat_roughness, false),
+        ("coat_roughness", coat_roughness, false),
         ("coat_ior", &p.coat_ior, false),
         ("fuzz_weight", &p.sheen_factor, false),
         ("fuzz_color", &p.sheen_color, true),
@@ -480,7 +536,7 @@ pub(super) fn shading(
         // ufbx also exposes legacy transparency as PBR transmission. For these
         // shaders it controls coverage, so it must not open a refraction lobe.
         if legacy && matches!(key, "transmission_weight" | "transmission_color") {
-            if map.texture_enabled && map.texture.is_some() {
+            if textures.see(map) {
                 loss(
                     file,
                     path,
@@ -490,18 +546,25 @@ pub(super) fn shading(
             }
             continue;
         }
-        if !legacy && map.has_value {
+        // A shininess map is brighter where the surface is smoother.
+        let inverted = match key {
+            "specular_roughness" => glossy || phong,
+            "coat_roughness" => coat_glossy,
+            _ => false,
+        };
+        let units = if matches!(key, "transmission_depth" | "subsurface_radius") {
+            metres_per_unit
+        } else {
+            1.
+        };
+        if !legacy && map.has_value && !(key == "specular_weight" && mat.shader_type == ufbx::ShaderType::BlenderPhong) {
+            let value = map.value_vec4.x;
             values.insert(
                 key.into(),
                 if rgb {
                     json!(color(map, [1.; 3]))
                 } else {
-                    let units = if matches!(key, "transmission_depth" | "subsurface_radius") {
-                        metres_per_unit
-                    } else {
-                        1.
-                    };
-                    json!([map.value_vec4.x * units])
+                    json!([if inverted { 1. - value } else { value * units }])
                 },
             );
         }
@@ -509,27 +572,11 @@ pub(super) fn shading(
             if key == "geometry_opacity" {
                 m["alphaMode"] = json!("BLEND");
             }
-            if (!map.has_value || stingray) && !rgb {
-                values.insert(key.into(), json!([1.]));
-            }
-            maps.insert(key.into(), json!({"info":info,"rgb":rgb,"srgb":rgb,"space":if rgb {declared_space(map,file,path,key)} else {None}}));
+            values.insert(key.into(), if rgb { json!([1., 1., 1.]) } else { json!([units]) });
+            maps.insert(key.into(), json!({"info":info,"rgb":rgb,"srgb":rgb,"inverted":inverted,"space":if rgb {declared_space(map,file,path,key)} else {None}}));
         }
     }
     if !legacy {
-        let base = if stingray && !m["pbrMetallicRoughness"]["baseColorTexture"].is_null() {
-            [1.; 3]
-        } else {
-            color(&p.base_color, [0.8; 3])
-        };
-        if stingray && !m["emissiveTexture"].is_null() {
-            m["emissiveFactor"] = json!([1., 1., 1.]);
-            m["extensions"]["KHR_materials_emissive_strength"] =
-                json!({"emissiveStrength":scalar(&p.emission_factor,1.)});
-        }
-        let rgba = &mut m["pbrMetallicRoughness"]["baseColorFactor"];
-        for i in 0..3 {
-            rgba[i] = json!(base[i]);
-        }
         values.insert(
             "geometry_thin_walled".into(),
             json!([u8::from(mat.features.thin_walled.enabled)]),
@@ -543,7 +590,7 @@ pub(super) fn shading(
             );
         }
     }
-    if p.opacity.has_value && p.opacity.value_components >= 3 {
+    if p.opacity.has_value && p.opacity.value_components >= 3 && !maps.contains_key("geometry_opacity") {
         let c = color(&p.opacity, [1.; 3]);
         if c[0] != c[1] || c[1] != c[2] {
             let luma = vork_scene::v2::luminance_rec709_f64(c);
@@ -563,7 +610,7 @@ pub(super) fn shading(
         ("reflection", &mat.fbx.reflection_color),
         ("ambient_occlusion", &p.ambient_occlusion),
     ] {
-        if map.texture.is_some() && map.texture_enabled {
+        if textures.see(map) {
             loss(
                 file,
                 path,
@@ -598,6 +645,7 @@ pub(super) fn shading(
             &p.transmission_scatter,
             "using absorption without interior scattering",
         ),
+        ("thin_film", &p.thin_film_factor, "showing the surface without it"),
         (
             "displacement",
             &p.displacement_map,
@@ -609,7 +657,7 @@ pub(super) fn shading(
             "shading the surface as a regular material",
         ),
     ] {
-        if (map.texture_enabled && map.texture.is_some())
+        if textures.see(map)
             || (map.has_value
                 && [map.value_vec4.x, map.value_vec4.y, map.value_vec4.z]
                     .iter()
@@ -625,14 +673,31 @@ pub(super) fn shading(
             );
         }
     }
-    if p.coat_normal.texture.is_some() && p.coat_normal.texture_enabled {
-        if let Some(info) =
-            textures.binding(file, path, "geometry_coat_normal", &p.coat_normal, geometry)
-        {
-            maps.insert(
-                "geometry_coat_normal".into(),
-                json!({"info":info,"rgb":true,"srgb":false}),
+    if let Some(info) = textures.binding(file, path, "geometry_coat_normal", &p.coat_normal, geometry) {
+        maps.insert("geometry_coat_normal".into(), json!({"info":info,"rgb":true,"srgb":false}));
+    }
+    // FBX allows a single Texture object to feed several properties. A
+    // supported connection cannot account for a second, unsupported one.
+    let mut connections = std::collections::BTreeMap::<u32, Vec<&str>>::new();
+    for map in &mat.textures {
+        let id = map.texture.element.typed_id;
+        let name: &str = &map.material_prop;
+        if matches!(name, "Bump" | "BumpFactor" | "VectorDisplacementColor" | "VectorDisplacementFactor")
+            || !textures.seen.contains_key(&id) {
+            loss(
+                file,
+                path,
+                &map.material_prop,
+                "Showing the material without this map. Bake it into a base colour, metalness, roughness or normal map.",
             );
+        }
+        else {
+            connections.entry(id).or_default().push(name);
+        }
+    }
+    for (id, names) in connections {
+        if names.len() > textures.seen[&id] {
+            loss(file, path, &names.join(", "), "Some connections of this shared texture have no matching surface input. Bake those effects or override the material.");
         }
     }
     m["extras"] = json!({"values":values,"maps":maps,"source_id":super::source_id(&mat.element)});
@@ -703,10 +768,11 @@ pub(crate) fn bind_surface(
                         crate::texture_source::upload(false),
                     ).with_context(location)?;
                     let data = crate::materials::Image::from(crate::materials::decoded_data(pixels)?);
-                    installer.upload(Some((&data, key)), false, false)?
+                    installer.upload(Some((&data, key)), false, crate::materials::ImageAlpha::Unused)?
                 }
             } else {
-                installer.upload(Some((image, key)), srgb && !image.float(), false)?
+                let affine = if binding["inverted"] == true { [[-1.; 4], [1.; 4]] } else { [[1.; 4], [0.; 4]] };
+                installer.upload_affine(image, key, affine, srgb && !image.float(), crate::materials::ImageAlpha::Unused)?
             };
             let sampler = crate::materials::material_sampler(&installer.r.device, Some(texture));
             let xf = &info["extensions"]["KHR_texture_transform"];

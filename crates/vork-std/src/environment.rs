@@ -359,14 +359,14 @@ pub fn prepare(
     }
     let source_reference = asset_reference(&source, &scene_dir)?;
     let output_reference = asset_reference(&output, &scene_dir)?;
-    let format = image::ImageFormat::from_path(&o.file)
+    let bytes =
+        std::fs::read(&o.file).with_context(|| format!("read environment image {}", o.file))?;
+    let format = crate::hdr::file_format(Path::new(&o.file), &bytes)
         .with_context(|| format!("identify environment image format for {}", o.file))?;
     let srgb = match o.color_space.as_deref() {
         Some("sRGB") => true,
         Some("Linear Rec.709" | "Non-Color") => false,
-        None => !Path::new(&o.file)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("hdr") || e.eq_ignore_ascii_case("exr")),
+        None => !matches!(format, image::ImageFormat::Hdr | image::ImageFormat::OpenExr),
         _ => anyhow::bail!("unknown color_space"),
     };
     let mut staging = tempfile::Builder::new();
@@ -379,8 +379,6 @@ pub fn prepare(
     let mut staged = staging
         .tempfile_in(dir)
         .with_context(|| format!("prepare environment output {}", output.display()))?;
-    let bytes =
-        std::fs::read(&o.file).with_context(|| format!("read environment image {}", o.file))?;
     let decode_image = || -> Result<image::Rgb32FImage> {
         let mut image = crate::hdr::load_from_memory_with_format(&bytes, format)
             .with_context(|| format!("decode environment image {}", o.file))?

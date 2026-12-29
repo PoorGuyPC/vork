@@ -165,18 +165,17 @@ pub(super) struct Bound {
 }
 
 struct MeshLoss {
-    code: &'static str,
     field: &'static str,
     reason: Cow<'static, str>,
 }
 
 impl MeshLoss {
     fn new(field: &'static str, reason: impl Into<Cow<'static, str>>) -> Self {
-        Self { code: "usd_import", field, reason: reason.into() }
+        Self { field, reason: reason.into() }
     }
 
     fn report(&self, input: &MeshInput<'_>, prim: usize) {
-        super::loss_with_code(self.code, input.file, &input.scene.paths[prim], self.field, &self.reason);
+        loss(input.file, &input.scene.paths[prim], self.field, &*self.reason);
     }
 }
 
@@ -936,7 +935,6 @@ impl MeshInput<'_> {
         let normal = match mesh_normals(stage, prim, field, &coarse_faces, &coarse_corners, &indices) {
             Err(error) => {
                 losses.push(MeshLoss {
-                    code: "usd_invalid_normals",
                     field: field_name,
                     reason: format!("Dropped invalid USD normals ({error:#}). Using geometry normals.").into(),
                 });
@@ -995,7 +993,6 @@ impl MeshInput<'_> {
                 "Showing the control cage"
             };
             losses.push(MeshLoss {
-                code: "usd_subdivision",
                 field: "subdivisionScheme",
                 reason: format!("{outcome}: {}.", dropped.join("; ")).into(),
             });
@@ -1228,7 +1225,7 @@ struct MeshSource {
 #[derive(Default)]
 pub(super) struct Meshes {
     sources: HashMap<MeshSource, MeshGeometry>,
-    bound: HashMap<(MeshSource, Vec<Option<usize>>), usize>,
+    bound: HashMap<(MeshSource, Vec<usize>), usize>,
     occurrences: HashMap<(usize, bool), Option<Bound>>,
 }
 
@@ -1317,25 +1314,22 @@ impl Meshes {
             if let Some(source) = bindings[face.slot] {
                 let (variant, fallback) = shading.variant(source, has_st, double_sided)?;
                 missing_st |= fallback;
-                Ok(Some(variant))
+                Ok(variant)
             } else if let Some(blend) = face.display_blend {
-                Ok(Some(shading.display_material([1_f32.to_bits(); 4], blend, double_sided)))
-            } else if let Some(rgba) = constant.or(double_sided.then_some([1.; 4])) {
-                Ok(Some(shading.display_material(rgba.map(f32::to_bits), rgba[3] < 1., double_sided)))
+                Ok(shading.display_material([1_f32.to_bits(); 4], blend, double_sided))
             } else {
-                Ok(None)
+                let rgba = constant.unwrap_or([1.; 4]);
+                Ok(shading.display_material(rgba.map(f32::to_bits), rgba[3] < 1., double_sided))
             }
         }).collect::<Result<Vec<_>>>()?;
         if missing_st {
-            visible_loss(input.file, &input.scene.paths[prim], c"primvars:st",
+            loss(input.file, &input.scene.paths[prim], "primvars:st",
                 "Using the texture readers' fallback coordinates. Author primvars:st to map the textures.");
         }
         let index = *self.bound.entry((source, effective.clone())).or_insert_with(|| {
             let primitives = mesh.primitives.iter().zip(effective).map(|((_, primitive), material)| {
                 let mut primitive = primitive.clone();
-                if let Some(material) = material {
-                    primitive["material"] = json!(material);
-                }
+                primitive["material"] = json!(material);
                 primitive
             }).collect::<Vec<_>>();
             let index = geometry.meshes.len();

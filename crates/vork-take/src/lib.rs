@@ -1256,13 +1256,18 @@ mod tests {
         // The interchange manifest is checked the same way.
         let manifest = dir.path().join("export");
         std::fs::create_dir(&manifest)?;
-        let index = serde_json::json!({
-            "clocks": {"phi": {"dt": [0, 4], "t0": [0, 1]}}, "version": 1, "generation": "g",
+        let mut index = serde_json::json!({
+            "clocks": {"phi": {"dt": [0, 4], "t0": [0, 1]}}, "version": interchange::VERSION, "generation": "g",
             "outputs": {"phi": [{"time": [0, 1], "topology": "Points", "arrays": [], "file": 0}]},
         });
         std::fs::write(manifest.join("index.json"), serde_json::to_vec(&index)?)?;
         let error = interchange::Interchange::open(&manifest, "g").err().context("zero clock accepted")?;
         assert!(format!("{error:#}").contains("dt must be positive"));
+        // Files of an earlier export hold meshes the other way round.
+        index["version"] = (interchange::VERSION - 1).into();
+        std::fs::write(manifest.join("index.json"), serde_json::to_vec(&index)?)?;
+        let error = interchange::Interchange::open(&manifest, "g").err().context("earlier export accepted")?;
+        assert!(format!("{error:#}").contains("vork take export"), "{error:#}");
         Ok(())
     }
 

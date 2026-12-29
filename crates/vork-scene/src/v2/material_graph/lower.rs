@@ -4,7 +4,7 @@ use super::{
     encode,
 };
 use crate::v2::{Image, Input, OPENPBR, Table};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum Resource {
@@ -15,6 +15,8 @@ pub enum Resource {
 pub struct Program {
     /// Whether any reachable closure can require filtered hit coverage.
     pub opacity: bool,
+    /// The image resources that its opacity depends on.
+    pub opacity_images: BTreeSet<u32>,
     pub transmission: bool,
     pub subsurface: bool,
     pub coat: bool,
@@ -85,6 +87,21 @@ enum Op {
     LinearLight,
     SoftLight,
     BSpline,
+}
+
+/// The image resources behind the opacity and the cutoff of the closures, and their mixing weight if it `mixes` opacity.
+fn opacity_images(code: &[super::Instruction<'_>], mixes: bool) -> BTreeSet<u32> {
+    let covers = |field: u32| ["geometry_opacity", "alpha_cutoff"].contains(&OPENPBR[field as usize].name);
+    let mut read = vec![false; code.len()];
+    let mut images = BTreeSet::new();
+    for (id, op) in code.iter().enumerate().rev() {
+        let writes = op.storage == super::Storage::Write;
+        if read[id] || writes && (if op.opcode == Op::Blend as u16 { mixes } else { covers(op.payload[1]) }) {
+            for &source in &op.sources { read[source] = true; }
+            if op.opcode == Op::Image as u16 { images.insert(op.payload[2]); }
+        }
+    }
+    images
 }
 
 // A single-use result can be transformed before it leaves the numeric
@@ -602,6 +619,12 @@ impl Graph {
             transmission |= transmits;
             dispersive |= transmits && differs("transmission_dispersion_scale", 0.);
         }
+        // Two closures of the same opacity keep it whatever their weight.
+        let mixes = ["geometry_opacity", "alpha_cutoff"].iter().any(|field| {
+            let mut ports = closures.iter().map(|op| op.ports.get(*field));
+            let first = ports.next();
+            ports.any(|port| Some(port) != first)
+        });
         let emission_guide = closures
             .into_iter()
             .map(|op| match op.ports.get("emission_luminance") {
@@ -614,8 +637,10 @@ impl Graph {
                 _ => unreachable!("validated emission strength"),
             })
             .fold(0f32, f32::max);
+        let mut code = lower.builder.finish();
         Ok(Program {
             opacity,
+            opacity_images: if opacity { opacity_images(&code, mixes) } else { BTreeSet::new() },
             transmission,
             subsurface,
             coat,
@@ -626,7 +651,6 @@ impl Graph {
             dispersive,
             emission_guide,
             words: {
-                let mut code = lower.builder.finish();
                 fuse_results(&mut code);
                 encode(&code)?
             },
@@ -663,6 +687,33 @@ mod tests {
                 .unwrap();
             assert_eq!(native["base_weight"], Input::Number(0.));
         }
+    }
+
+    #[test]
+    fn opacity_names_only_the_images_it_depends_on() {
+        let images: Table<Image> = serde_json::from_value(json!({"paint":{"file":"paint.png"},"mask":{"file":"mask.png"},"other":{"file":"other.png"}})).unwrap();
+        let read = |surface: serde_json::Value| {
+            let graph: Graph = serde_json::from_value(json!({
+                "nodes":{
+                    "paint":{"op":"image","image":"paint"},"mask":{"op":"image","image":"mask"},
+                    "red":{"op":"extract","in":{"node":"mask"},"index":0},"share":{"op":"saturate","in":{"node":"red"}},
+                    "leaf":{"op":"open_pbr_surface","base_color":{"node":"paint"}},
+                    "clear":{"op":"open_pbr_surface","geometry_opacity":0},
+                    "dark":{"op":"open_pbr_surface","base_weight":0,"geometry_opacity":0.5},
+                    "bright":{"op":"open_pbr_surface","geometry_opacity":0.5}
+                },
+                "surface":surface
+            })).unwrap();
+            let program = graph.lower("graph", &images).unwrap();
+            program.opacity_images.iter().map(|&i| program.resources[i as usize].clone()).collect::<Vec<_>>()
+        };
+        let mask = vec![Resource::Image("mask".into())];
+        let share = json!({"node":"share"});
+        assert_eq!(read(json!({"op":"open_pbr_surface","base_color":{"node":"paint"},"geometry_opacity":share})), mask);
+        assert_eq!(read(json!({"op":"mix_surfaces","bg":{"node":"clear"},"fg":{"node":"leaf"},"mix":share})), mask);
+        assert_eq!(read(json!({"op":"open_pbr_surface","base_color":{"node":"paint"},"base_weight":share,"geometry_opacity":0.5})), []);
+        assert_eq!(read(json!({"op":"open_pbr_surface","base_color":{"node":"paint"},"base_weight":share})), []);
+        assert_eq!(read(json!({"op":"mix_surfaces","bg":{"node":"dark"},"fg":{"node":"bright"},"mix":share})), []);
     }
 
     #[test]

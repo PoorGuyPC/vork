@@ -8,7 +8,22 @@ struct Inputs { uint pair_capacity; uint iterations; uint iteration_limit; float
 
 groupshared float laneChange[64];
 
-groupshared uint impactLanes[64];
+groupshared uint votes[64];
+groupshared uint voteResult;
+
+// A subgroup can start the next vote while others still read the result.
+// Only overwrite the result after every lane has submitted its next vote.
+uint islandAny(uint lane, uint flag) {
+    votes[lane] = flag;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        for (uint i = 1; i < 64; ++i) flag |= votes[i];
+        voteResult = flag;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return voteResult;
+}
+
 #ifdef RIGID_JOINTS
 float4 conjugateJoint(float4 q) { return float4(-q.xyz, q.w); }
 float4 composeJoint(float4 a, float4 b) {
@@ -917,6 +932,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
     // Refinement starts from the current velocities and accumulated patch
     // impulses. Applying the same warm-start impulse again double counts it.
     uint physicalIterations = 0;
+    uint islandImpact;
 #ifdef RIGID_JOINTS
     // First converge the simultaneous velocity constraints at their physical
     // targets. The following stabilization iterations retain those velocities
@@ -931,21 +947,15 @@ void compute(ComputeContext ctx, Inputs inputs) {
             uint pair=dense ? colour_pairs_load(i) : island_pairs_load(i);
             if (impact_onset_load(pair)!=0 && speculative_load(pair)==0) hasImpact=1;
         }
-        impactLanes[lane]=hasImpact;
-        GroupMemoryBarrierWithGroupSync();
-        if (lane==0) {
-            for (uint i=1; i<64; ++i) hasImpact |= impactLanes[i];
-            impactLanes[0]=hasImpact;
-        }
-        GroupMemoryBarrierWithGroupSync();
+        islandImpact = islandAny(lane, hasImpact);
         if (dense) {
-            if (lane==0) dense_impact_store(root,impactLanes[0]);
+            if (lane==0) dense_impact_store(root,islandImpact);
             return;
         }
-        physicalIterations = inputs.iterations * (uint(measureLoad)+impactLanes[0]);
+        physicalIterations = inputs.iterations * (uint(measureLoad)+islandImpact);
     }
 #ifdef RIGID_JOINTS
-    bool compareOnset = measureLoad && impactLanes[0]!=0;
+    bool compareOnset = measureLoad && islandImpact!=0;
     // From the same partially converged state, give support-only and impact
     // rows equal iteration budgets. Otherwise continued convergence of gravity
     // support alone appears as an impact reaction in distant joints.
@@ -964,14 +974,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
             uint body = member_rows_load(base + m);
             if (joint_offsets_load(body) < joint_offsets_load(body + 1u)) found = 1u;
         }
-        impactLanes[lane] = found;
-        GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u) {
-            for (uint i = 1u; i < 64u; ++i) found |= impactLanes[i];
-            impactLanes[0] = found;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        hasJoints = impactLanes[0] != 0u;
+        hasJoints = islandAny(lane, found) != 0u;
     }
 #endif
     // Resident islands (any size, with or without joints) solve contacts at pure
@@ -1103,14 +1106,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
                 if (inverse_mass_load(a) > 0. && (dot(velocity_load(a), velocity_load(a)) > 4e-4 || dot(angular_velocity_load(a), angular_velocity_load(a)) > 1e-2)) fast = 1;
                 if (inverse_mass_load(b) > 0. && (dot(velocity_load(b), velocity_load(b)) > 4e-4 || dot(angular_velocity_load(b), angular_velocity_load(b)) > 1e-2)) fast = 1;
             }
-            impactLanes[lane] = fast;
-            GroupMemoryBarrierWithGroupSync();
-            if (lane == 0) {
-                for (uint other = 1; other < 64; ++other) fast |= impactLanes[other];
-                impactLanes[0] = fast;
-            }
-            GroupMemoryBarrierWithGroupSync();
-            if (impactLanes[0] == 0) {
+            if (islandAny(lane, fast) == 0) {
                 iterLimit = max(iterLimit, 4u * inputs.iterations);
                 tol = min(tol, 0.1 * inputs.tolerance);
             }
@@ -1137,14 +1133,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
             if (ts.y > max(0., ts.x) + 1e-6) { hasDepth = 1u; break; }
         }
     }
-    impactLanes[lane] = hasDepth;
-    GroupMemoryBarrierWithGroupSync();
-    if (lane == 0) {
-        for (uint other = 1; other < 64; ++other) hasDepth |= impactLanes[other];
-        impactLanes[0] = hasDepth;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (impactLanes[0] == 0u) return;
+    if (islandAny(lane, hasDepth) == 0u) return;
 
 #ifdef RIGID_JOINTS
     {

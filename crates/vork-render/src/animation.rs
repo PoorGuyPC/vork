@@ -11,7 +11,7 @@ pub(crate) mod ik;
 pub(crate) mod style;
 use tracks::Combine;
 use tracks::{Curve, Interpolation};
-pub(crate) use tracks::{blend, fold_material_inputs, fold_material_inputs_in,ClockNode,MaterialBinding, NodeTracks, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
+pub(crate) use tracks::{blend, fold_material_inputs, fold_material_inputs_in, unwritten_openpbr_input,ClockNode,MaterialBinding, NodeTracks, Plan, Sample, Samples, BindingPlan, Gain, GainTile, SoundClock, SoundScratch, SoundPlan};
 pub(crate) use tracks::Combine as BlendKind;
 pub(crate) use tracks::numeric_buffer;
 
@@ -68,6 +68,7 @@ struct Layer {
     tracks: Arc<Vec<Track>>,
 }
 struct Track {
+    timing_only: bool,
     node: usize,
     property: gltf::animation::Property,
     curve: Arc<Curve>,
@@ -145,7 +146,7 @@ impl Asset {
                     let gltf = if crate::import::usd::is_file(path) {
                         crate::import::open_published(path, Some(&cache.inputs))
                     } else {
-                        crate::import::open_with(path, || cache.inputs.source(path).open_regular())
+                        crate::import::open_clip_with(path, || cache.inputs.source(path).open_regular())
                     }
                         .with_context(|| format!("load clip {}", path.display()))?;
                     let buffers = crate::import::buffers_in(&gltf.document, path.parent(), gltf.blob, &cache.inputs)?;
@@ -211,6 +212,20 @@ impl Asset {
                 clip_node_indices(source_doc, external_fbx),
                 clip_node_indices(doc, crate::import::fbx::is_file(source_key.as_ref())),
             ));
+            let hidden = {
+                let mut hidden = crate::import::hidden_nodes(doc);
+                if crate::import::fbx::is_file(source_key.as_ref()) {
+                    // FBX children can opt out of visibility inheritance.
+                    for node in doc.nodes() {
+                        if let Some(extras) = node.extras() {
+                            if serde_json::from_str::<serde_json::Value>(extras.get()).is_ok_and(|v| v["hidden_mesh"] == true) {
+                                hidden.insert(node.index());
+                            }
+                        }
+                    }
+                }
+                hidden
+            };
             let mut tracks = Vec::new();
             for c in clip.channels() {
                 if mapped && c.target().property() == gltf::animation::Property::MorphTargetWeights { continue; }
@@ -224,9 +239,16 @@ impl Asset {
                 } else {
                     c.target().node().index()
                 };
+                let timing_only = c.target().property() == gltf::animation::Property::MorphTargetWeights
+                    && hidden.contains(&target);
                 if !mapped && c.target().property() != gltf::animation::Property::MorphTargetWeights && nodes[target].3.is_some() {
                     anyhow::bail!("{}", fk::exact_edit(doc.nodes().nth(target).and_then(|n| n.name()).unwrap_or("<unnamed>"), "clip channel"));
                 }
+                // Channels may share a sampler, and each keeps its own curve: the values
+                // as read and as kept.
+                let (input, output) = (c.sampler().input(), c.sampler().output());
+                crate::import::memory::admit(format_args!("Animation {} channel for node {}", clip.index(), c.target().node().index()),
+                    &[(input.count(), 2 * 4), (output.count(), 2 * 4 * output.dimensions().multiplicity())])?;
                 let reader = c.reader(|b| Some(&buffers[b.index()]));
                 let times: Vec<_> = reader.read_inputs().context("animation inputs")?.collect();
                 let property = c.target().property();
@@ -252,6 +274,7 @@ impl Asset {
                 let expected = match property {
                     gltf::animation::Property::Translation | gltf::animation::Property::Scale => 3,
                     gltf::animation::Property::Rotation => 4,
+                    gltf::animation::Property::MorphTargetWeights if timing_only => width,
                     gltf::animation::Property::MorphTargetWeights => {
                         let mesh = doc.nodes().nth(target).unwrap().mesh()
                             .context("weights animation requires mesh")?;
@@ -282,6 +305,7 @@ impl Asset {
                     "invalid animation keys"
                 );
                 tracks.push(Track {
+                    timing_only,
                     node: target,
                     property,
                     curve: Arc::new(Curve {
@@ -311,17 +335,20 @@ impl Asset {
             Arc::new(
                 doc.skins()
                     .map(|s| {
+                        // Skins may share an accessor: the matrices as read, and with their joints.
+                        let rows = s.inverse_bind_matrices().map_or(s.joints().len(), |accessor| accessor.count());
+                        crate::import::memory::admit(format_args!("Skin {}", s.index()), &[(rows, 64), (s.joints().len(), 80)])?;
                         let inverse: Vec<_> = s
                             .reader(|b| Some(&buffers[b.index()]))
                             .read_inverse_bind_matrices()
                             .map(|v| v.map(|m| Mat4::from_cols_array_2d(&m)).collect())
                             .unwrap_or_else(|| vec![Mat4::IDENTITY; s.joints().len()]);
-                        s.joints()
+                        Ok(s.joints()
                             .zip(inverse)
                             .map(|(j, m)| (j.index(), m))
-                            .collect()
+                            .collect())
                     })
-                    .collect(),
+                    .collect::<Result<_>>()?,
             )
         };
         cache
@@ -359,6 +386,10 @@ impl Asset {
         let mut active = plan.bind_asset(doc, root, asset, self.fbx)?;
         for imported in self.layers.iter() {
             for track in imported.tracks.iter() {
+                if track.timing_only {
+                    plan.extend_clip_span(imported.layer, &track.curve);
+                    continue;
+                }
                 plan.add_clip_curve(
                     imported.layer,
                     Arc::clone(&track.curve),
@@ -660,6 +691,14 @@ impl Asset {
         self.bind_pose.as_deref().expect("installed bind pose")
     }
 
+    /// `Side::turned` for a row, without building its palette.
+    pub(crate) fn turned(&self, pose: &Pose, imported: &ImportedPose) -> bool {
+        imported.side.turned(|index| imported.skin.map_or(pose.worlds[imported.node], |skin| {
+            let (joint, bind) = self.skins[skin][index];
+            pose.worlds[joint] * bind
+        }))
+    }
+
     pub fn matrices(&self, pose: &Pose, node: usize, skin: Option<usize>) -> Vec<Mat4> {
         skin.map_or_else(
             || vec![pose.worlds[node]],
@@ -672,6 +711,50 @@ impl Asset {
         )
     }
 }
+/// The imported node that poses an object row, as its deformation names it.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ImportedPose {
+    pub asset: usize,
+    pub node: usize,
+    pub skin: Option<usize>,
+    pub side: Side,
+}
+/// Which side of a posed part is out at rest.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Side {
+    /// Its triangles are ordered for a mirrored rest placement.
+    pub mirrored: bool,
+    /// The joints that move it. Others of its skin say nothing about it.
+    pub joints: Option<Arc<[u32]>>,
+    pub single_sided: Option<Arc<(PathBuf, String, usize)>>,
+}
+impl Side {
+    /// Whether a pose mirrors the part the other way than its triangle order.
+    /// `matrix` poses one joint; without a skin the part has only the first.
+    /// Joints that disagree cannot be answered by one side. The first joint
+    /// settles a part that keeps its side.
+    pub(crate) fn turned(&self, matrix: impl Fn(usize) -> Mat4) -> bool {
+        let joints = self.joints.as_deref().unwrap_or(&[0]);
+        let mut volumes = joints.iter().map(|&joint| matrix(joint as usize).determinant()).filter(|volume| *volume != 0.);
+        let Some(first) = volumes.next() else { return false };
+        let reversed = first < 0.;
+        if volumes.any(|volume| (volume < 0.) != reversed) {
+            if let Some(source) = &self.single_sided {
+                let (file, path, primitive) = source.as_ref();
+                crate::warnings::import_loss(file, path, "skin", format!(
+                    "Joints of primitive {primitive} disagree about mirroring in this pose. Some triangles face inward. Apply the negative scale or split the mesh in the source tool."));
+            }
+            return false;
+        }
+        reversed != self.mirrored
+    }
+}
+/// A posed part's triangles are ordered for its rest placement. While its pose
+/// mirrors it the other way, its vertices are posed through this reflection and
+/// its object matrix undoes it: the part stays where it is, and the matrix tells
+/// every pass which side is out, as for any mirrored object.
+pub(crate) const TURN: Mat4 = Mat4::from_cols(
+    glam::Vec4::NEG_X, glam::Vec4::Y, glam::Vec4::Z, glam::Vec4::W);
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[allow(non_snake_case)]
@@ -681,6 +764,7 @@ pub(super) struct Influence {
 }
 #[derive(Clone)]
 pub(super) struct Deform {
+    pub side: Side,
     // Temporary source coordinates for install diagnostics when glTF bakes a placement.
     pub diagnostic_primitive: Option<usize>,
     pub diagnostic_positions: Option<Arc<Vec<[f32; 3]>>>,
@@ -762,6 +846,18 @@ fn actor_with_source(
 mod sharing_tests {
     use super::*;
     #[test]
+    fn animated_joint_orientations_report_the_conflicting_pose() {
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        let side = Side { mirrored: false, joints: Some(Arc::from([0, 1])),
+            single_sided: Some(Arc::new(("rig.gltf".into(), "/nodes/0".into(), 0))) };
+        assert!(!side.turned(|_| Mat4::IDENTITY));
+        assert!(side.turned(|_| TURN));
+        assert!(warnings.snapshot().is_empty());
+        assert!(!side.turned(|j| if j == 0 { TURN } else { Mat4::IDENTITY }));
+        assert!(warnings.snapshot().iter().any(|w| w.requested["field"] == "skin"));
+    }
+    #[test]
     fn external_clips_bind_all_named_nodes_and_validate_morph_widths() -> Result<()> {
         let original: serde_json::Value = serde_json::from_str(include_str!("../tests/goldens/skinned-box.gltf"))?;
         for morph in [false, true] {
@@ -802,6 +898,15 @@ mod sharing_tests {
                 assert!(format!("{error:#}").contains("exactly one named node"));
             }
             if morph {
+                let mut hidden = target.clone();
+                hidden["nodes"][2]["extensions"] = serde_json::json!({"KHR_node_visibility":{"visible":false}});
+                let hidden = crate::import::from_slice(&serde_json::to_vec(&hidden)?)?;
+                assert!(hidden.nodes().nth(2).unwrap().mesh().is_none());
+                cache.clips.clear(); cache.binds.clear();
+                let (hidden_asset, _) = actor(&hidden.document, &buffers, external_scene.clone(), &mut cache)?;
+                let timed = &hidden_asset.layers[0].tracks[0];
+                assert!(timed.timing_only);
+                assert_eq!(timed.curve.duration(), external.layers[0].tracks[0].curve.duration());
                 target["meshes"][0]["primitives"][0]["targets"].as_array_mut().unwrap().pop();
                 target["animations"] = serde_json::json!([]);
                 let (invalid, buffers, _) = gltf::import_slice(serde_json::to_vec(&target)?)?;

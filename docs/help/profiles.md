@@ -12,6 +12,7 @@ render metadata names the custom materials it replaces. To keep them, derive
 a profile with {"version":1,"base":"std/previs","shading":"material"}.
 <!-- /help-example -->
 Add "fragment":null to use scene lights.
+Mirrors in std/previs show only the environment, not other objects.
 
 Send the std/previs clay clip as the reference video for camera, blocking and timing.
 Start with about five seconds. Previs supplies 1280x720 and 24 fps for fields the scene omits.

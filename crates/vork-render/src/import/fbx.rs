@@ -8,6 +8,7 @@ pub(crate) use shading::bind_surface;
 use shading::{Textures, shading};
 use std::{collections::{HashMap, HashSet}, path::Path};
 use vork_limits::host::{Budget, Phase, Reservation};
+use crate::warnings::import_loss as loss;
 
 /// Base per-allocator limit for loading small FBX files; larger files scale
 /// with input size up to half of the available host budget.
@@ -207,13 +208,33 @@ fn local_trs(node: &ufbx::Node, world: DMat4) -> Trs {
     local(node, world).0
 }
 
-fn loss(file: &Path, path: &str, field: &str, result: &str) {
-    crate::warnings::dropped_once(
-        "fbx_import",
-        json!({"file":crate::warnings::source_name(file),
-        "path":path,"field":field}),
-        result.to_owned(),
-    );
+/// Whether a node's geometry belongs to the picture.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// On the level of detail that is drawn; holds for the whole subtree.
+    level: bool,
+    /// By the Visibility property, which a child may choose not to inherit.
+    visible: bool,
+}
+
+impl Shown {
+    fn drawn(self) -> bool {
+        self.level && self.visible
+    }
+
+    fn child(self, parent: &ufbx::Node, order: usize, child: &ufbx::Node) -> Self {
+        // The levels of a LOD group are its children, finest first.
+        let level = parent.attrib.as_ref().and_then(|attrib| ufbx::as_lod_group(attrib)).is_none_or(|group| {
+            match group.lod_levels.get(order).map_or(ufbx::LodDisplay::UseLod, |level| level.display) {
+                ufbx::LodDisplay::UseLod => order == 0,
+                ufbx::LodDisplay::Show => true,
+                ufbx::LodDisplay::Hide => false,
+            }
+        });
+        let inherits = ufbx::find_prop(&child.element.props, "Visibility Inheritance")
+            .is_none_or(|property| property.value_int != 0);
+        Self { level: self.level && level, visible: child.visible && (self.visible || !inherits) }
+    }
 }
 
 use super::geometry::Geometry;
@@ -437,6 +458,7 @@ fn load_with_limit(
             ignore_animation: !animation,
             retain_dom: !dependencies_only,
             generate_missing_normals: true,
+            use_blender_pbr_material: true,
             ..Default::default()
         },
     )
@@ -494,6 +516,16 @@ pub(crate) fn open_resolved(
     sources: Option<&crate::asset_revision::SourceFiles>,
     animation: bool,
 ) -> Result<gltf::Gltf> {
+    convert(bytes, file, sources, animation, false)
+}
+
+pub(super) fn convert(
+    bytes: &[u8],
+    file: &Path,
+    sources: Option<&crate::asset_revision::SourceFiles>,
+    animation: bool,
+    clip: bool,
+) -> Result<gltf::Gltf> {
     let scene = load(bytes, file, false, animation)?;
     let mut geometry = Geometry::default();
     let mut textures = Textures::default();
@@ -524,18 +556,31 @@ pub(crate) fn open_resolved(
     let mut subdivided = HashMap::new();
     let mut authored_names = None;
     let mut sheared_channels = HashMap::new();
+    let mut default_material = None;
+    let blinking: HashSet<u32> = scene
+        .anim_layers
+        .iter()
+        .flat_map(|layer| layer.anim_props.iter())
+        .filter(|prop| {
+            prop.prop_name.as_ref() == "Visibility"
+                && prop.anim_value.curves[0].as_ref().is_some_and(|curve| curve.min_value != curve.max_value)
+        })
+        .map(|prop| prop.element.element_id)
+        .collect();
     let mut queue = vec![(
         &*scene.root_node,
         String::new(),
         None::<usize>,
         DMat4::IDENTITY,
+        Shown { level: true, visible: true },
     )];
-    while let Some((parent, path, parent_index, world)) = queue.pop() {
+    while let Some((parent, path, parent_index, world, parent_shown)) = queue.pop() {
         let mut counts = HashMap::new();
         for child in &parent.children {
             *counts.entry(child.element.name.as_ref()).or_insert(0) += 1;
         }
-        for child in &parent.children {
+        for (order, child) in parent.children.iter().enumerate() {
+            let shown = parent_shown.child(parent, order, child);
             let path = format!(
                 "{path}/{}",
                 segment(&child.element, counts[child.element.name.as_ref()] > 1)
@@ -556,7 +601,19 @@ pub(crate) fn open_resolved(
                 sheared_channels.insert(nodes.len(), (s, r, t));
             }
             let mut attachments = Vec::new();
-            for mesh in child.all_attribs.iter().filter_map(|a| ufbx::as_mesh(a)) {
+            if blinking.contains(&child.element.element_id) {
+                loss(
+                    file,
+                    &path,
+                    "Visibility",
+                    "Keeping the visibility stored on the node. Its animation is not imported; key the node's scale instead.",
+                );
+            }
+            let meshes = child.all_attribs.iter().filter_map(|a| ufbx::as_mesh(a));
+            if !clip && !shown.drawn() && child.all_attribs.iter().any(|a| ufbx::as_mesh(a).is_some()) {
+                node["extras"]["hidden_mesh"] = json!(true);
+            }
+            for mesh in meshes.filter(|_| clip || shown.drawn()) {
                 if mesh.num_line_faces + mesh.num_point_faces > 0 {
                     loss(
                         file,
@@ -588,6 +645,16 @@ pub(crate) fn open_resolved(
                 }
                 let mut slots: Vec<_> =
                     child.materials.iter().map(|m| m.element.typed_id).collect();
+                for part in mesh.material_parts.iter().filter(|part| part.num_triangles > 0) {
+                    if part.index as usize >= slots.len() {
+                        let material = *default_material.get_or_insert_with(|| {
+                            materials.push(json!({"name":"Default surface","extras":{"source_id":null},
+                                "pbrMetallicRoughness":super::unauthored_surface([1.; 4])}));
+                            materials.len() as u32 - 1
+                        });
+                        slots.resize(part.index as usize + 1, material);
+                    }
+                }
                 let available: std::collections::HashSet<_> = mesh
                     .uv_sets
                     .iter()
@@ -599,11 +666,10 @@ pub(crate) fn open_resolved(
                     .iter()
                     .filter(|part| part.num_triangles > 0)
                 {
-                    let Some(slot) = slots.get_mut(part.index as usize) else {
-                        continue;
-                    };
+                    let slot = &mut slots[part.index as usize];
                     let source = *slot as usize;
-                    let material = &scene.materials[source];
+                    // The default surface is not one of the file's materials.
+                    let Some(material) = scene.materials.get(source) else { continue };
                     let mut names: Vec<_> = material
                         .textures
                         .iter()
@@ -618,7 +684,7 @@ pub(crate) fn open_resolved(
                         textures.used_sets.clear();
                         let mut variant = shading(
                             file,
-                            &path,
+                            &paths[source],
                             material,
                             &mut geometry,
                             &mut textures,
@@ -768,6 +834,8 @@ pub(crate) fn open_resolved(
                     node["children"] =
                         json!((index + 1..=index + mesh_children.len()).collect::<Vec<_>>());
                 }
+            } else if !shown.drawn() {
+                // Hidden in the source tool, or another level of detail.
             } else if matches!(
                 child.attrib_type,
                 ufbx::ElementType::NurbsSurface
@@ -800,7 +868,7 @@ pub(crate) fn open_resolved(
             } else {
                 roots.push(index);
             }
-            queue.push((child, path, Some(index), emitted));
+            queue.push((child, path, Some(index), emitted, shown));
         }
     }
     ensure!(

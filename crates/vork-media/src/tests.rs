@@ -322,12 +322,40 @@ fn source_probe_sees_a_changed_crop_at_the_same_display_size() -> Result<()> {
     ffmpeg(&["-r", "30", "-i", segment.to_str().unwrap(), "-c", "copy"], &stream)?;
 
     let revision = MediaRevision::open(&stream)?;
-    let (mut probe, first) = Probe::start(Probe::pictures(&revision, Some([64, 48]))?)?;
+    let (mut probe, first) = Probe::start(Probe::pictures(&revision, NativeMatrix::Bt601, Some([64, 48]))?)?;
     let mut eligible = vec![first.matrix.ok().flatten().is_some()];
     while let Some(picture) = probe.next()? {
         eligible.push(picture.matrix.ok().flatten().is_some());
     }
     assert_eq!(eligible, [true, true, false, false]);
+    Ok(())
+}
+
+#[test]
+fn a_movie_without_a_matrix_is_bt709_in_hd() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (size, tag, expected) in [
+        ("1278x576", None, NativeMatrix::Bt601),
+        ("1280x534", None, NativeMatrix::Bt709),
+        ("720x578", None, NativeMatrix::Bt709),
+        // Stored pixels count, not the 1920 these are shown as.
+        ("960x540,setsar=2", None, NativeMatrix::Bt601),
+        ("1280x720", Some("smpte170m"), NativeMatrix::Bt601),
+        ("64x48", Some("bt709"), NativeMatrix::Bt709),
+    ] {
+        let path = dir.path().join(format!("{}.mp4", size.replace([',', '='], "-") + tag.unwrap_or("")));
+        let source = format!("color=s={size}");
+        let mut args = vec!["-f", "lavfi", "-i", &source, "-frames:v", "2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1"];
+        if let Some(tag) = tag { args.extend(["-colorspace", tag]); }
+        ffmpeg(&args, &path)?;
+        let revision = MediaRevision::open(&path)?;
+        let index = revision.picture_index()?;
+        assert_eq!(index.native_matrix_at(1)?, Some(expected), "{}", path.display());
+        let untagged = revision.streams()?.video()?.untagged_matrix();
+        let (probe, first) = Probe::start(Probe::pictures(&revision, untagged, None)?)?;
+        drop(probe);
+        assert_eq!(first.matrix, Ok(Some(expected)), "ffprobe, {}", path.display());
+    }
     Ok(())
 }
 
@@ -340,7 +368,7 @@ fn padded_pictures_without_ffprobe_crop_fields_explain_the_software_fallback() -
     let revision = MediaRevision::open(&path)?;
     // Project the fields a pre-6.1 probe supplies for the 1920x1088 coded raster.
     let command = Probe::command(&revision, "frame=best_effort_timestamp,width,height,pix_fmt,color_space",
-        Some([1920, 1080]))?;
+        NativeMatrix::Bt709, Some([1920, 1080]))?;
     let (mut probe, first) = Probe::start(command)?;
     let mut state = State::new(first, Tail::Complete);
     state.append(probe.next()?)?;
@@ -383,7 +411,11 @@ fn native_and_ffprobe_extract_identical_stream_facts() -> Result<()> {
         ],
         &unspecified,
     )?;
-    for path in [&rotated, &unspecified] {
+    let anamorphic = dir.path().join("anamorphic.mov");
+    ffmpeg(&["-f", "lavfi", "-i", "color=s=32x16:r=10:d=1,setsar=8/6", "-c:v", "libx264", "-threads", "1"], &anamorphic)?;
+    assert_eq!(MediaRevision::open(&anamorphic)?.streams()?.video()?.pixel_aspect, Some([4, 3]));
+    assert_eq!(MediaRevision::open(&unspecified)?.streams()?.video()?.pixel_aspect, None);
+    for path in [&rotated, &unspecified, &anamorphic] {
         let revision = MediaRevision::open(path)?;
         let native_streams = native::Inspection::open(&revision, None)?
             .context("native inspection unavailable")?
@@ -402,7 +434,7 @@ fn native_and_ffprobe_extract_identical_stream_facts() -> Result<()> {
         } else {
             let video = native_streams.video()?;
             assert_eq!(video.color_space, None);
-            assert!(video.alpha_mode);
+            assert_eq!(video.alpha_mode, path == &unspecified, "{}", path.display());
             assert!(native_streams.audio.is_none());
         }
     }

@@ -59,6 +59,37 @@ def check(work, recipe, retained):
     assert values[receipt["exhausted"]] == retained, values
 
 
+def check_late_merge(work, recipe):
+    # Schedule the endpoint group first. Its parent writes must not change
+    # which members the remaining groups rewind.
+    count = 320
+    data = {
+        "inverse_mass": [1] * count, "tube_lower": [[0, 0, 0]] * count,
+        "parent": [0, 1, 2] + [0, 1, 2, 1] * 79 + [1],
+        "required": [1], "pair_a": [0], "pair_b": [1],
+        "clock_scratch": [0] * 8,
+    }
+
+    def schedule(scene):
+        for buf in scene["buffers"].values():
+            if len(buf["data"]) == 16:
+                buf["data"] *= count // 16
+        stage = scene["programs"]["stage"]
+        inputs = scene["materials"]["stage"]["inputs"]
+        stage["dispatch"] = count
+        for name, width in [("early", 64), ("late", count)]:
+            scene["programs"][name] = dict(stage, dispatch=width)
+            scene["materials"][name] = {"program": name, "inputs": dict(inputs, operation=14)}
+        # The second dispatch repeats the first group, so inspect only the
+        # untouched tail, where each member must advance exactly once.
+        scene["simulation"]["init"] = ["stage", "early", "late"]
+        return 0
+
+    epochs = run_stage(work, recipe, "clock", data, {"operation": 13, "lanes": count, "sweep_cap": 1},
+                       "event_epoch", count, schedule)
+    assert epochs[64:] == [int(root != 2) for root in data["parent"][64:]], epochs
+
+
 def check_wide_sleeping_receipt(work, exhausted):
     # One more than the resident sort width takes the Morton path. No island
     # can exhaust a sweep in this stationary, gravity-free scene.
@@ -80,6 +111,8 @@ def check_wide_sleeping_receipt(work, exhausted):
 
 if __name__ == "__main__":
     recipe = json.loads(Path(sys.argv[1]).read_text())
+    with tempfile.TemporaryDirectory() as work:
+        check_late_merge(Path(work), recipe)
     for retained in (0, 2):
         with tempfile.TemporaryDirectory() as work:
             check(Path(work), recipe, retained)

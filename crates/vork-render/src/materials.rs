@@ -129,9 +129,6 @@ pub(crate) fn value_word(index: usize) -> usize {
 }
 /// Channel codes in an input's tap byte.
 const CHANNEL_RGB: u8 = 4;
-// A constant image tap uses the usual affine UV map with a zero matrix.
-// The material installer uses this bit to exclude it from UV-set validation.
-const CONSTANT_UV: u32 = 1 << 2;
 /// Record flags (MaterialRecord::tag z).
 use constants::{FLAG_DOUBLE_SIDED, FLAG_VERTEX_ALPHA};
 fn param(name: &str) -> (usize, &'static OpenPbrParam) {
@@ -143,21 +140,32 @@ fn param(name: &str) -> (usize, &'static OpenPbrParam) {
 }
 
 /// A texture tap: one table texture with its sampler, read through an affine UV map
-/// of TEXCOORD_0 or TEXCOORD_1 (glTF KHR_texture_transform order: scale, rotate, offset).
+/// of TEXCOORD_0 or TEXCOORD_1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tap {
     pub word: u64,
     pub uv: u32,
     transform: glam::Affine2,
+    /// The axes on which the picture's edge goes on for ever.
+    clamped: u32,
 }
 impl Tap {
     fn plain(word: u64) -> Self {
-        Self { word, uv: 0, transform: glam::Affine2::IDENTITY }
+        Self { word, uv: 0, transform: glam::Affine2::IDENTITY, clamped: 0 }
     }
+    fn clamped(mut self, [u, v]: [bool; 2]) -> Self {
+        self.clamped = u32::from(u) * constants::FLAG_CLAMP_U | u32::from(v) * constants::FLAG_CLAMP_V;
+        self
+    }
+    /// KHR_texture_transform: scale, rotate, then offset. A positive angle turns
+    /// +V towards +U, counter-clockwise as drawn with glTF's V pointing down:
+    /// `u' = cos u + sin v`, `v' = cos v - sin u`. The extension's sample shader
+    /// has the opposite sign; its worked example, Khronos' TextureTransformTest
+    /// and other importers have this one.
     pub(crate) fn from_srt(word: u64, uv: u32, scale: [f32; 2], rotation: f32, offset: [f32; 2]) -> Self {
-        let transform = glam::Affine2::from_scale_angle_translation(scale.into(), rotation, offset.into());
+        let transform = glam::Affine2::from_scale_angle_translation(scale.into(), -rotation, offset.into());
         let uv = uv | u32::from(rotation != 0.) * constants::FLAG_UV_BASIS;
-        Self { word, uv, transform }
+        Self { word, uv, transform, clamped: 0 }
     }
     fn usd_coordinates(mut self, coordinates: crate::import::usd::Coordinates) -> Self {
         use crate::import::usd::Coordinates;
@@ -168,14 +176,14 @@ impl Tap {
             let flip_v = Affine2::from_cols(Vec2::X, Vec2::NEG_Y, Vec2::Y);
             self.transform = flip_v * Affine2::from_cols_array(&transform) * flip_v;
         } else if let Some([u, v]) = coordinates.constant() {
-            self.uv = CONSTANT_UV;
+            self.uv = constants::FLAG_UV_CONSTANT;
             self.transform = Affine2::from_cols(Vec2::ZERO, Vec2::ZERO, Vec2::new(u, 1. - v));
         }
         self
     }
     /// Words in the material word buffer: table word, flags (bit 0 TEXCOORD_1, bit 1 the
-    /// map turns UV axes so tangent-space normals take derivative tangents), then a
-    /// column-major 2x2 matrix and the offset.
+    /// map turns UV axes so tangent-space normals take derivative tangents, bit 2 the UV is
+    /// one constant, bits 3 and 4 the picture is clamped along U and V), then a column-major 2x2 matrix and the offset.
     fn words(&self) -> [u32; constants::MATERIAL_TAP_WORDS] {
         let [xx, xy, yx, yy, tx, ty] = self.transform.to_cols_array();
         // Positive repeats and offsets preserve the authored tangent axes.
@@ -184,7 +192,7 @@ impl Tap {
         let basis = self.uv != 0 || xx <= 0. || yy <= 0. || xy != 0. || yx != 0.;
         [
             self.word as u32,
-            self.uv | u32::from(basis) * constants::FLAG_UV_BASIS,
+            self.uv | u32::from(basis) * constants::FLAG_UV_BASIS | self.clamped,
             xx.to_bits(),
             xy.to_bits(),
             yx.to_bits(),
@@ -861,7 +869,7 @@ impl PendingMaterial {
         self.transparent = self.transmissive || method==Some(vork_scene::Opacity::Transmittance);
         let method=method.unwrap_or(if self.transmissive {vork_scene::Opacity::Transmittance} else {vork_scene::Opacity::Coverage});
         self.alpha_mask |= method == vork_scene::Opacity::Coverage && !self.transmissive;
-        self.record.extra[1] = match method { vork_scene::Opacity::Transmittance => 1., vork_scene::Opacity::Coverage => 2. };
+        self.record.extra[1] = match method { vork_scene::Opacity::Transmittance => vork_slang::registry::COVERAGE_BLEND, vork_scene::Opacity::Coverage => vork_slang::registry::COVERAGE_HASHED };
         self.opacity_animated |= animated;
     }
     /// Authored sidedness.
@@ -875,7 +883,7 @@ impl PendingMaterial {
         self.taps
             .iter()
             .filter(|tap| tap[1] & constants::MATERIAL_ATTRIBUTE_FLAG == 0 || tap[1] & vork_slang::registry::MATERIAL_PRODUCT_FLAG != 0)
-            .filter(|tap| tap[1] & CONSTANT_UV == 0)
+            .filter(|tap| tap[1] & constants::FLAG_UV_CONSTANT == 0)
             .fold(0, |sets, tap| {
                 sets | 1 << (tap[1] & constants::FLAG_UV_SECOND)
             })
@@ -1316,7 +1324,7 @@ impl PendingMaterial {
                     || self.record.bound("geometry_opacity") || self.record.bound("alpha_cutoff")),
             shadow_animated: self.surface_coverage() && self.opacity_animated,
             alpha_mask: self.alpha_mask,
-            dithered: self.record.extra[1]==2.,
+            dithered: [vork_slang::registry::COVERAGE_HASHED, vork_slang::registry::COVERAGE_SHARES].contains(&self.record.extra[1]),
             double_sided: self.double_sided,
             preserve_solid_backfaces: self.preserve_solid_backfaces,
             transparent: self.transparent,
@@ -1347,7 +1355,44 @@ impl From<wgpu::TextureView> for TextureSlot {
     }
 }
 
-pub(crate) type ResidentViews = std::collections::HashMap<(blake3::Hash, bool, bool), wgpu::TextureView>;
+/// What a texture's alpha channel means to the inputs that read it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub(crate) enum ImageAlpha {
+    /// No input samples it, so block compression may drop it.
+    Unused,
+    /// A channel like the others.
+    Data,
+    /// The opacity of the colour beside it: mips weigh colour by it (opacity_mips.rs).
+    Opacity,
+    /// An opacity cut at this threshold (the bits of an f32): mips hold the share that shows, which is
+    /// made of whole texels when the sampler magnifies without filtering.
+    Cutout { threshold: u32, nearest: bool, repeat: [bool; 2] },
+}
+impl ImageAlpha {
+    /// The opacity `factor * alpha`, cut at `cutoff` when that is fixed.
+    pub(crate) fn opacity(cutoff: Option<f32>, factor: f32, nearest: bool, repeat: [bool; 2]) -> Self {
+        // The smallest alpha that the shader's own `factor * alpha >= cutoff` shows, which rounding
+        // can place beside the quotient.
+        let smallest = |cutoff: f32| {
+            let mut alpha = cutoff / factor;
+            for _ in 0..4 {
+                if factor * alpha < cutoff { alpha = alpha.next_up(); }
+                else if factor * alpha.next_down() >= cutoff { alpha = alpha.next_down(); }
+            }
+            alpha
+        };
+        match cutoff.map(smallest) {
+            Some(threshold) if threshold > 0. && threshold <= 1. => Self::Cutout { threshold: threshold.to_bits(), nearest, repeat },
+            _ => Self::Opacity,
+        }
+    }
+    pub(crate) fn covers(self) -> bool { matches!(self, Self::Opacity | Self::Cutout { .. }) }
+    pub(crate) fn cut(self) -> Option<opacity_mips::Cut> {
+        if let Self::Cutout { threshold, nearest, repeat } = self { Some(opacity_mips::Cut { threshold: f32::from_bits(threshold), nearest, repeat }) } else { None }
+    }
+}
+pub(crate) type TextureKey = (blake3::Hash, bool, ImageAlpha);
+pub(crate) type ResidentViews = std::collections::HashMap<TextureKey, wgpu::TextureView>;
 
 pub(crate) fn file_texture_channels(view: &wgpu::TextureView) -> u32 {
     use wgpu::TextureFormat::*;
@@ -1375,7 +1420,8 @@ pub(crate) struct TextureInstaller<'a> {
     pub(crate) previous_views: Option<std::sync::Arc<ResidentViews>>,
     /// glTF sampler codes; the last field marks spec §2 (anisotropic) program samplers.
     samplers: std::collections::HashMap<(u32, u32, Option<u32>, Option<u32>, bool), wgpu::Sampler>,
-    file_views: std::collections::HashMap<(std::path::PathBuf, bool, Option<::vork_scene::v2::ColorSpace>), wgpu::TextureView>,
+    file_views: std::collections::HashMap<(scene_images::Request, ImageAlpha), wgpu::TextureView>,
+    ahead: Option<scene_images::Ahead>,
     // The scene material table: one entry per distinct view and sampler.
     table: Table<TextureSlot>,
     sampler_table: Table<wgpu::Sampler>,
@@ -1631,15 +1677,6 @@ enum TextureMipUpload {
     Integer16MipChain,
 }
 
-enum BlockProbe {
-    Pending,
-    Missed {
-        width: u32,
-        height: u32,
-        plan: Option<compressed_textures::Plan>,
-    },
-}
-
 impl<'a> TextureInstaller<'a> {
     pub(crate) fn new(
         r: &'a Renderer,
@@ -1657,13 +1694,31 @@ impl<'a> TextureInstaller<'a> {
             previous_views: None,
             samplers: Default::default(),
             file_views: Default::default(),
+            ahead: None,
             table: Table::new(),
             sampler_table: Table::new(),
         }
     }
+    /// The coverage word of a finished record. A cut-out whose mips hold shares gets the square of its picture's
+    /// texel count, which spares every raster sample the size query; a program cuts its own.
+    pub(crate) fn coverage_word(&self, record: &MaterialRecord, taps: &[[u32; constants::MATERIAL_TAP_WORDS]]) -> f32 {
+        use vork_slang::registry::{COVERAGE_CUT, COVERAGE_SHARES};
+        if record.extra[1] != COVERAGE_SHARES { return record.extra[1]; }
+        let input = param("geometry_opacity").0;
+        let tap = (record.inputs[input] & constants::MATERIAL_TAP_INDEX_MASK) as usize;
+        let layout = vork_slang::registry::MATERIAL_TEXTURE_LUMA | vork_slang::registry::MATERIAL_TEXTURE_LUMA_ALPHA;
+        let slot = tap.checked_sub(1).and_then(|tap| taps.get(tap)).and_then(|tap| self.table.entries.get((tap[0] & !layout) as usize));
+        match slot {
+            Some(TextureSlot::File(view)) if record.tag[0] == 0 => {
+                let texels = view.texture().width() as f32 * view.texture().height() as f32;
+                if texels * texels >= COVERAGE_SHARES { texels * texels } else { COVERAGE_CUT }
+            }
+            _ => COVERAGE_CUT,
+        }
+    }
     pub(crate) fn counts(&mut self) -> Result<(u32,u32)> {
         if self.table.entries.is_empty() {
-            let white = self.upload(None, false, true)?;
+            let white = self.upload(None, false, ImageAlpha::Data)?;
             let sampler = self.material_sampler(None);
             self.slot(white,sampler);
         }
@@ -1677,6 +1732,11 @@ impl<'a> TextureInstaller<'a> {
             TextureSlot::Render(_) => 0,
         };
         u64::from(self.table.insert(view) | layout) | u64::from(self.sampler_table.insert(sampler)) << 32
+    }
+    /// The handle of a program's image: its slot, and the clamped sides past which it is read at full size.
+    pub(crate) fn program_slot(&mut self, view: impl Into<TextureSlot>, sampler: wgpu::Sampler, clamped: [bool; 2]) -> u64 {
+        let sides = Tap::plain(0).clamped(clamped).clamped << vork_slang::registry::MATERIAL_IMAGE_CLAMP_SHIFT;
+        self.slot(view, sampler) | u64::from(sides) << 32
     }
     /// The scene material table: record storage (records, then program input words)
     /// plus the texture and sampler tables, bound once as material group 1.
@@ -1693,7 +1753,7 @@ impl<'a> TextureInstaller<'a> {
             "reduce material count or material program input sizes",
         )?;
         if self.table.entries.is_empty() {
-            let white = self.upload(None, false, true)?;
+            let white = self.upload(None, false, ImageAlpha::Data)?;
             let sampler = self.material_sampler(None);
             self.slot(white, sampler);
         }
@@ -1737,105 +1797,86 @@ impl<'a> TextureInstaller<'a> {
     /// keep their file precision (see `upload`); IES retains linear half-float strength.
     #[cfg(test)]
     pub(crate) fn file_image(&mut self, path: PathBuf, srgb: bool) -> Result<wgpu::TextureView> {
-        self.file_image_color(path, srgb, Some(if srgb {::vork_scene::v2::ColorSpace::Srgb} else {::vork_scene::v2::ColorSpace::NonColor}))
+        self.file_image_color(path, srgb, Some(if srgb {::vork_scene::v2::ColorSpace::Srgb} else {::vork_scene::v2::ColorSpace::NonColor}), ImageAlpha::Data)
     }
-    fn file_image_color(&mut self, path: PathBuf, srgb: bool, color_space: Option<::vork_scene::v2::ColorSpace>) -> Result<wgpu::TextureView> {
-        let memo = (path.clone(), srgb, color_space);
-        if let Some(view) = self.file_views.get(&memo) {
+    fn file_image_color(&mut self, path: PathBuf, srgb: bool, color_space: Option<::vork_scene::v2::ColorSpace>, alpha: ImageAlpha) -> Result<wgpu::TextureView> {
+        let request = (scene_images::Request { path, srgb, color_space }, alpha);
+        if let Some(view) = self.file_views.get(&request) {
             return Ok(view.clone());
         }
-        let ies = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies"));
-        let file = self.opened.files.source(&path);
-        let path = file.name.clone();
-        let source = match file.read() {
-            Ok(source) => source,
-            Err(error) if !ies && error.kind() == std::io::ErrorKind::NotFound => {
-                let data = decoded_data(crate::texture_source::missing_image(&path))?;
-                let view = self.upload(Some((&Image::from(data), blake3::hash(b"missing-image-magenta"))), srgb, true)?;
-                self.file_views.insert(memo, view.clone());
-                return Ok(view);
-            }
-            Err(error) => return Err(error).with_context(|| format!("read image {}; restore the file or correct its path", path.display())),
-        };
-        let mut key = blake3::Hasher::new();
-        if ies {
-            key.update(b"ies-cycles-linear-v1");
+        let view = self.install_file(&request.0, alpha)?;
+        self.file_views.insert(request, view.clone());
+        Ok(view)
+    }
+    fn image_reader(&self) -> scene_images::Reader {
+        scene_images::Reader {
+            files: self.opened.files.clone(),
+            cache: self.r.disk_cache.clone(),
+            codec: compressed_textures::Codec::new(self.r),
+            max_side: self.r.device.limits().max_texture_dimension_2d,
+            resident: self.previous_views.clone(),
         }
-        key.update(&source);
-        key.update(&serde_json::to_vec(&(srgb, color_space))?);
-        key.update(path.extension().unwrap_or_default().as_encoded_bytes());
-        let key = key.finalize();
-        // Authored images always preserve alpha. Their content key is complete
-        // before opening the lossless pixel cache, including on a retained edit.
-        if let Some(view) = self.resident_view(&(key, srgb, true)) {
+    }
+    /// Start reading these images on other threads, first the ones asked for first.
+    pub(crate) fn read_ahead(&mut self, requests: Vec<scene_images::Request>) {
+        self.ahead = Some(scene_images::Ahead::new(self.image_reader(), requests));
+    }
+    fn install_file(&self, request: &scene_images::Request, mut alpha: ImageAlpha) -> Result<wgpu::TextureView> {
+        let srgb = request.srgb;
+        let reader = self.image_reader();
+        let ahead = self.ahead.as_ref().and_then(|ahead| ahead.take(request));
+        let Some(mut file) = ahead.unwrap_or_else(|| reader.open(request))? else {
+            let name = self.opened.files.source(&request.path).name;
+            let data = decoded_data(crate::texture_source::missing_image(&name))?;
+            return self.upload(Some((&Image::from(data), blake3::hash(b"missing-image-magenta"))), srgb, ImageAlpha::Data);
+        };
+        // Read-ahead knows the file before program analysis tells us how it uses alpha.
+        // The decoded pixels are shared, but coverage needs its own compressed levels.
+        if let Some(block) = &mut file.block {
+            if !block.has_alpha {
+                alpha = ImageAlpha::Data;
+            } else if alpha != ImageAlpha::Data {
+                block.plan = reader.codec.plan(file.key, srgb, alpha, block.width, block.height);
+            }
+        }
+        let key = (file.key, srgb, alpha);
+        if let Some(view) = self.resident_view(&key) {
             self.cache_hits.set(self.cache_hits.get() + 1);
-            self.file_views.insert(memo, view.clone());
             return Ok(view);
         }
         // A prepared block texture is identified by the encoded source, colour
         // policy and extent. It already contains the converted texels and mips.
-        let mut probe = BlockProbe::Pending;
-        if !ies && let Ok(format) = image::ImageFormat::from_path(&path)
-            && let Ok((width, height, color)) = crate::texture_source::header(
-                format, &source, self.r.device.limits().max_texture_dimension_2d,
-            )
-            && matches!(color, image::ColorType::L8 | image::ColorType::La8 | image::ColorType::Rgb8 | image::ColorType::Rgba8)
+        if let Some(plan) = file.block.as_ref().and_then(|block| block.plan.as_ref())
+            && let Some(view) = self.cached_block_view(key, plan)
         {
-            let plan = compressed_textures::plan(self.r, key, srgb, true, width, height);
-            if let Some(plan) = &plan && let Some(view) = self.cached_block_view((key, srgb, true), plan) {
-                self.file_views.insert(memo, view.clone());
-                return Ok(view);
-            }
-            probe = BlockProbe::Missed { width, height, plan };
+            return Ok(view);
         }
-        let png16 = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            && crate::texture_source::png16_header(&source);
-        let cached_path = self.r.disk_cache.path("native-decoded-texture", if png16 { 6 } else { 5 }, key);
-        let (data, prepared_half) = if let Some(data) = read_prepared_decoded(&cached_path) {
-            data
-        } else {
-            use crate::texture_source::ColourPixels;
-            let decoded = crate::texture_source::decode_material(
-                &path, &source, self.r.device.limits().max_texture_dimension_2d,
-                color_space, crate::texture_source::upload(srgb),
-            )
-            .map_err(|error| crate::texture_source::decode_context(error, "decode image", &path))?;
-            let (data, prepared_half) = match decoded {
-                ColourPixels::Raster(raster) => (decoded_data(raster)?, false),
-                ColourPixels::MaterialHalf { width, height, pixels } => (
-                    gltf::image::Data { width, height, format: gltf::image::Format::R16G16B16A16, pixels },
-                    true,
-                ),
-            };
-            let _ = write_prepared_decoded(&cached_path, &data, prepared_half);
-            (data, prepared_half)
-        };
-        let data = Image { prepared_half, ..Image::from(data) };
-        let view = if ies {
+        let image = reader.pixels(&mut file)?;
+        if file.ies {
             ensure!(!srgb, "IES images require linear color space");
-            self.upload_ies(&data, key)
+            self.upload_ies(&image, file.key)
         } else {
-            self.upload_with_probe(Some((&data, key)), srgb, true, probe)
+            self.upload_with_probe(Some((&image, file.key)), srgb, alpha, file.block)
         }
-        .with_context(|| format!("upload image {}", path.display()))?;
-        self.file_views.insert(memo, view.clone());
-        Ok(view)
+        .with_context(|| format!("upload image {}", file.name.display()))
     }
     pub(crate) fn scene_image(
         &mut self,
         name: &str,
         image: &::vork_scene::v2::Image,
         base: &Path,
+        alpha: ImageAlpha,
     ) -> Result<(TextureSlot, wgpu::Sampler)> {
         let descriptor = crate::programs::Image {
             image: name.into(),
             input: String::new(),
             source: crate::texture_source::TextureSource::scene(name, image),
             srgb: image.is_srgb(),
+            straight_color: image.is_straight_color(),
             color_space: image.color_space,
             sampler: image.sampler(),
         };
-        self.program_image(&descriptor, base)
+        self.program_image(&descriptor, base, alpha)
     }
     /// The slot and sampler of a scene image a program reads. Every installer of one comes through here, so a
     /// refusal of the file's colour description names the image whoever asked.
@@ -1843,19 +1884,21 @@ impl<'a> TextureInstaller<'a> {
         &mut self,
         image: &crate::programs::Image,
         base: &Path,
+        alpha: ImageAlpha,
     ) -> Result<(TextureSlot, wgpu::Sampler)> {
-        self.program_image_slot(image, base).map_err(|error| crate::texture_source::for_image(error, &image.image))
+        self.program_image_slot(image, base, alpha).map_err(|error| crate::texture_source::for_image(error, &image.image))
     }
     fn program_image_slot(
         &mut self,
         image: &crate::programs::Image,
         base: &Path,
+        alpha: ImageAlpha,
     ) -> Result<(TextureSlot, wgpu::Sampler)> {
         use crate::constants::PROGRAM_IMAGE_ANISOTROPY;
         use ::vork_scene::v2::{MagFilter, MinFilter, Wrap};
         let view = match &image.source {
             crate::texture_source::TextureSource::File(path) => {
-                self.file_image_color(base.join(path), image.srgb, image.color_space)?.into()
+                self.file_image_color(base.join(path), image.srgb, image.color_space, alpha)?.into()
             }
             crate::texture_source::TextureSource::Media {name,file,time} => {
                 if !self.footage.contains_key(name) {
@@ -1962,13 +2005,13 @@ impl<'a> TextureInstaller<'a> {
             .or_insert_with(|| material_sampler(&self.r.device, texture))
             .clone()
     }
-    fn resident_view(&self, key: &(blake3::Hash, bool, bool)) -> Option<wgpu::TextureView> {
+    fn resident_view(&self, key: &TextureKey) -> Option<wgpu::TextureView> {
         if let Some(view) = self.resident.borrow().get(key) { return Some(view.clone()); }
         let view = self.previous_views.as_ref()?.get(key)?.clone();
         self.resident.borrow_mut().insert(*key, view.clone());
         Some(view)
     }
-    fn cached_block_view(&self, key: (blake3::Hash, bool, bool), plan: &compressed_textures::Plan) -> Option<wgpu::TextureView> {
+    fn cached_block_view(&self, key: TextureKey, plan: &compressed_textures::Plan) -> Option<wgpu::TextureView> {
         let start = Instant::now();
         let view = compressed_textures::load_cached(self.r, plan)?;
         self.upload_ms.set(self.upload_ms.get() + start.elapsed().as_secs_f64() * 1000.);
@@ -1980,27 +2023,30 @@ impl<'a> TextureInstaller<'a> {
         &self,
         image: Option<(&Image, blake3::Hash)>,
         srgb: bool,
-        preserve_alpha: bool,
+        alpha: ImageAlpha,
     ) -> Result<wgpu::TextureView> {
-        self.upload_with_probe(image, srgb, preserve_alpha, BlockProbe::Pending)
+        self.upload_with_probe(image, srgb, alpha, None)
     }
     fn upload_with_probe(
         &self,
         image: Option<(&Image, blake3::Hash)>,
         srgb: bool,
-        preserve_alpha: bool,
-        probe: BlockProbe,
+        alpha: ImageAlpha,
+        missed: Option<scene_images::BlockProbe>,
     ) -> Result<wgpu::TextureView> {
-        use gltf::image::Format;
         let upload_start = Instant::now();
         let pipeline_ms_before = self.pipeline_ms.get();
         // Only block compression drops unsampled alpha; half-float uploads keep
         // every channel, so either request shares one resident texture.
-        let preserve_alpha = preserve_alpha || image.is_some_and(|(im, _)| !eight_bit(im.format));
+        let alpha = match (alpha, image) {
+            (ImageAlpha::Unused, Some((im, _))) if !eight_bit(im.format) => ImageAlpha::Data,
+            (alpha, Some((im, _))) if alpha.covers() && !im.prepared_half && !has_alpha(im.format) => ImageAlpha::Data,
+            _ => alpha,
+        };
         let key = (
             image.map_or_else(|| blake3::hash(b"vork-white-fallback"), |(_, hash)| hash),
             srgb,
-            preserve_alpha,
+            alpha,
         );
         let image = image.map(|(image, _)| image);
         if let Some(view) = self.resident_view(&key) {
@@ -2012,7 +2058,18 @@ impl<'a> TextureInstaller<'a> {
         // Block compression would quantize 16-bit integer and float channels.
         if let Some(im) = image.filter(|im| !eight_bit(im.format)) {
             let data = im.data()?;
-            let view = if im.prepared_half {
+            let view = if alpha.covers() {
+                // Integers keep their precision where the plain upload does (upload_integer16).
+                let exact = !srgb && !im.prepared_half && !im.float() && supports_unorm_mips(self.r, wgpu::TextureFormat::Rgba16Unorm);
+                let (texels, pixels) = if exact {
+                    let pixels = if im.format == gltf::image::Format::R16G16 {
+                        data.pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[0], p[1], p[0], p[1], p[2], p[3]]).collect()
+                    } else { data.pixels.clone() };
+                    (opacity_mips::Texels::Linear16, pixels)
+                } else if im.prepared_half { (opacity_mips::Texels::Half, data.pixels.clone()) }
+                else { (opacity_mips::Texels::Half, bytemuck::cast_slice(&half_texels(data, srgb)?).to_vec()) };
+                self.opacity_texture("16-bit material texture", data.width, data.height, texels, pixels, alpha)
+            } else if im.prepared_half {
                 self.uncompressed_texture("half-float material texture", data.width, data.height,
                     wgpu::TextureFormat::Rgba16Float, &data.pixels, TextureMipUpload::Integer16MipChain)
             } else if im.float() {
@@ -2028,10 +2085,10 @@ impl<'a> TextureInstaller<'a> {
             return Ok(view);
         }
         let plan = if let Some(im) = image {
-            match probe {
-                BlockProbe::Missed { width, height, plan } if (width, height) == (im.width, im.height) => plan,
+            match missed {
+                Some(probe) if (probe.width, probe.height) == (im.width, im.height) => probe.plan,
                 _ => {
-                    let plan = compressed_textures::plan(self.r, key.0, srgb, preserve_alpha, im.width, im.height);
+                    let plan = compressed_textures::Codec::new(self.r).plan(key.0, srgb, alpha, im.width, im.height);
                     if let Some(plan) = &plan && let Some(view) = self.cached_block_view(key, plan) {
                         return Ok(view);
                     }
@@ -2042,35 +2099,19 @@ impl<'a> TextureInstaller<'a> {
             None
         };
         let (w, h, mut pixels) = if let Some(im) = image {
-            let im = im.data()?;
-            let channels = match im.format {
-                Format::R8 => 1,
-                Format::R8G8 => 2,
-                Format::R8G8B8 => 3,
-                Format::R8G8B8A8 => 4,
-                _ => bail!("8-bit upload received {:?} channels", im.format),
-            };
-            let pixels = im.pixels.as_slice();
-            let mut rgba = Vec::with_capacity(im.width as usize * im.height as usize * 4);
-            for p in pixels.chunks_exact(channels) {
-                rgba.extend_from_slice(&match channels {
-                    1 => [p[0], p[0], p[0], 255],
-                    2 => [p[0], p[0], p[0], p[1]],
-                    3 => [p[0], p[1], p[2], 255],
-                    _ => [p[0], p[1], p[2], p[3]],
-                });
-            }
-            (im.width, im.height, rgba)
+            im.rgba()?
         } else {
             (1, 1, vec![255; 4])
         };
 
         let plan = match (plan, image) {
             (plan, Some(im)) if (w, h) == (im.width, im.height) => plan,
-            (_, Some(_)) => compressed_textures::plan(self.r, key.0, srgb, preserve_alpha, w, h),
+            (_, Some(_)) => compressed_textures::Codec::new(self.r).plan(key.0, srgb, alpha, w, h),
             _ => None,
         };
-        if let Some(plan) = plan {
+        // Block compression and RGBA8 both quantize alpha to eight bits.
+        let sparse = alpha.cut().is_some_and(|cut| opacity_mips::sparse(&pixels, w, h, cut));
+        if let Some(plan) = plan.filter(|_| !sparse) {
             match compressed_textures::encode_and_store(
                 self.r, &self.preparation, plan, &mut pixels,
             ) {
@@ -2080,15 +2121,24 @@ impl<'a> TextureInstaller<'a> {
                     self.resident.borrow_mut().insert(key, view.clone());
                     return Ok(view);
                 }
+                // A worker that failed took these pixels along and left pictures before them unfinished.
+                Err(error) if pixels.is_empty() => return Err(error.context("compress textures")),
                 Err(error) => { let _ = writeln!(std::io::stderr(), "texture compression unavailable: {error:#}"); },
             }
         }
-        let format = if srgb {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+        let view = if alpha.covers() {
+            let texels = if srgb { opacity_mips::Texels::Srgb8 } else { opacity_mips::Texels::Linear8 };
+            if sparse {
+                let output = opacity_mips::Texels::Half;
+                let levels = opacity_mips::levels_as(pixels, w, h, texels, alpha.cut(), output);
+                self.upload_opacity_levels("material texture", w, h, output, levels)
+            } else {
+                self.opacity_texture("material texture", w, h, texels, pixels, alpha)
+            }
         } else {
-            wgpu::TextureFormat::Rgba8Unorm
+            let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+            self.uncompressed_texture("material texture", w, h, format, &pixels, TextureMipUpload::MipChain)
         };
-        let view = self.uncompressed_texture("material texture", w, h, format, &pixels, TextureMipUpload::MipChain);
         self.upload_ms.set(
             self.upload_ms.get() + upload_start.elapsed().as_secs_f64() * 1000.
                 - (self.pipeline_ms.get() - pipeline_ms_before),
@@ -2109,59 +2159,57 @@ impl<'a> TextureInstaller<'a> {
         let Some(source) = crate::texture_source::declared_working_space(space)
             .filter(|source| *source != destination)
         else {
-            return self.upload(Some((image, hash)), false, false);
+            return self.upload(Some((image, hash)), false, ImageAlpha::Unused);
         };
-        if let Some(view) = self.resident_view(&(hash, false, true)) {
+        if let Some(view) = self.resident_view(&(hash, false, ImageAlpha::Data)) {
             self.cache_hits.set(self.cache_hits.get() + 1);
             return Ok(view);
         }
         let converted = declared_integer16(image.data()?, source, destination)?;
-        self.upload(Some((&converted, hash)), false, false)
+        self.upload(Some((&converted, hash)), false, ImageAlpha::Unused)
     }
 
-    /// Bake the USD map's affine value transform in linear space so all
+    /// Bake an imported map's `value * scale + bias` in linear space so all
     /// connections to the same map with the same transform share its mip chain.
-    fn upload_usd_input(
+    pub(crate) fn upload_affine(
         &self,
         image: &Image,
         hash: blake3::Hash,
-        input: crate::import::usd::TextureInput,
+        [scale, bias]: [[f32; 4]; 2],
         srgb: bool,
+        alpha: ImageAlpha,
     ) -> Result<wgpu::TextureView> {
-        if input.scale == [1.; 4] && input.bias == [0.; 4] {
-            return self.upload(Some((image, hash)), srgb, input.channel == 3);
+        if scale == [1.; 4] && bias == [0.; 4] {
+            return self.upload(Some((image, hash)), srgb, alpha);
         }
         let start = Instant::now();
         let pipeline_ms_before = self.pipeline_ms.get();
         let mut digest = blake3::Hasher::new();
         digest
-            .update(b"usd-scalar-map")
+            .update(b"affine-map")
             .update(hash.as_bytes())
             .update(&[u8::from(srgb)]);
-        for value in input.scale.into_iter().chain(input.bias) {
+        for value in scale.into_iter().chain(bias) {
             digest.update(&value.to_le_bytes());
         }
-        let key = (digest.finalize(), false, true);
+        let alpha = if alpha.covers() { alpha } else { ImageAlpha::Data };
+        let key = (digest.finalize(), false, alpha);
         let view = if let Some(view) = self.resident_view(&key) {
             self.cache_hits.set(self.cache_hits.get() + 1);
             view
         } else {
             let im = image.data()?;
             let texels = half_texels_with(im, srgb, |channel, value| {
-                value.mul_add(input.scale[channel], input.bias[channel])
+                value.mul_add(scale[channel], bias[channel])
             })?;
-            let view = self.uncompressed_texture(
-                "USD scalar material texture",
-                im.width,
-                im.height,
-                wgpu::TextureFormat::Rgba16Float,
-                bytemuck::cast_slice(&texels),
-                if eight_bit(im.format) || image.float() {
-                    TextureMipUpload::MipChain
-                } else {
-                    TextureMipUpload::Integer16MipChain
-                },
-            );
+            let label = "affine material texture";
+            let bytes = bytemuck::cast_slice(&texels);
+            let view = if alpha.covers() {
+                self.opacity_texture(label, im.width, im.height, opacity_mips::Texels::Half, bytes.to_vec(), alpha)
+            } else {
+                self.uncompressed_texture(label, im.width, im.height, wgpu::TextureFormat::Rgba16Float, bytes,
+                    if eight_bit(im.format) || image.float() { TextureMipUpload::MipChain } else { TextureMipUpload::Integer16MipChain })
+            };
             self.resident.borrow_mut().insert(key, view.clone());
             view
         };
@@ -2173,7 +2221,7 @@ impl<'a> TextureInstaller<'a> {
     /// IES angular strength: one linear half-float level (no mips), with any
     /// intensity beyond half-float range rejected rather than clamped.
     fn upload_ies(&self, image: &Image, hash: blake3::Hash) -> Result<wgpu::TextureView> {
-        let key = (hash, false, true);
+        let key = (hash, false, ImageAlpha::Data);
         if let Some(view) = self.resident_view(&key) {
             self.cache_hits.set(self.cache_hits.get() + 1);
             return Ok(view.clone());
@@ -2214,6 +2262,31 @@ impl<'a> TextureInstaller<'a> {
         let texels = half_texels(im, srgb)?;
         Ok(self.uncompressed_texture("half-float material texture", im.width, im.height,
             wgpu::TextureFormat::Rgba16Float, bytemuck::cast_slice(&texels), TextureMipUpload::MipChain))
+    }
+    /// An RGBA texture whose alpha is its opacity, with mips from opacity_mips.rs.
+    fn opacity_texture(&self, label: &str, w: u32, h: u32, texels: opacity_mips::Texels, base: Vec<u8>, alpha: ImageAlpha) -> wgpu::TextureView {
+        let levels = opacity_mips::levels(base, w, h, texels, alpha.cut());
+        self.upload_opacity_levels(label, w, h, texels, levels)
+    }
+    fn upload_opacity_levels(&self, label: &str, w: u32, h: u32, texels: opacity_mips::Texels, levels: Vec<Vec<u8>>) -> wgpu::TextureView {
+        let format = match texels {
+            opacity_mips::Texels::Srgb8 => wgpu::TextureFormat::Rgba8UnormSrgb,
+            opacity_mips::Texels::Linear8 => wgpu::TextureFormat::Rgba8Unorm,
+            opacity_mips::Texels::Linear16 => wgpu::TextureFormat::Rgba16Unorm,
+            opacity_mips::Texels::Half => wgpu::TextureFormat::Rgba16Float,
+        };
+        if let [base] = levels.as_slice() {
+            return self.uncompressed_texture(label, w, h, format, base, TextureMipUpload::MipChain);
+        }
+        let texture = crate::gpu_memory::texture(&self.r.device, &wgpu::TextureDescriptor {
+            label: Some(label), size: extent(w, h), mip_level_count: levels.len() as u32, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        for (mip, level) in levels.iter().enumerate() {
+            write_level(&self.r.uploads, &texture, mip as u32, (w >> mip).max(1), (h >> mip).max(1), texels.bytes() as u32, level);
+        }
+        texture.create_view(&Default::default())
     }
     /// An RGBA texture from tightly packed texels, with a full mip chain from
     /// mip.slang. Large integer16 images can use an individual allocation.
@@ -2257,6 +2330,21 @@ impl<'a> TextureInstaller<'a> {
         }
         texture.create_view(&Default::default())
     }
+}
+
+/// Write one tightly packed level of an uncompressed texture.
+pub(crate) fn write_level(uploads: &crate::upload::Uploads, texture: &wgpu::Texture, mip: u32, w: u32, h: u32, texel: u32, data: &[u8]) {
+    uploads.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * texel), rows_per_image: Some(h) },
+        extent(w, h),
+    );
+}
+
+fn has_alpha(format: gltf::image::Format) -> bool {
+    use gltf::image::Format::*;
+    matches!(format, R8G8 | R8G8B8A8 | R16G16 | R16G16B16A16 | R32G32B32A32FLOAT)
 }
 
 pub(crate) fn eight_bit(format: gltf::image::Format) -> bool {
@@ -2584,6 +2672,10 @@ pub(crate) fn install_gltf_surface(
     );
     // Opaque glTF ignores alpha; otherwise base colour alpha (and vertex alpha) is opacity.
     let alpha = alpha_mode != AlphaMode::Opaque;
+    // A cutoff of zero keeps every texel, clear ones included.
+    let cutoff = (alpha_mode == AlphaMode::Mask).then(|| mat.and_then(|m| m.alpha_cutoff()).unwrap_or(0.5));
+    let clear_shows = cutoff.is_some_and(|cutoff| cutoff <= 0.);
+    let mut shares = false;
     let usd_inputs = mat.filter(|_| usd).map(crate::import::usd::texture_inputs).transpose()?.unwrap_or_default();
     b.set("geometry_opacity", &[if alpha { base[3] } else { 1. }]);
     let mut uv_sources = GltfUvSources::default();
@@ -2591,7 +2683,7 @@ pub(crate) fn install_gltf_surface(
                    tex_coord: u32,
                    transform: Option<&serde_json::Value>,
                    transfer: Transfer,
-                   preserve_alpha: bool|
+                   alpha: ImageAlpha|
      -> Result<Tap> {
         let (image, key) = images.get(texture.source().index())?;
         let srgb = match transfer {
@@ -2599,12 +2691,13 @@ pub(crate) fn install_gltf_surface(
             Transfer::Colour => !image.float(),
         };
         let view = t.upload(
-            Some((image, key)), srgb, preserve_alpha,
+            Some((image, key)), srgb, alpha,
         )?;
+        let clamped = gltf_clamped(&texture);
         let sampler = t.material_sampler(Some(texture));
         let (source_uv, scale, rotation, offset) = gltf_uv(tex_coord, transform)?;
         let uv = uv_sources.bind(source_uv)?;
-        Ok(Tap::from_srt(t.slot(view, sampler), uv, scale, rotation, offset))
+        Ok(Tap::from_srt(t.slot(view, sampler), uv, scale, rotation, offset).clamped(clamped))
     };
     // This extension is typed by the gltf crate, so it is absent from
     // extension_value (unlike normal/occlusion textureInfo extensions).
@@ -2618,13 +2711,15 @@ pub(crate) fn install_gltf_surface(
     };
     // USD binds its diffuse texture below, with the node's value transform.
     if let Some(info) = pbr.as_ref().and_then(|p| p.base_color_texture()).filter(|_| !usd && (!clay || alpha)) {
+        let covering = ImageAlpha::opacity(cutoff.filter(|_| gltf_mips(&info.texture())), base[3], gltf_nearest(&info.texture()), gltf_repeat(&info.texture()));
         let base_tap = tap(
             info.texture(),
             info.tex_coord(),
             info_transform(&info).as_ref(),
             Transfer::Colour,
-            alpha,
+            if !alpha { ImageAlpha::Unused } else if clear_shows { ImageAlpha::Data } else { covering },
         )?;
+        shares = covering.cut().is_some();
         if !clay { b.bind("base_color", base_tap, CHANNEL_RGB)?; }
         if alpha {
             b.bind("geometry_opacity", base_tap, 3)?;
@@ -2645,7 +2740,7 @@ pub(crate) fn install_gltf_surface(
                 info.tex_coord(),
                 info_transform(&info).as_ref(),
                 Transfer::Linear,
-                false,
+                ImageAlpha::Unused,
             )?;
             b.bind("specular_roughness", mr, 1)?;
             b.bind("base_metalness", mr, 2)?;
@@ -2656,7 +2751,7 @@ pub(crate) fn install_gltf_surface(
                 info.tex_coord(),
                 info_transform(&info).as_ref(),
                 Transfer::Colour,
-                false,
+                ImageAlpha::Unused,
             )?;
             b.bind("emission_color", emission, CHANNEL_RGB)?;
         }
@@ -2666,7 +2761,7 @@ pub(crate) fn install_gltf_surface(
                 normal.tex_coord(),
                 normal.extension_value("KHR_texture_transform"),
                 Transfer::Linear,
-                false,
+                ImageAlpha::Unused,
             )?;
             b.bind("geometry_normal", normal_tap, CHANNEL_RGB)?;
             b.set("geometry_normal", &[normal.scale()]);
@@ -2677,7 +2772,7 @@ pub(crate) fn install_gltf_surface(
                 occlusion.tex_coord(),
                 occlusion.extension_value("KHR_texture_transform"),
                 Transfer::Linear,
-                false,
+                ImageAlpha::Unused,
             )?;
             b.bind_index(OCCLUSION_INPUT, occlusion_tap, 0)?;
             extra[2] = occlusion.strength();
@@ -2690,7 +2785,7 @@ pub(crate) fn install_gltf_surface(
                 info.tex_coord(),
                 info_transform(&info).as_ref(),
                 Transfer::Linear,
-                false,
+                ImageAlpha::Unused,
             )?;
             b.bind("transmission_weight", transmission_tap, 0)?;
         }
@@ -2726,7 +2821,7 @@ pub(crate) fn install_gltf_surface(
                 let tex_coord = info.get("texCoord").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let transform = info.pointer("/extensions/KHR_texture_transform");
                 let transfer = if srgb { Transfer::Colour } else { Transfer::Linear };
-                Ok(Some(tap(texture, tex_coord, transform, transfer, true)?))
+                Ok(Some(tap(texture, tex_coord, transform, transfer, ImageAlpha::Data)?))
             };
         if let Some(coat) = extension("KHR_materials_clearcoat") {
             // Khronos clearcoat has no OpenPBR substrate darkening.
@@ -2803,9 +2898,22 @@ pub(crate) fn install_gltf_surface(
                 SourceColorSpace::Raw => false,
                 SourceColorSpace::Srgb => true,
             };
-            let view = t.upload_usd_input(image, key, input, srgb)?;
+            let own_opacity = usd_inputs.geometry_opacity.filter(|_| alpha && !clear_shows).is_some_and(|opacity| opacity.channel == 3
+                && opacity.coordinates == input.coordinates
+                // The weight is this input's own alpha, and it must be zero where the opacity is.
+                && [opacity, input].iter().all(|input| input.bias[3] == 0. && input.scale[3] > 0.)
+                && doc.textures().nth(opacity.texture).is_some_and(|other| other.source().index() == texture.source().index()
+                    && same_sampler(&other.sampler(), &texture.sampler())));
+            // An input scales its alpha apart from the opacity's own scale.
+            let covering = usd_inputs.geometry_opacity.filter(|_| own_opacity).map(|opacity| ImageAlpha::opacity(
+                // Shares are no alpha to another input that reads it.
+                cutoff.filter(|_| gltf_mips(&texture) && (name == "geometry_opacity" || input.channel != 3)), base[3] * opacity.scale[3] / input.scale[3], gltf_nearest(&texture), gltf_repeat(&texture)));
+            shares |= name == "geometry_opacity" && covering.is_some_and(|covering| covering.cut().is_some());
+            let channel = if let Some(covering) = covering { covering } else if input.channel == 3 { ImageAlpha::Data } else { ImageAlpha::Unused };
+            let view = t.upload_affine(image, key, [input.scale, input.bias], srgb, channel)?;
+            let clamped = gltf_clamped(&texture);
             let sampler = t.material_sampler(Some(texture));
-            let sample = Tap::plain(t.slot(view, sampler)).usd_coordinates(input.coordinates);
+            let sample = Tap::plain(t.slot(view, sampler)).clamped(clamped).usd_coordinates(input.coordinates);
             b.bind(name, sample, if colour { CHANNEL_RGB } else { input.channel })?;
         }
     }
@@ -2815,7 +2923,7 @@ pub(crate) fn install_gltf_surface(
     {
         let texture = normal.texture();
         let (image, key) = images.get(texture.source().index())?;
-        let view = t.upload(Some((image, key)), false, false)?;
+        let view = t.upload(Some((image, key)), false, ImageAlpha::Unused)?;
         let sampler = t.material_sampler(Some(texture));
         let sample = Tap::plain(t.slot(view, sampler)).usd_coordinates(coordinates);
         b.bind("geometry_normal", sample, CHANNEL_RGB)?;
@@ -2843,14 +2951,11 @@ pub(crate) fn install_gltf_surface(
         b.set("emission_luminance", &[1.]);
         extra[2] = 0.;
     }
-    let cutoff = (alpha_mode == AlphaMode::Mask)
-        .then(|| mat.and_then(|m| m.alpha_cutoff()).unwrap_or(0.5))
-        .unwrap_or(-1.);
     let blend = alpha_mode == AlphaMode::Blend;
     // KHR_materials_volume boundaries ignore doubleSided, even at zero transmission.
     let volume_boundary = !unlit && !thin;
     let double_sided = volume_boundary || mat.is_some_and(|m| m.double_sided());
-    b.set("alpha_cutoff", &[cutoff]);
+    b.set("alpha_cutoff", &[cutoff.unwrap_or(-1.)]);
     b.record.extra = extra;
     let dielectric_specular = !clay && !unlit && fbx.is_none() && !usd
         && (b.record.get("specular_weight")[0] != 1.
@@ -2898,9 +3003,34 @@ pub(crate) fn install_gltf_surface(
         physical_hair: false,
     };
     if blend || alpha_mode == AlphaMode::Mask {pending.integrate_opacity(None,pending.transmissive,false);}
-    if alpha_mode == AlphaMode::Mask && !pending.transmissive {pending.record.extra[1]=3.;}
+    if alpha_mode == AlphaMode::Mask && !pending.transmissive {pending.record.extra[1]=if shares {vork_slang::registry::COVERAGE_SHARES} else {vork_slang::registry::COVERAGE_CUT};}
     pending.install_builtin_blocker();
     Ok((pending, source_solid_transmission))
+}
+
+/// Whether a texture's sampler reads its smaller mips.
+fn gltf_mips(texture: &gltf::Texture<'_>) -> bool {
+    use gltf::texture::MinFilter;
+    !matches!(texture.sampler().min_filter(), Some(MinFilter::Nearest | MinFilter::Linear))
+}
+
+fn same_sampler(a: &gltf::texture::Sampler<'_>, b: &gltf::texture::Sampler<'_>) -> bool {
+    a.wrap_s() == b.wrap_s() && a.wrap_t() == b.wrap_t() && a.mag_filter() == b.mag_filter() && a.min_filter() == b.min_filter()
+}
+
+/// Whether a texture near the camera shows whole texels.
+fn gltf_nearest(texture: &gltf::Texture<'_>) -> bool {
+    texture.sampler().mag_filter() == Some(gltf::texture::MagFilter::Nearest)
+}
+
+fn gltf_repeat(texture: &gltf::Texture<'_>) -> [bool; 2] {
+    let sampler = texture.sampler();
+    [sampler.wrap_s(), sampler.wrap_t()].map(|wrap| wrap == gltf::texture::WrappingMode::Repeat)
+}
+
+fn gltf_clamped(texture: &gltf::Texture<'_>) -> [bool; 2] {
+    let sampler = texture.sampler();
+    [sampler.wrap_s(), sampler.wrap_t()].map(|wrap| wrap == gltf::texture::WrappingMode::ClampToEdge)
 }
 
 pub(crate) fn material_sampler(
@@ -3049,6 +3179,8 @@ pub(crate) struct Image {
     /// Authored PNG colour conversion already produced linear RGBA half words.
     prepared_half: bool,
     data: std::cell::OnceCell<gltf::image::Data>,
+    /// Four 8-bit channels a texel, made ahead on the thread that decoded.
+    rgba: std::cell::Cell<Option<Vec<u8>>>,
     source: Option<(std::sync::Arc<ImageSource>, usize, PathBuf)>,
     pending: Option<std::sync::mpsc::Receiver<Result<gltf::image::Data>>>,
 }
@@ -3061,6 +3193,7 @@ impl From<gltf::image::Data> for Image {
             usd_auto_srgb: false,
             prepared_half: false,
             data: std::cell::OnceCell::from(data),
+            rgba: Default::default(),
             source: None,
             pending: None,
         }
@@ -3096,6 +3229,44 @@ impl Image {
     }
 }
 
+impl Image {
+    /// The pixels an 8-bit upload takes, and their extent.
+    fn rgba(&self) -> Result<(u32, u32, Vec<u8>)> {
+        if let Some(rgba) = self.rgba.take() {
+            return Ok((self.width, self.height, rgba));
+        }
+        let data = self.data()?;
+        Ok((data.width, data.height, rgba8(data)?))
+    }
+    /// Keep only the four channels, for an upload on another thread.
+    fn into_rgba(self) -> Result<Self> {
+        if !eight_bit(self.format) {
+            return Ok(self);
+        }
+        let (width, height, rgba) = self.rgba()?;
+        Ok(Self { width, height, data: Default::default(), rgba: Some(rgba).into(), ..self })
+    }
+}
+
+fn rgba8(image: &gltf::image::Data) -> Result<Vec<u8>> {
+    use gltf::image::Format;
+    fn widen<const N: usize>(pixels: &[u8], texel: impl Fn(&[u8; N]) -> [u8; 4]) -> Vec<u8> {
+        let mut rgba = vec![0; pixels.len() / N * 4];
+        for (to, from) in rgba.chunks_exact_mut(4).zip(pixels.chunks_exact(N)) {
+            to.copy_from_slice(&texel(from.try_into().unwrap()));
+        }
+        rgba
+    }
+    let pixels = &image.pixels;
+    Ok(match image.format {
+        Format::R8 => widen::<1>(pixels, |p| [p[0], p[0], p[0], 255]),
+        Format::R8G8 => widen::<2>(pixels, |p| [p[0], p[0], p[0], p[1]]),
+        Format::R8G8B8 => widen::<3>(pixels, |p| [p[0], p[1], p[2], 255]),
+        Format::R8G8B8A8 => pixels.clone(),
+        _ => bail!("8-bit upload received {:?} channels", image.format),
+    })
+}
+
 /// Read only the encoded source headers already in memory. Ready GPU mips do
 /// not need the much larger lossless pixel cache to be read, hashed or expanded.
 pub(crate) fn image_metadata(
@@ -3103,7 +3274,7 @@ pub(crate) fn image_metadata(
     encoded: &[u8],
     max_side: u32,
 ) -> Result<(u32, u32, gltf::image::Format)> {
-    let (width, height, color) = crate::texture_source::header(image_format(source)?, encoded, max_side)?;
+    let (width, height, color) = crate::texture_source::header(image_format(source, encoded)?, encoded, max_side)?;
     Ok((width, height, image_channel_format(color)?))
 }
 
@@ -3123,9 +3294,12 @@ fn image_channel_format(color: image::ColorType) -> Result<gltf::image::Format> 
     })
 }
 
-/// The decoder for a glTF image: glTF owns URI reading; its MIME/data-URI/suffix
-/// precedence is preserved here.
-fn image_format(source: &gltf::image::Source<'_>) -> Result<image::ImageFormat> {
+/// The decoder for a glTF image: its first bytes decide. Bytes without a known signature are held to the
+/// type the file declares, by MIME type, data URI or suffix.
+fn image_format(source: &gltf::image::Source<'_>, encoded: &[u8]) -> Result<image::ImageFormat> {
+    if let Ok(format @ (image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::OpenExr | image::ImageFormat::Tiff)) = vork_std::hdr::guess_format(encoded) {
+        return Ok(format);
+    }
     let mime = match source {
         gltf::image::Source::View { mime_type, .. } => Some(*mime_type),
         gltf::image::Source::Uri { uri, mime_type } => uri
@@ -3133,16 +3307,18 @@ fn image_format(source: &gltf::image::Source<'_>) -> Result<image::ImageFormat> 
             .and_then(|rest| rest.split_once(";base64,").map(|(mime, _)| mime))
             .or(*mime_type),
     };
-    let refused = |what: &str| anyhow::anyhow!("{what} is not a PNG, JPEG or OpenEXR image");
+    let refused = |what: &str| anyhow::anyhow!("{what} is not a PNG, JPEG, OpenEXR or TIFF image");
     Ok(match (mime, source) {
         (Some("image/png"), _) => image::ImageFormat::Png,
         (Some("image/jpeg"), _) => image::ImageFormat::Jpeg,
         (Some("image/x-exr"), _) => image::ImageFormat::OpenExr,
+        (Some("image/tiff"), _) => image::ImageFormat::Tiff,
         (None, gltf::image::Source::Uri { uri, .. }) => {
             match uri.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
                 Some("png") => image::ImageFormat::Png,
                 Some("jpg" | "jpeg") => image::ImageFormat::Jpeg,
                 Some("exr") => image::ImageFormat::OpenExr,
+                Some("tif" | "tiff") => image::ImageFormat::Tiff,
                 _ => return Err(refused(&format!("{:?}", image_name(source)))),
             }
         }
@@ -3170,7 +3346,7 @@ pub(crate) fn decode_image_bytes(
     encoded: &[u8],
     max_side: u32,
 ) -> Result<gltf::image::Data> {
-    let format = image_format(source)?;
+    let format = image_format(source, encoded)?;
     if format == image::ImageFormat::Png
         && let Some((width, height, color, pixels)) = crate::texture_source::decode_png16_bytes(encoded, max_side)?
     {
@@ -3189,43 +3365,31 @@ pub(crate) fn decoded_data(decoded: image::DynamicImage) -> Result<gltf::image::
     })
 }
 
-/// One diagnostic per unsupported extension per imported document, independent of
-/// primitive reuse and of whether an authored material replaces an imported slot.
-fn gltf_extension_warnings(document: &gltf::Document) -> Vec<String> {
-    let mut counts = std::collections::BTreeMap::<String, (usize, usize)>::new();
+/// Report every material and primitive extension that import leaves out, whether
+/// or not an authored material replaces the imported one.
+pub(crate) fn warn_gltf_extensions(document: &gltf::Document, path: &Path) {
+    let loss = crate::warnings::import_loss;
     for material in document.materials() {
+        let Some(index) = material.index() else { continue };
+        let at = import::source_path("materials", index, material.name());
         // Typed supported extensions are consumed by gltf and absent here.
-        for extension in material.extensions().into_iter().flat_map(|e| e.keys()) {
-            if !GLTF_OPENPBR_EXTENSIONS.contains(&extension.as_str()) {
-                counts.entry(extension.clone()).or_default().0 += 1;
-            }
+        for extension in material.extensions().into_iter().flat_map(|e| e.keys())
+            .filter(|extension| !GLTF_OPENPBR_EXTENSIONS.contains(&extension.as_str()))
+        {
+            loss(path, &at, extension, "Not applied. Showing the material without it.");
         }
         if material.extension_value("KHR_materials_clearcoat")
             .is_some_and(|e| e.get("clearcoatNormalTexture").is_some())
         {
-            counts.entry("KHR_materials_clearcoat".into()).or_default().0 += 1;
+            loss(path, &at, "KHR_materials_clearcoat", "clearcoatNormalTexture is not applied. The coat follows the surface normal.");
         }
     }
     for mesh in document.meshes() {
-        for primitive in mesh.primitives() {
-            if primitive.extension_value("KHR_materials_variants").is_some() {
-                counts.entry("KHR_materials_variants".into()).or_default().1 += 1;
-            }
+        for primitive in mesh.primitives().filter(|p| p.extension_value("KHR_materials_variants").is_some()) {
+            let at = import::source_path("meshes", mesh.index(), mesh.name());
+            loss(path, &format!("{at}/primitives/#{}", primitive.index()), "KHR_materials_variants",
+                "Variants are not applied. Showing the primitive's own material.");
         }
-    }
-    counts.into_iter().map(|(extension, (materials, primitives))| {
-        let detail = match extension.as_str() {
-            "KHR_materials_variants" => "not applied yet; using primitive materials",
-            "KHR_materials_clearcoat" => "clearcoatNormalTexture is not applied yet (coat normals are not shaded)",
-            _ => "not applied yet",
-        };
-        format!("{extension}: {detail} ({materials} materials, {primitives} primitives affected)")
-    }).collect()
-}
-
-pub(crate) fn warn_gltf_extensions(document: &gltf::Document, path: &Path) {
-    for warning in gltf_extension_warnings(document) {
-        crate::warnings::dropped("gltf_extension", serde_json::json!({"file":crate::warnings::source_name(path),"extension":warning.split(':').next(),"materials":document.materials().filter_map(|m| m.extensions().map(|e|serde_json::json!({"index":m.index(),"name":m.name(),"extensions":e}))).collect::<Vec<_>>(),"primitive_variants":document.meshes().flat_map(|m|m.primitives()).filter_map(|p|p.extension_value("KHR_materials_variants").cloned()).collect::<Vec<_>>()}), warning);
     }
 }
 
@@ -3466,7 +3630,7 @@ pub(crate) fn gltf_image_source<'a>(
             cause.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             || cause.downcast_ref::<gltf::Error>().is_some_and(|error|
                 matches!(error, gltf::Error::Io(error) if error.kind() == std::io::ErrorKind::NotFound))) => {
-            image_format(&image.source())?;
+            image_format(&image.source(), &[])?;
             let gltf::image::Source::Uri { uri, .. } = image.source() else { return Err(error) };
             let Some(path) = import::external(uri, display_base)? else { return Err(error) };
             crate::texture_source::warn_missing_image(&inputs.authored_name(&path));
@@ -3499,7 +3663,7 @@ fn prepare_cached<'a>(
     let key = key.finalize();
     let path = cache.path("decoded-texture", 3, key);
     let (width, height, format) = image_metadata(&image.source(), &encoded, context.max_side)?;
-    let usd_auto_srgb = usd && crate::texture_source::usd_auto_srgb(image_format(&image.source())?, &encoded)?;
+    let usd_auto_srgb = usd && crate::texture_source::usd_auto_srgb(image_format(&image.source(), &encoded)?, &encoded)?;
     let task = if path.is_file() {
         None
     } else {
@@ -3522,6 +3686,7 @@ fn prepare_cached<'a>(
             usd_auto_srgb,
             prepared_half: false,
             data: std::cell::OnceCell::new(),
+            rgba: Default::default(),
             source: Some((context.clone(), image.index(), path)),
             pending: None,
         },
@@ -3708,11 +3873,13 @@ fn encoded_decode_matches_gltf_source_channels_and_mime() -> Result<()> {
         if encoding == image::ImageFormat::Png {
             assert_eq!(decode_image_bytes(&source, &bytes, crate::fuzz::MAX_SIDE)?.pixels, expected.pixels);
         }
-        let invalid = gltf::image::Source::Uri {
+        // The bytes say what the image is; its label counts only when they do not.
+        let mislabelled = gltf::image::Source::Uri {
             uri: &uri,
             mime_type: Some("png"),
         };
-        assert!(decode_image_bytes(&invalid, &bytes, crate::fuzz::MAX_SIDE).is_err());
+        assert_eq!(decode_image_bytes(&mislabelled, &bytes, crate::fuzz::MAX_SIDE)?.pixels, expected.pixels);
+        assert!(decode_image_bytes(&mislabelled, b"no image", crate::fuzz::MAX_SIDE).is_err());
     }
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -3729,13 +3896,21 @@ fn asset_images_read_openexr_and_refusals_name_the_file() -> Result<()> {
     let uri = format!("file:{}", path.display());
     let source = Source::Uri { uri: &uri, mime_type: None };
     assert_eq!(image_metadata(&source, &bytes, crate::fuzz::MAX_SIDE)?, (64, 40, gltf::image::Format::R32G32B32FLOAT));
+    // The name and the declared type can be wrong; the bytes are not.
+    for misnamed in [Source::Uri { uri: "file:/maps/rough.png", mime_type: None }, Source::Uri { uri: "file:/maps/rough", mime_type: Some("image/jpeg") }] {
+        assert_eq!(image_metadata(&misnamed, &bytes, crate::fuzz::MAX_SIDE)?, (64, 40, gltf::image::Format::R32G32B32FLOAT));
+        assert_eq!(decode_image_bytes(&misnamed, &bytes, crate::fuzz::MAX_SIDE)?.height, 40);
+    }
     let decoded = decode_image_bytes(&source, &bytes, crate::fuzz::MAX_SIDE)?;
     assert_eq!((decoded.width, decoded.height, decoded.format), (64, 40, gltf::image::Format::R32G32B32FLOAT));
     assert!(Image::from(decoded).float());
-    assert_eq!(image_format(&Source::Uri { uri: "file:/maps/ROUGH.EXR", mime_type: None })?, image::ImageFormat::OpenExr);
-    assert_eq!(image_format(&Source::Uri { uri: "data:image/x-exr;base64,", mime_type: None })?, image::ImageFormat::OpenExr);
-    let error = image_format(&Source::Uri { uri: "file:/maps/rough%20map.tga", mime_type: None }).unwrap_err();
-    assert_eq!(error.to_string(), "\"/maps/rough map.tga\" is not a PNG, JPEG or OpenEXR image");
+    assert_eq!(image_format(&Source::Uri { uri: "file:/maps/ROUGH.EXR", mime_type: None }, &[])?, image::ImageFormat::OpenExr);
+    assert_eq!(image_format(&Source::Uri { uri: "data:image/x-exr;base64,", mime_type: None }, &[])?, image::ImageFormat::OpenExr);
+    for (uri, mime_type) in [("missing.TIF", None), ("missing.tiff", None), ("missing", Some("image/tiff"))] {
+        assert_eq!(image_format(&Source::Uri { uri, mime_type }, &[])?, image::ImageFormat::Tiff);
+    }
+    let error = image_format(&Source::Uri { uri: "file:/maps/rough%20map.tga", mime_type: None }, &[]).unwrap_err();
+    assert_eq!(error.to_string(), "\"/maps/rough map.tga\" is not a PNG, JPEG, OpenEXR or TIFF image");
     Ok(())
 }
 
@@ -3797,6 +3972,7 @@ fn cached_image_defers_pixels_and_repairs_corrupt_entries() -> Result<()> {
             usd_auto_srgb: false,
             prepared_half: false,
             data: std::cell::OnceCell::new(),
+            rgba: Default::default(),
             source: Some((source.clone(), 0, path.clone())),
             pending: None,
         })
@@ -4087,7 +4263,7 @@ fn pack_openpbr_values(
         );
         let width = value_width(p.kind);
         let default_channel = if width == 1 { 0 } else { CHANNEL_RGB };
-        let mut tap = Tap::plain(word(image)?);
+        let mut tap = Tap::plain(word(image)?).clamped(image_def.sampler().clamped());
         let image_channel = match openpbr_texture_channel(p.kind, binding) {
             Channel::R => 0, Channel::G => 1, Channel::B => 2,
             Channel::A => 3, Channel::Rgb => CHANNEL_RGB,
@@ -4157,11 +4333,12 @@ pub(crate) struct OpenPbrFacts {
     header: [u32; 4],
     extra: [u32; 4],
     input_modes: [u32; constants::MATERIAL_INPUT_WORDS],
+    covering: Option<ImageAlpha>,
 }
 
 pub(crate) enum BindingSignature {
     OpenPbr(Box<OpenPbrFacts>),
-    Program(std::sync::Arc<vork_slang::Program>, crate::programs::ProgramFacts, Vec<usize>),
+    Program(std::sync::Arc<vork_slang::Program>, crate::programs::ProgramFacts, crate::programs::ImageWords),
 }
 
 type InputValues = std::collections::BTreeMap<String, serde_json::Value>;
@@ -4190,7 +4367,7 @@ impl BindingSignature {
                 let (facts, words) = static_openpbr(next, name)?;
                 Ok((**installed == facts).then_some(BindingEdit { words, program_facts: None }))
             }
-            Self::Program(program, installed, unit_alpha_words) => {
+            Self::Program(program, installed, images) => {
                 if let (Some(old), Some(new)) = (&before.graph, &next.materials[name].graph) {
                     let path = format!("materials.{name}.graph");
                     let old = old.lower(&path, &next.images).map_err(anyhow::Error::msg)?;
@@ -4198,7 +4375,7 @@ impl BindingSignature {
                     // Preserve the installed resource directory and every descriptor following it.
                     // The stream can change shape if it fits the identical prefix exactly.
                     let facts = crate::programs::ProgramFacts::from_graph(&new, program.capabilities);
-                    if !installed.same_transport(facts) || installed.emission_guide() != facts.emission_guide()
+                    if !installed.same_transport(&facts) || installed.emission_guide() != facts.emission_guide()
                         || old.resources != new.resources || old.words.len() != new.words.len()
                     {
                         return Ok(None);
@@ -4212,8 +4389,8 @@ impl BindingSignature {
                 // reflected input prefix, so this write leaves their installed words intact.
                 let values = crate::programs::input_values(&next.materials[name])?;
                 let words = program.inputs.effect_words(&values, &Default::default())?;
-                let facts = crate::programs::ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &words, unit_alpha_words);
-                if !installed.same_transport(facts) { return Ok(None); }
+                let facts = crate::programs::ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &words, images);
+                if !installed.same_transport(&facts) { return Ok(None); }
                 let pack = |values: &InputValues| program.inputs.pack(values, |_,_| Ok(0));
                 let mut words = installed_words(program.inputs.words);
                 // Preserve installed resource addresses outside the changed numeric inputs.
@@ -4235,7 +4412,7 @@ fn static_openpbr(scene: &vork_scene::v2::Scene, name: &str) -> Result<(OpenPbrF
     let spatial_subsurface = values.spatial_subsurface();
     let pending = openpbr_pending_unreported(scene, Some(name), &tracks, values);
     let record = pending.record;
-    let facts = openpbr_facts(&pending, spatial_subsurface, openpbr_spectral(&scene.materials[name], &tracks));
+    let facts = openpbr_facts(&pending, spatial_subsurface, openpbr_spectral(&scene.materials[name], &tracks), covering(scene, Some(name), &tracks));
     // A value edit owns only OpenPBR inputs. The installer owns the trailing emission sampling guide.
     Ok((facts, record.values[..VALUE_COUNT].iter().map(|v| v.to_bits()).collect()))
 }
@@ -4247,12 +4424,42 @@ pub(crate) fn openpbr_spectral(material: &vork_scene::v2::Material, varying: &st
     active("transmission_weight") && active("transmission_dispersion_scale")
 }
 
-fn openpbr_facts(pending: &PendingMaterial, spatial_subsurface: bool, spectral: bool) -> OpenPbrFacts {
+/// How the image whose own alpha is this material's opacity covers it. `None` without
+/// one, and when texels of zero opacity can still show: a cutoff of zero keeps them.
+fn covering(scene: &vork_scene::v2::Scene, name: Option<&str>, animated: &std::collections::BTreeSet<String>) -> Option<ImageAlpha> {
+    use ::vork_scene::v2::{Channel, Factor, Input, MagFilter, MinFilter};
+    let inputs = &scene.materials[name?].inputs;
+    let Input::Texture(binding) = inputs.get("geometry_opacity")? else { return None };
+    let image = &scene.images[&binding.image];
+    if binding.channel != Some(Channel::A) || image.file.is_none() || animated.contains("alpha_cutoff") { return None; }
+    let cutoff = match inputs.get("alpha_cutoff") {
+        None => None,
+        Some(Input::Number(cutoff)) if *cutoff == 0. => return None,
+        Some(Input::Number(cutoff)) => Some(*cutoff),
+        Some(_) => return None,
+    };
+    let factor = match &binding.factor {
+        None => Some(1.),
+        Some(Factor::Number(factor)) => Some(*factor),
+        Some(Factor::Vector(_)) => None,
+    }.filter(|_| binding.attribute.is_none() && !animated.contains("geometry_opacity")
+        && !matches!(image.sampler().min_filter, MinFilter::Nearest | MinFilter::Linear)
+        && matches!(crate::texture_source::TextureSource::scene(&binding.image, image), crate::texture_source::TextureSource::File(_)));
+    // Shares are no alpha to another input that reads it.
+    let read = inputs.iter().any(|(input, value)| input != "geometry_opacity" && matches!(value,
+        Input::Texture(other) if other.channel == Some(Channel::A) && scene.images[&other.image].file == image.file));
+    Some(ImageAlpha::opacity(cutoff.filter(|_| factor.is_some() && !read), factor.unwrap_or(1.),
+        image.sampler().mag_filter == MagFilter::Nearest,
+        [image.sampler().wrap_s, image.sampler().wrap_t].map(|wrap| wrap == ::vork_scene::v2::Wrap::Repeat)))
+}
+
+fn openpbr_facts(pending: &PendingMaterial, spatial_subsurface: bool, spectral: bool, covering: Option<ImageAlpha>) -> OpenPbrFacts {
     let record = &pending.record;
     OpenPbrFacts {
         pane_candidate: pending.pane_candidate(),
         constant_emission: pending.constant_source_emission(),
         spectral,
+        covering,
         spatial_subsurface,
         header: record.tag, extra: record.extra.map(f32::to_bits), input_modes: record.inputs.map(|word| {
             // Different images can share a tap in the descriptor-free edit probe.
@@ -4273,15 +4480,22 @@ pub(crate) fn install_openpbr(
     attribute_names: &[String],
     editable: bool,
 ) -> Result<(PendingMaterial, Option<BindingSignature>)> {
+    // The picture whose alpha is this material's opacity.
+    let covering = covering(scene, name, animated).zip(name.and_then(|name| match scene.materials[name].inputs.get("geometry_opacity") {
+        Some(::vork_scene::v2::Input::Texture(binding)) => Some(&scene.images[&binding.image]),
+        _ => None,
+    }));
     let values = pack_openpbr_values(scene, name, animated, Some(attribute_names), |image| {
         let image_def = &scene.images[image];
-        let (view, sampler) = t.scene_image(image, image_def, base)?;
+        let alpha = covering.filter(|(_, picture)| image_def.file == picture.file && image_def.sampler() == picture.sampler()).map_or(ImageAlpha::Data, |(alpha, _)| alpha);
+        let (view, sampler) = t.scene_image(image, image_def, base, alpha)?;
         Ok(t.slot(view, sampler))
     })?;
     let spatial_subsurface = values.spatial_subsurface();
     let pending = openpbr_pending(scene, name, animated, values);
     let signature = name.filter(|_| editable).map(|name| BindingSignature::OpenPbr(Box::new(openpbr_facts(
         &pending, spatial_subsurface, openpbr_spectral(&scene.materials[name], animated),
+        self::covering(scene, Some(name), animated),
     ))));
     Ok((pending, signature))
 }
@@ -4383,7 +4597,10 @@ fn openpbr_pending_unreported(
     if values.has_opacity {
         pending.integrate_opacity(material.and_then(|m|m.opacity), values.transmissive, false);
     }
-    if pending.record.tag[0]==0 && pending.record.get("alpha_cutoff")[0]>=0. && !pending.record.bound("alpha_cutoff") && !animated.contains("alpha_cutoff") && !pending.transmissive {pending.record.extra[1]=3.;}
+    if pending.record.tag[0]==0 && pending.record.get("alpha_cutoff")[0]>=0. && !pending.record.bound("alpha_cutoff") && !animated.contains("alpha_cutoff") && !pending.transmissive {
+        let shares = covering(scene, name, animated).is_some_and(|alpha| alpha.cut().is_some());
+        pending.record.extra[1] = if shares { vork_slang::registry::COVERAGE_SHARES } else { vork_slang::registry::COVERAGE_CUT };
+    }
     pending.install_builtin_blocker();
     pending
 }
@@ -4488,6 +4705,9 @@ pub(crate) fn input_slang() -> [(&'static str, String); 2] {
     let s=format!("{imports}#if defined(VORK_CAMERA_SPLIT) || defined(VORK_QUEUED_PATH) || defined(VORK_SURFACE_SLANG_OUTLINE)\n{camera}#else\n{body}#endif\n{boundary}");
     [("material_layout", layout), ("openpbr_inputs", s)]
 }
+#[path = "scene_images.rs"]
+pub(crate) mod scene_images;
+
 #[cfg(test)]
 #[path = "materials_tests.rs"]
 mod tests;
@@ -4596,12 +4816,22 @@ fn background_image_decode_reports_unused_source_errors_at_install_barrier() -> 
 }
 
 #[test]
-fn unsupported_gltf_extensions_are_summarised_per_document() {
-    let document = gltf::Gltf::from_slice(br#"{
+fn unsupported_gltf_extensions_name_every_place_that_uses_them() {
+    let losses = |json: &[u8]| {
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        warn_gltf_extensions(&gltf::Gltf::from_slice(json).unwrap().document, Path::new("asset.gltf"));
+        warnings.snapshot().into_iter().map(|warning| {
+            assert_eq!((warning.code, &warning.requested["file"]), ("asset_import", &serde_json::json!("asset.gltf")));
+            [&warning.requested["path"], &warning.requested["field"]].map(|v| v.as_str().unwrap().to_owned())
+        }).collect::<Vec<_>>()
+    };
+    let at = |path: &str, field: &str| [path.to_owned(), field.to_owned()];
+    assert_eq!(losses(br#"{
         "asset":{"version":"2.0"},
         "materials":[
-            {"extensions":{"KHR_materials_iridescence":{}}},
-            {"extensions":{"KHR_materials_iridescence":{}}}
+            {"name":"Soap","extensions":{"KHR_materials_iridescence":{}}},
+            {"name":"Soap","extensions":{"KHR_materials_iridescence":{}}}
         ],
         "buffers":[{"byteLength":36,"uri":"positions.bin"}],
         "bufferViews":[{"buffer":0,"byteLength":36}],
@@ -4610,25 +4840,17 @@ fn unsupported_gltf_extensions_are_summarised_per_document() {
             {"attributes":{"POSITION":0},"extensions":{"KHR_materials_variants":{}}},
             {"attributes":{"POSITION":0},"extensions":{"KHR_materials_variants":{}}}
         ]}]
-    }"#).unwrap().document;
-    let warnings = gltf_extension_warnings(&document);
-    assert_eq!(warnings, [
-        "KHR_materials_iridescence: not applied yet (2 materials, 0 primitives affected)",
-        "KHR_materials_variants: not applied yet; using primitive materials (0 materials, 2 primitives affected)",
+    }"#), [
+        at("/materials/#0/Soap", "KHR_materials_iridescence"), at("/materials/#1/Soap", "KHR_materials_iridescence"),
+        at("/meshes/#0/primitives/#0", "KHR_materials_variants"),
+        at("/meshes/#0/primitives/#1", "KHR_materials_variants"),
     ]);
-    let supported = gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},
+    assert!(losses(br#"{"asset":{"version":"2.0"},
         "materials":[{"extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":1}}}]}
-    "#).unwrap().document;
-    assert!(gltf_extension_warnings(&supported).is_empty());
-    let coat_normals = gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},
-        "materials":[
-            {"extensions":{"KHR_materials_clearcoat":{"clearcoatNormalTexture":{"index":0}}}},
-            {"extensions":{"KHR_materials_clearcoat":{"clearcoatNormalTexture":{"index":0}}}}
-        ]}
-    "#).unwrap().document;
-    assert_eq!(gltf_extension_warnings(&coat_normals), [
-        "KHR_materials_clearcoat: clearcoatNormalTexture is not applied yet (coat normals are not shaded) (2 materials, 0 primitives affected)"
-    ]);
+    "#).is_empty());
+    assert_eq!(losses(br#"{"asset":{"version":"2.0"},
+        "materials":[{"extensions":{"KHR_materials_clearcoat":{"clearcoatNormalTexture":{"index":0}}}}]}
+    "#), [at("/materials/#0", "KHR_materials_clearcoat")]);
 }
 
 #[cfg(test)]

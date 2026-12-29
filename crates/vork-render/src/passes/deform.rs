@@ -56,6 +56,53 @@ fn pipeline_for(r: &Renderer, module: &std::sync::OnceLock<wgpu::ShaderModule>, 
     })
 }
 
+/// One row of a dispatch holds 65,535 workgroups, so 4,194,240 vertices.
+#[cfg(test)]
+#[test]
+#[ignore = "requires real GPU and pinned Slang"]
+fn vertices_beyond_one_dispatch_row_are_evaluated() -> Result<()> {
+    let r = Renderer::new()?;
+    let pipeline = pipeline(&r, &std::sync::OnceLock::new());
+    let count = (constants::DISPATCH_ROW * constants::DEFORM_GROUP + 3 * constants::DEFORM_GROUP) as usize;
+    let vertices: Vec<_> = (0..count).map(|i| Vertex { POSITION: [i as f32, 0., 0.], NORMAL: [0., 0., 1.], TEXCOORD_0: [0.; 2], TEXCOORD_1: [0.; 2],
+        pad: [0.; 2], COLOR_0: [1.; 4], TANGENT: [0.; 4] }).collect();
+    let mut morphs = vec![0.; count * constants::MORPH_FLOATS];
+    for delta in morphs.chunks_exact_mut(constants::MORPH_FLOATS) { delta[2] = 1.; }
+    let influences = vec![Influence { JOINTS_0: [0; 4], WEIGHTS_0: [1., 0., 0., 0.] }; count];
+    let deform = crate::geometry::deformation(&r, None, 0, None, &vertices, influences, morphs, 1, 1, 1)?;
+    let mut params = header(&deform).to_vec();
+    params.extend(Mat4::IDENTITY.to_cols_array());
+    params.extend([2., 0., 0., 0.]);
+    let params = init(&r.device, "test pose", bytemuck::cast_slice(&params), wgpu::BufferUsages::STORAGE);
+    let buffer = |label, size, usage| r.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+    let size = (count * size_of::<DeformedVertex>()) as u64;
+    let output = buffer("test output", size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let history = buffer("unused test history", 4, wgpu::BufferUsages::STORAGE);
+    let read = buffer("test readback", size, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let entries: Vec<_> = [&deform.source, &deform.influences, &deform.morphs, &params, &output, &params, &history].into_iter().enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+    let group = r.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("test deform"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        dispatch_vertices(&mut pass, count as u32, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
+    let submission = r.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+    r.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+    rx.recv()??;
+    let mapped = read.get_mapped_range(..);
+    let floats: &[f32] = bytemuck::cast_slice(&mapped);
+    for (i, vertex) in floats.chunks_exact(size_of::<DeformedVertex>() / 4).enumerate() {
+        assert_eq!(vertex[..3], [i as f32, 0., 2.], "vertex {i}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn slang_layout() {
@@ -243,6 +290,12 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
     Ok(frames)
 }
 
+/// Evaluate every vertex at `poses` poses with the pass's deformation pipeline.
+pub(crate) fn dispatch_vertices(pass: &mut wgpu::ComputePass, count: u32, poses: u32) {
+    let [groups, rows] = constants::group_rows(count, constants::DEFORM_GROUP);
+    pass.dispatch_workgroups(groups, poses, rows);
+}
+
 /// An explicitly ordered deformation consumes its predecessor before dispatch.
 /// The legacy fused prefix keeps the original dispatch path below.
 pub(crate) fn dispatch_chained(encoder:&mut wgpu::CommandEncoder,s:&InstalledScene,skin:&[Option<FrameDeform>],queries:Option<&wgpu::QuerySet>) {
@@ -263,7 +316,7 @@ pub(crate) fn dispatch_chained(encoder:&mut wgpu::CommandEncoder,s:&InstalledSce
             if frame.leader!=index {continue;}
             pass.set_pipeline(frame.chained.as_ref().map_or(default,|chained|&chained.pipeline));
             pass.set_bind_group(0,&frame.bind,&[]);
-            pass.dispatch_workgroups(deform.count.div_ceil(constants::DEFORM_GROUP),frame.pose_rows(),1);
+            dispatch_vertices(&mut pass,deform.count,frame.pose_rows());
         }
     }
 }
@@ -287,7 +340,7 @@ pub(crate) fn dispatch(encoder:&mut wgpu::CommandEncoder,s:&InstalledScene,skin:
                 continue;
             }
             pass.set_bind_group(0, &f.bind, &[]);
-            pass.dispatch_workgroups(a.count.div_ceil(constants::DEFORM_GROUP), f.pose_rows(), 1);
+            dispatch_vertices(&mut pass, a.count, f.pose_rows());
         }
     }
 }

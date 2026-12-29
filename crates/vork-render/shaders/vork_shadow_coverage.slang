@@ -6,7 +6,7 @@ import vork_material_table;
 import vork_sampling;
 public float candidate_scalar_opacity(uint r, float alpha) {
     alpha=clamp(alpha,0.,1.);
-    if (material_records[r].extra.y==0.) {return 1.;}
+    if (!material_coverage(r).partial()) {return 1.;}
     return alpha;
 }
 public bool coverage_accepts(float opacity, uint2 seed, uint sample_index, uint sample_count, uint stream=REG_SAMPLING_STREAM_SHADOW_ALPHA) {

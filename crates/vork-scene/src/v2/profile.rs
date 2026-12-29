@@ -353,12 +353,12 @@ mod tests {
     fn duplicate_profile_fields_name_the_conflict_before_inheritance() {
         for (document, key) in [
             (br#"{"version":1,"base":"std/path","base":"std/final"}"#.as_slice(), "base"),
-            (br#"{"version":1,"base":"std/final","sampling":{"samples":8,"samples":16}}"#, "samples"),
-            (br#"{"version":1,"base":"std/path","secondary":{"diffuse":{"bounces":1,"bounces":2}}}"#, "bounces"),
+            (br#"{"version":1,"base":"std/final","sampling":{"samples":8,"samples":16}}"#, "sampling.samples"),
+            (br#"{"version":1,"base":"std/path","secondary":{"diffuse":{"bounces":1,"bounces":2}}}"#, "secondary.diffuse.bounces"),
         ] {
             let error = Profile::parse("custom.json", document).unwrap_err();
             assert!(error.to_string().contains("profile custom.json"), "{error}");
-            assert!(error.to_string().contains(&format!("duplicate field `{key}`")), "{error}");
+            assert!(error.to_string().contains(&format!("{key} is written more than once")), "{error}");
         }
     }
 

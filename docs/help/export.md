@@ -27,13 +27,16 @@ omit NORMAL so shading remains flat after deformation. More influence sets,
 morphs, post-skin compute/subdivision/displacement and imported asset expansion in clips
 remain refused; influences are never silently truncated.
 
-Uncomplicated single-layer LINEAR/STEP TRS preserves source breakpoints and
-interpolation. Layered, aimed, Euler-interpolated and cubic motion samples the
-renderer evaluator at source frames, retains quaternion sign continuity and
-requires --allow-loss animation_resampling: between-frame motion may differ. No error-bounded key reduction.
+Animation written on the scene and on nodes exports alike. LINEAR/STEP TRS, with
+one full-weight layer per property, preserves source breakpoints and
+interpolation. Blended, aimed, Euler-interpolated and cubic motion, a layer's own
+offset, speed or loop, and layers of nodes under a time clock are sampled from the
+renderer evaluator at source frames with quaternion sign continuity. They
+require --allow-loss animation_resampling: between-frame motion may differ. No error-bounded key reduction.
 Cameras and punctual lights animate through node TRS. Core glTF cannot animate
-optics, light intensity, visibility, materials or layer policy; keyed properties
-outside TRS/layer weights refuse in clips. No animation pointer extension.
+optics, light intensity or materials: such keys on an exported node refuse in clips.
+Nor can it hide a node: one that active or visible removes for part of the range
+refuses, and one that active leaves out of every frame is omitted. No animation pointer extension.
 <!-- generated-limits:start -->
 Above 100001 source frames or 1000000 node samples, reduce the range or subtree.
 <!-- generated-limits:end -->

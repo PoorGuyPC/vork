@@ -318,7 +318,7 @@ pub(crate) const STAGES: [PathStage; 60] = [
     // variant does not. Common setup starts the table variants with the opaque stages.
     FIRST_OUTPUTS.variant(55, MEDIUM_FIRST_OUTPUTS).material_table().warm(1).group(0),
     FIRST_OUTPUTS.variant(56, MEDIUM_FIRST_OUTPUTS).metal_callables(MetalCallables::Always),
-    FIRST_OUTPUTS.variant(57, "first_hit_outputs<Programs,NoPrograms,true>(DispatchRaysIndex())").material_table().group(0),
+    FIRST_OUTPUTS.variant(57, "first_hit_outputs<Programs,NoPrograms,true>(DispatchRaysIndex())").material_table().warm(1).group(0),
 ];
 
 /// Each round's dispatch order. The reflecting-lit phase runs the stages
@@ -342,6 +342,14 @@ const INDEX: [u8; 64] = {
         row += 1;
     }
     index
+};
+
+/// A number no stage has. Its bit in a readiness mask says that the folded
+/// surface programs were ready at the frame or batch boundary.
+pub(crate) const FOLDED_SURFACES: u32 = {
+    let mut mode = 0;
+    while INDEX[mode] != u8::MAX { mode += 1; }
+    mode as u32
 };
 
 impl PathStage {

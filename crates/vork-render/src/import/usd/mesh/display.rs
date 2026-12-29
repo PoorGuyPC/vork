@@ -114,7 +114,6 @@ impl Display {
 
 fn display_loss(field: &'static CStr, reason: impl Into<Cow<'static, str>>) -> MeshLoss {
     MeshLoss {
-        code: "usd_visible_content",
         field: field.to_str().expect("display primvar name is ASCII"),
         reason: reason.into(),
     }

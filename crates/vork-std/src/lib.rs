@@ -103,7 +103,7 @@ pub fn evaluate_observed(
 ) -> Result<String> {
     match function {
         "expand" => {
-            let mut scene = serde_json::from_str(argument)?;
+            let mut scene = vork_scene::diagnostics::read_options(argument.as_bytes())?;
             expand_scene_with(&mut scene, &vork_inputs::current_dir()?, &|_, _, name, args|
                 evaluate_uncached(name, args, observed))?;
             return Ok(serde_json::to_string(&scene)?);

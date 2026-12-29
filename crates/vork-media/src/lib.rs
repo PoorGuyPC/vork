@@ -82,6 +82,7 @@ struct Picture {
     position: i64,
     key: bool,
     matrix: ProbedMatrix,
+    untagged: bool,
     rotation: Option<i32>,
 }
 
@@ -115,6 +116,8 @@ fn matches_source_raster(fields: &str, [width, height]: [u32; 2]) -> Result<bool
 
 struct ProbeCommand {
     command: Command,
+    /// Matrix of a picture that names none.
+    untagged: NativeMatrix,
     // VideoToolbox clears AVFrame.crop_* before publishing a pixel buffer.
     // Verify its source rectangle against the unrotated stream raster here.
     source_raster: Option<[u32; 2]>,
@@ -124,11 +127,12 @@ struct Probe {
     child: DecoderProcess,
     stdout: BufReader<ChildStdout>,
     line: String,
+    untagged: NativeMatrix,
     source_raster: Option<[u32; 2]>,
 }
 
 impl Probe {
-    fn pictures(revision: &MediaRevision, source_raster: Option<[u32; 2]>) -> Result<ProbeCommand> {
+    fn pictures(revision: &MediaRevision, untagged: NativeMatrix, source_raster: Option<[u32; 2]>) -> Result<ProbeCommand> {
         let fields = if source_raster.is_some() {
             "frame=pts,pkt_pos,best_effort_timestamp,key_frame,pix_fmt,color_space,width,height,crop_left,crop_top,crop_right,crop_bottom:frame_side_data=rotation"
         } else if cfg!(target_os = "linux") {
@@ -136,10 +140,10 @@ impl Probe {
         } else {
             "frame=pts,pkt_pos,best_effort_timestamp,key_frame,pix_fmt,color_space:frame_side_data=rotation"
         };
-        Self::command(revision, fields, source_raster)
+        Self::command(revision, fields, untagged, source_raster)
     }
 
-    fn command(revision: &MediaRevision, fields: &'static str, source_raster: Option<[u32; 2]>) -> Result<ProbeCommand> {
+    fn command(revision: &MediaRevision, fields: &'static str, untagged: NativeMatrix, source_raster: Option<[u32; 2]>) -> Result<ProbeCommand> {
         let mut command = tool_command("ffprobe");
         if source_raster.is_some() {
             command.args(["-apply_cropping", "0"]);
@@ -164,15 +168,16 @@ impl Probe {
             ])
             .stdout(Stdio::piped());
         revision.attach(&mut command)?;
-        Ok(ProbeCommand { command, source_raster })
+        Ok(ProbeCommand { command, untagged, source_raster })
     }
 
-    fn spawn(ProbeCommand { command, source_raster }: ProbeCommand) -> Result<Self> {
+    fn spawn(ProbeCommand { command, untagged, source_raster }: ProbeCommand) -> Result<Self> {
         let child = DecoderProcess::start(command).context("probe displayed video frames")?;
         Ok(Self {
             stdout: BufReader::new(child.stdout()),
             child,
             line: String::new(),
+            untagged,
             source_raster,
         })
     }
@@ -206,8 +211,8 @@ impl Probe {
             let mut supported_metadata = true;
             #[cfg(not(target_os = "linux"))]
             let supported_metadata = true;
-            // swscale uses BT.601 for an unspecified matrix.
-            let mut matrix = Some(NativeMatrix::Bt601);
+            let mut untagged = true;
+            let mut matrix = Some(self.untagged);
             for field in fields.split('|') {
                 if let Some(t) = field.strip_prefix("best_effort_timestamp=") {
                     pts = t.parse().ok();
@@ -240,9 +245,11 @@ impl Probe {
                     }
                 }
                 if let Some(value) = field.strip_prefix("color_space=") {
+                    untagged = value == "unknown";
                     matrix = match value {
                         "bt709" => Some(NativeMatrix::Bt709),
-                        "bt470bg" | "smpte170m" | "unknown" => Some(NativeMatrix::Bt601),
+                        "bt470bg" | "smpte170m" => Some(NativeMatrix::Bt601),
+                        "unknown" => Some(self.untagged),
                         _ => None,
                     };
                 }
@@ -259,6 +266,7 @@ impl Probe {
                 // NVDEC exposes pixels and sequence metadata. The displayed-frame
                 // probe supplies the range, chroma siting and orientation checks.
                 // VideoToolbox checks those fields on its decoded AVFrame.
+                untagged,
                 matrix: match (matrix.filter(|_| opaque && supported_metadata), self.source_raster) {
                     (Some(matrix), Some(size)) => matches_source_raster(fields, size).map(|fits| fits.then_some(matrix)),
                     (matrix, _) => Ok(matrix),
@@ -337,20 +345,20 @@ impl State {
             self.anchor = self.records.len();
         }
         self.records
-            .push(f.pts, f.raw_pts, f.position, f.matrix, self.anchor)?;
+            .push(f.pts, f.raw_pts, f.position, f.matrix, f.untagged, self.anchor)?;
         self.previous = Some(f.pts);
         self.last = next.unwrap_or(f).pts;
         self.pending = next;
         Ok(())
     }
 
-    fn at(&mut self, i: usize) -> Result<(i64, ProbedMatrix)> {
+    fn at(&mut self, i: usize) -> Result<(i64, ProbedMatrix, bool)> {
         if i == self.records.len() {
             let f = self.pending.context("movie frame missing")?;
-            return Ok((f.pts, f.matrix));
+            return Ok((f.pts, f.matrix, f.untagged));
         }
         let record = self.records.get(i)?;
-        Ok((record.pts, record.matrix))
+        Ok((record.pts, record.matrix, record.untagged))
     }
 
     fn anchor_at(&mut self, ordinal: usize) -> Result<records::Record> {
@@ -435,6 +443,13 @@ impl PictureIndex {
             return Ok(None);
         }
         Ok(Some(index.at(ordinal)?.0))
+    }
+
+    /// Keep the source tag independent of hardware decode eligibility.
+    pub fn matrix_unspecified_at(&self, ordinal: usize) -> Result<bool> {
+        let mut index = self.0.lock().unwrap();
+        index.through(ordinal)?;
+        Ok(index.at(ordinal)?.2)
     }
 
     /// Use the verified display picture's matrix. Hardware decoders can attach

@@ -35,6 +35,8 @@ pub struct VideoStream {
     pub pix_fmt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// A stored pixel's displayed width to height, in lowest terms, when it is not square.
+    pub pixel_aspect: Option<[u32; 2]>,
     pub time_base: Option<String>,
     pub duration: Option<String>,
     pub avg_frame_rate: Option<String>,
@@ -45,6 +47,27 @@ pub struct VideoStream {
     pub alpha_mode: bool,
     pub rotation: Option<i64>,
     pub frame_cropping: bool,
+}
+
+impl VideoStream {
+    /// The matrix of pictures that name none. In a stream without a tag the stored size decides,
+    /// as in mpv (`mp_csp_guess_colorspace`): BT.709 for HD, BT.601 for SD. In a tagged stream
+    /// swscale reads such a picture as BT.601.
+    pub fn untagged_matrix(&self) -> crate::NativeMatrix {
+        let hd = self.width.is_some_and(|width| width >= 1280) || self.height.is_some_and(|height| height > 576);
+        if self.color_space.is_none() && hd {
+            crate::NativeMatrix::Bt709
+        } else {
+            crate::NativeMatrix::Bt601
+        }
+    }
+}
+
+/// `w:h` in lowest terms; none for square pixels and for the zero FFmpeg gives an unknown ratio.
+pub(crate) fn pixel_aspect(w: u32, h: u32) -> Option<[u32; 2]> {
+    let (mut a, mut b) = (w, h);
+    while b != 0 { (a, b) = (b, a % b); }
+    (w != 0 && h != 0 && w != h).then(|| [w / a, h / a])
 }
 
 /// Stream facts extracted from the first audio track.
@@ -412,7 +435,7 @@ impl MediaRevision {
 
     pub(crate) fn external_streams(&self) -> Result<Streams> {
         let fields = concat!(
-            "stream=codec_type,codec_name,pix_fmt,width,height,time_base,duration,avg_frame_rate,",
+            "stream=codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,time_base,duration,avg_frame_rate,",
             "color_transfer,color_primaries,color_space,channels:stream_tags=alpha_mode:",
             "stream_side_data=side_data_type,rotation:stream_disposition=attached_pic:format=format_name,duration"
         );
@@ -437,6 +460,8 @@ impl MediaRevision {
                 pix_fmt: text(&s["pix_fmt"]),
                 width: s["width"].as_u64().and_then(|v| u32::try_from(v).ok()),
                 height: s["height"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                pixel_aspect: s["sample_aspect_ratio"].as_str().and_then(|ratio| ratio.split_once(':'))
+                    .and_then(|(w, h)| pixel_aspect(w.parse().ok()?, h.parse().ok()?)),
                 time_base: text(&s["time_base"]),
                 duration: duration(&s["duration"]),
                 avg_frame_rate: text(&s["avg_frame_rate"]),
@@ -493,13 +518,13 @@ impl MediaRevision {
         Ok(picture.pts)
     }
 
-    fn first_picture(&self, _state: &mut Inspection, _streams: &Streams) -> Result<crate::Picture> {
+    fn first_picture(&self, _state: &mut Inspection, streams: &Streams) -> Result<crate::Picture> {
         use crate::Probe;
         #[cfg(vork_avformat)]
-        if let Some(mut cursor) = self.native_cursor(_state, _streams, None)? {
+        if let Some(mut cursor) = self.native_cursor(_state, streams, None)? {
             return cursor.next()?.context("video has no displayed frames");
         }
-        let command = Probe::command(self, "frame=best_effort_timestamp", None)?;
+        let command = Probe::command(self, "frame=best_effort_timestamp", streams.video()?.untagged_matrix(), None)?;
         Probe::spawn(command)?.next()?.context("video has no displayed frames")
     }
 
@@ -520,15 +545,15 @@ impl MediaRevision {
     fn index_reader(
         &self,
         _state: &mut Inspection,
-        _streams: &Streams,
+        streams: &Streams,
         raster: Option<[u32; 2]>,
     ) -> Result<crate::PictureReader> {
         use crate::{PictureReader, Probe};
         #[cfg(vork_avformat)]
-        if let Some(cursor) = self.native_cursor(_state, _streams, raster)? {
+        if let Some(cursor) = self.native_cursor(_state, streams, raster)? {
             return Ok(PictureReader::Native(crate::native::PictureReader::start(cursor)?));
         }
-        Ok(PictureReader::External(Probe::spawn(Probe::pictures(self, raster)?)?))
+        Ok(PictureReader::External(Probe::spawn(Probe::pictures(self, streams.video()?.untagged_matrix(), raster)?)?))
     }
 
     #[cfg(vork_avformat)]
@@ -546,7 +571,7 @@ impl MediaRevision {
             None => crate::native::Inspection::open(self, Some(streams))?
                 .context("probe displayed video frames failed: native media inspection is unavailable")?,
         };
-        Ok(Some(native.pictures(raster)?))
+        Ok(Some(native.pictures(streams.video()?.untagged_matrix(), raster)?))
     }
 
     /// Set stdin and append the decoder input operand (after -i for FFmpeg).

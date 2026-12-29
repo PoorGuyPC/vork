@@ -128,6 +128,7 @@ pose. Live and take rendering use the same rule.
 
 Export writes Alembic Ogawa triangle/point geometry and OpenVDB fields to a new directory.
 Implicit fields also export their zero surface as world-space Alembic meshes.
+Meshes keep their outside, normals, first UV set and vertex colours in other programs.
 Use the directory as geometry.take to play the exported files in vork.
 Sparse volumes export one OpenVDB file per sample. Each named channel retains its scalar or vector type and the recorded index-to-world transform. The exported directory supports the same volume playback binding.
 

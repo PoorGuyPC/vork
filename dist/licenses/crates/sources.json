@@ -1,14 +1,4 @@
 {
-  "basisu_c_sys": {
-    "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
-    "repository": "https://github.com/beicause/basisu_c_sys",
-    "version": "0.9.1"
-  },
-  "basisu_wasm_libcxx": {
-    "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
-    "repository": "https://github.com/beicause/basisu_c_sys",
-    "version": "0.1.0"
-  },
   "block2": {
     "note": "Upstream repository licence; review on each locked version update. r-efi uses published AUTHORS.",
     "repository": "https://github.com/madsmtm/objc2",

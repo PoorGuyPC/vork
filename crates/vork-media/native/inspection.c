@@ -137,12 +137,12 @@ typedef struct {
   const char *codec, *pixel_format, *space, *transfer, *primaries, *alpha;
   int64_t duration;
   int width, height, time_num, time_den, rate_num, rate_den;
-  int channels, attached, has_rotation, rotation, frame_cropping;
+  int channels, attached, has_rotation, rotation, frame_cropping, aspect_num, aspect_den;
 } StreamFacts;
 
 typedef struct {
   int64_t pts, raw_pts, position;
-  int key, matrix, has_rotation, rotation;
+  int key, matrix, untagged, has_rotation, rotation;
 } PictureFacts;
 
 void vork_inspection_close(Inspection *inspection) {
@@ -240,6 +240,10 @@ int vork_inspection_stream(Inspection *p, int video, StreamFacts *facts) {
   facts->primaries = p->av_color_primaries_name(par->color_primaries);
   facts->width = par->width;
   facts->height = par->height;
+  // The container's ratio is the one shown, as in av_guess_sample_aspect_ratio.
+  AVRational aspect = s->sample_aspect_ratio.num > 0 ? s->sample_aspect_ratio : par->sample_aspect_ratio;
+  facts->aspect_num = aspect.num;
+  facts->aspect_den = aspect.den;
   facts->rate_num = s->avg_frame_rate.num;
   facts->rate_den = s->avg_frame_rate.den;
   facts->attached = !!(s->disposition & AV_DISPOSITION_ATTACHED_PIC);
@@ -372,8 +376,9 @@ static int picture_matrix(const AVFrame *frame, int source_width, int source_hei
     return 1;
   case AVCOL_SPC_BT470BG:
   case AVCOL_SPC_SMPTE170M:
-  case AVCOL_SPC_UNSPECIFIED:
     return 2;
+  case AVCOL_SPC_UNSPECIFIED:
+    return 3;
   default:
     return 0;
   }
@@ -439,6 +444,7 @@ static int next_picture(Inspection *p, int source_width, int source_height, Pict
     memcpy(&facts->position, frame->opaque_ref->data, sizeof(facts->position));
   const AVFrameSideData *side = p->av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
   facts->has_rotation = side && rotation(p, side->data, side->size, &facts->rotation);
+  facts->untagged = frame->colorspace == AVCOL_SPC_UNSPECIFIED;
   facts->matrix = picture_matrix(frame, source_width, source_height, side != NULL);
   return 1;
 }

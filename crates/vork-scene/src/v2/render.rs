@@ -665,7 +665,7 @@ impl MotionBlurPosition {
     }
 }
 
-/// OIDN uses high quality, prefiltered albedo and shading-normal guides.
+/// OIDN's large network filters the picture; its smaller ones clean the albedo and shading-normal guides first.
 /// `sequence` enables cross-frame temporal filtering across neighbouring frames
 /// after per-frame OIDN on multi-frame renders.
 #[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]

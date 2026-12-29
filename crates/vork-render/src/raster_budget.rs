@@ -15,6 +15,10 @@ pub(crate) const DISPATCH_TARGET_MS: f64 = TARGET_MS * 0.5;
 /// compute dispatches stay well below macOS's interactivity preemption limit
 /// on both hardware-RT and software-RT Apple Silicon GPUs.
 pub(crate) const PACED_CHUNK_TARGET_MS: f64 = 100.;
+/// Target for a step that shades more than the smallest secondary tile. People
+/// use the computer while it renders: a larger tile saves most of its fixed
+/// cost well before it takes as long as the longest steps of other passes.
+const LARGE_TILE_TARGET_MS: f64 = PACED_CHUNK_TARGET_MS * 0.5;
 /// Smallest camera evaluation or composition workload that justifies cold
 /// live-pacer calibration on Metal; tiny views stay unsplit on the first frame.
 pub(crate) const COLD_CAMERA_UNSPLIT_GROUPS: u32 = 1024;
@@ -114,6 +118,13 @@ impl Budget {
             self.0.rate_bits.store(0, Ordering::Relaxed);
             self.0.observed_empty.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// The passes now do `ratio` times the work per workgroup. A bin that was
+    /// empty can fill at another size or sample count.
+    pub(crate) fn rescale(&self, ratio: f64) {
+        if self.measured() { self.update(self.unit_ms(0.) * ratio); }
+        self.0.observed_empty.store(false, Ordering::Relaxed);
     }
 
     fn mark_empty(&self) {
@@ -638,6 +649,24 @@ fn dispatch_groups(target: u32, min_groups: u32, max_groups: u32) -> u32 {
     (1u32 << clamped.ilog2()).clamp(min_groups, max_groups)
 }
 
+/// How often the slowest step of a pilot may be repeated before its cost is believed.
+const PEAK_REPEATS: usize = 3;
+/// Share of its first time that a repeated step has to reach to confirm it.
+const PEAK_CONFIRMED: f64 = 0.8;
+
+/// The highest rate among `steps` that a repeat of the same step confirms. An
+/// expensive region is slow again; a step that waited for memory, a clock or
+/// another program is not. Without a confirmation the highest rate stands.
+fn confirmed_peak<K: Copy>(mut steps: Vec<(K, f64)>, mut repeat: impl FnMut(K) -> anyhow::Result<f64>) -> anyhow::Result<f64> {
+    for _ in 0..PEAK_REPEATS {
+        let Some((step, rate)) = steps.iter_mut().max_by(|a, b| a.1.total_cmp(&b.1)) else { break; };
+        let again = repeat(*step)?;
+        if again >= *rate * PEAK_CONFIRMED { return Ok(rate.max(again)); }
+        *rate = again;
+    }
+    Ok(steps.iter().fold(0., |peak, (_, rate)| rate.max(peak)))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PacerPolicy {
     cold_ms: f64,
@@ -652,6 +681,8 @@ pub(crate) struct PacerPolicy {
     // Beauty must cover every band before replacing the whole-image pilot.
     // Start afresh each pass so a past peak cannot ratchet the cost upward.
     beauty_peak: Option<f64>,
+    /// The pass's highest rate once repeating its step has confirmed it.
+    confirmed_peak: Option<f64>,
     /// Worst per-group rate observed at `current_groups` (reset when `current_groups`
     /// changes so fixed single-pixel tail latency at small cold-start chunks does not
     /// prevent ramping up to larger, higher-throughput chunks or poison warm frames).
@@ -661,6 +692,12 @@ pub(crate) struct PacerPolicy {
     current_groups: u32,
     min_groups: u32,
     max_groups: u32,
+    /// Groups in the smallest secondary tile. Larger chunks answer to `LARGE_TILE_TARGET_MS`.
+    smallest_tile: u32,
+    /// Largest chunk for now: the smallest tile until a rate covers the whole
+    /// image, and in one pass never again a size that took too long.
+    tile_limit: u32,
+    covered: bool,
     /// Upper bound on speculative 2x ramp-ups once a larger size exceeded the target
     /// and shrinking reduced execution time proportionally (prevents oscillation).
     ramp_ceiling: u32,
@@ -669,6 +706,12 @@ pub(crate) struct PacerPolicy {
     /// to reduce per-submission time proportionally.
     pending_shrink: Option<(u32, f64)>,
     tail_floor_groups: u32,
+    /// Halving a step above the soft cap already failed to reduce its latency.
+    tail_above_soft_cap: bool,
+    /// Last full step at the current size, for the soft target only.
+    last_step_ms: Option<f64>,
+    /// GPU time of the steps so far, until they add up to a measurement.
+    unmeasured_ms: f64,
 }
 
 impl PacerPolicy {
@@ -703,16 +746,41 @@ impl PacerPolicy {
             homogeneous,
             worst_rate,
             beauty_peak: None,
+            confirmed_peak: None,
             current_size_rate: worst_rate,
             heavy_seen: false,
             grouped: false,
             current_groups,
             min_groups,
             max_groups,
+            smallest_tile: max_groups,
+            tile_limit: max_groups,
+            covered: measured_budget,
             ramp_ceiling: max_groups,
             pending_shrink: None,
             tail_floor_groups: min_groups,
+            tail_above_soft_cap: false,
+            last_step_ms: None,
+            unmeasured_ms: 0.,
         }
+    }
+
+    /// Start above the smallest tile only when a measured rate keeps the step short.
+    fn with_smallest_tile(mut self, groups: u32) -> Self {
+        self.smallest_tile = groups.clamp(self.min_groups, self.max_groups);
+        if !self.measured_budget {
+            self.tile_limit = self.smallest_tile;
+            self.current_groups = self.current_groups.min(self.tile_limit);
+        } else if self.current_groups > self.smallest_tile {
+            self.current_groups = adaptive_groups(self.worst_rate, LARGE_TILE_TARGET_MS, self.smallest_tile, self.current_groups);
+        }
+        self
+    }
+
+    /// The steps so far traced every pixel, so no unseen region can be dearer.
+    fn cover_image(&mut self) {
+        self.calibrated = true;
+        if !std::mem::replace(&mut self.covered, true) { self.tile_limit = self.max_groups; }
     }
 
     pub(crate) fn estimate_rate(&self) -> f64 {
@@ -737,6 +805,7 @@ impl PacerPolicy {
         if next != self.current_groups {
             self.current_groups = next;
             self.current_size_rate = 0.;
+            self.last_step_ms = None;
         }
     }
 
@@ -752,7 +821,7 @@ impl PacerPolicy {
             // the live pacer instead of taking the unpaced fast path.
             return avg_rate;
         }
-        if let Some(peak) = self.beauty_peak {
+        if let Some(peak) = self.confirmed_peak.or(self.beauty_peak) {
             return avg_rate.max(peak);
         }
         if self.current_size_rate > 0. {
@@ -763,6 +832,27 @@ impl PacerPolicy {
     }
 
     fn observe(&mut self, groups: u32, serialized_ms: f64) {
+        let (before, worst) = (self.current_groups, self.current_size_rate);
+        self.observe_chunk(groups, serialized_ms);
+        self.limit_large_tile(before, groups, serialized_ms, worst);
+    }
+
+    /// A chunk grows past the smallest tile while the next size is expected to
+    /// stay within the target. The estimate is high: the fixed cost of a tile
+    /// does not grow with it.
+    fn limit_large_tile(&mut self, before: u32, groups: u32, serialized_ms: f64, worst_rate: f64) {
+        let rate = serialized_ms / f64::from(groups.max(1));
+        if groups > self.smallest_tile && serialized_ms > LARGE_TILE_TARGET_MS * 1.5 {
+            self.tile_limit = self.tile_limit.min(adaptive_groups(rate, LARGE_TILE_TARGET_MS, self.smallest_tile, groups));
+        }
+        let mut next = self.current_groups.min(self.tile_limit);
+        if next > before.max(self.smallest_tile) && f64::from(next) * rate.max(worst_rate) > LARGE_TILE_TARGET_MS {
+            next = before.max(self.smallest_tile);
+        }
+        self.set_groups(next);
+    }
+
+    fn observe_chunk(&mut self, groups: u32, serialized_ms: f64) {
         if let Some(rate) = DispatchGroups::cost(groups, serialized_ms) {
             self.worst_rate = self.worst_rate.max(rate);
             if let Some(peak) = &mut self.beauty_peak {
@@ -772,23 +862,27 @@ impl PacerPolicy {
                 self.current_size_rate = self.current_size_rate.max(rate);
             }
         }
-        if self.homogeneous || serialized_ms >= CALIBRATION_MIN_MS {
+        // One short step says little, but a fast GPU has only short steps.
+        self.unmeasured_ms += serialized_ms;
+        if self.homogeneous || self.unmeasured_ms >= CALIBRATION_MIN_MS {
             self.calibrated = true;
         }
         if serialized_ms >= HEAVY_CHUNK_MS {
             self.heavy_seen = true;
         }
-        if !self.calibrated {
-            return;
-        }
+        if !self.calibrated { return; }
         // Always shrink below TARGET_MS for watchdog safety regardless of tail floor.
         if serialized_ms > TARGET_MS {
             self.pending_shrink = None;
             let rate = serialized_ms / f64::from(groups.max(1));
-            let target = adaptive_groups(rate, self.chunk_target_ms, self.min_groups, self.max_groups);
+            // Halve at least once. Rounding down to a power of two at the
+            // soft target would quarter the work even a fraction over the
+            // hard limit. A long ray can cost as much in each smaller step.
+            let target = adaptive_groups(rate, TARGET_MS, self.min_groups, self.max_groups);
             let next = target.min((groups / 2).max(self.min_groups));
-            self.set_groups(next);
+            self.set_groups(next.min(self.current_groups));
             self.tail_floor_groups = self.tail_floor_groups.min(self.current_groups);
+            self.tail_above_soft_cap = false;
             self.ramp_ceiling = self.ramp_ceiling.min(self.current_groups);
             return;
         }
@@ -801,7 +895,8 @@ impl PacerPolicy {
                 // Halving groups cut time by less than 25%: single-pixel tail latency
                 // dominates. Stop shrinking here and restore the prior size if it was
                 // already comfortably below the soft cap.
-                let floor = if prev_ms <= soft_cap_ms { prev_groups } else { groups };
+                self.tail_above_soft_cap = prev_ms > soft_cap_ms;
+                let floor = if self.tail_above_soft_cap { groups } else { prev_groups };
                 self.tail_floor_groups = self.tail_floor_groups.max(floor);
                 let restored = self.current_groups.max(self.tail_floor_groups);
                 self.set_groups(restored);
@@ -816,10 +911,24 @@ impl PacerPolicy {
                 self.ramp_ceiling = self.ramp_ceiling.min(groups);
             }
         }
+        // Several steps may already be queued. A late observation of an
+        // old size must not resize a new one. Hard overruns above always act.
+        // For uniform workgroups, use two adjacent intervals at the same
+        // size so a single expensive ray cannot halve a whole region.
+        if !self.grouped {
+            if groups != self.current_groups { return; }
+            if let Some(previous) = self.last_step_ms.replace(serialized_ms)
+                && serialized_ms > self.chunk_target_ms && serialized_ms <= soft_cap_ms
+                && (previous + serialized_ms) * 0.5 <= self.chunk_target_ms
+            {
+                return;
+            }
+        }
         if serialized_ms > self.chunk_target_ms {
-            // Only honor a previously detected tail floor while dispatches stay within
-            // the soft cap; heavier regions may still shrink further.
-            let floor = if serialized_ms > soft_cap_ms {
+            // A heavier region can invalidate a floor measured below the soft cap.
+            // Probe again there, but if halving still leaves the same long ray
+            // cost, keep the smaller size until the hard limit forces a cut.
+            let floor = if serialized_ms > soft_cap_ms && !self.tail_above_soft_cap {
                 self.min_groups
             } else {
                 self.tail_floor_groups.max(self.min_groups)
@@ -898,6 +1007,8 @@ pub(crate) struct LivePacer {
     total_groups: u64,
     flushed_initial: bool,
     policy: PacerPolicy,
+    /// Groups and time of each completed step, in submission order.
+    steps: Vec<(u32, f64)>,
     trace: bool,
 }
 
@@ -916,6 +1027,7 @@ impl LivePacer {
             total_groups: 0,
             flushed_initial: false,
             policy,
+            steps: Vec::new(),
             trace: std::env::var_os("VORK_TRACE_RASTER_DISPATCHES").is_some(),
         }
     }
@@ -1013,7 +1125,20 @@ impl LivePacer {
                 groups
             );
         }
+        self.steps.push((groups, ms));
         self.policy.observe(groups, ms);
+    }
+
+    /// Steps whose rate can bound the next pass: those of the final size, as
+    /// `PacerPolicy::reported_rate` has it. A pass short enough to report its
+    /// average has none.
+    fn peak_candidates(&self, now: Instant) -> Vec<(usize, f64)> {
+        if now.saturating_duration_since(self.pass_started).as_secs_f64() * 1000. <= TARGET_MS { return Vec::new(); }
+        let rates = |any: bool| self.steps.iter().enumerate()
+            .filter(|(_, (groups, _))| any || *groups == self.policy.current_groups)
+            .filter_map(|(step, (groups, ms))| Some((step, DispatchGroups::cost(*groups, *ms)?))).collect::<Vec<_>>();
+        let same = rates(false);
+        if same.is_empty() { rates(true) } else { same }
     }
 
     fn record_submitted(&mut self, groups: u32, est_ms: f64) {
@@ -1115,6 +1240,8 @@ pub(crate) struct Work {
     cold_ms: f64,
     separate: bool,
     ceiling_hint: Option<(Budget, f64, u64)>,
+    smallest_tile: u32,
+    confirm_peak: bool,
 }
 
 impl Work {
@@ -1124,7 +1251,13 @@ impl Work {
     ) -> Self {
         let levels = (MIN_GROUPS.ilog2()..=groups.max(MIN_GROUPS).next_power_of_two().ilog2())
             .map(|_| std::sync::OnceLock::new()).collect();
-        Self { source: WorkSource::Levels { levels, build: Box::new(build) }, budget, groups, cold_ms, separate, ceiling_hint: None }
+        Self { source: WorkSource::Levels { levels, build: Box::new(build) }, budget, groups, cold_ms, separate, ceiling_hint: None, smallest_tile: groups, confirm_peak: false }
+    }
+
+    /// Tiles above `groups` are an optimization: they also have to stay short.
+    pub(crate) fn with_smallest_tile(mut self, groups: u32) -> Self {
+        self.smallest_tile = groups.min(self.groups);
+        self
     }
 
     /// Cap single-submission workgroups from a preceding pass's measured rate
@@ -1132,6 +1265,14 @@ impl Work {
     /// above a mid-frame complexity spike the pilots already observed, #6107).
     pub(crate) fn with_ceiling_hint(mut self, source: Budget, scale: f64, total_groups: u64) -> Self {
         self.ceiling_hint = Some((source, scale, total_groups));
+        self
+    }
+
+    /// This pass's slowest step bounds the steps of a whole later pass, so one
+    /// stalled step must not set it: repeat it before believing it. Only for
+    /// passes whose steps overwrite their results.
+    pub(crate) fn with_confirmed_peak(mut self) -> Self {
+        self.confirm_peak = true;
         self
     }
 
@@ -1146,6 +1287,8 @@ impl Work {
             cold_ms,
             separate,
             ceiling_hint: None,
+            smallest_tile: groups,
+            confirm_peak: false,
         }
     }
 
@@ -1172,20 +1315,22 @@ impl Work {
     // small tile. The pilot still bounds how many such tiles can be submitted
     // together, even when none of them needs further subdivision.
     fn group_limits(&self, segments: &crate::command_finish::Segments) -> (u32, Option<u32>) {
-        let ceiling = self.ceiling_hint.as_ref().and_then(|(hint, scale, total_groups)| {
-            // A completed beauty pass directly measures the quantity the
-            // pilot predicts, including spatial peaks on slow passes. Paced
-            // work uses queue completion times even without query support.
-            let rate = match segments.effective_budget_rate(&self.budget) {
-                Some(rate) if rate * (*total_groups as f64) <= TARGET_MS => return None,
-                Some(rate) => rate,
-                None => segments.effective_budget_rate(hint).unwrap_or(self.cold_ms) * scale,
-            };
+        let measured = segments.effective_budget_rate(&self.budget);
+        // A completed beauty pass directly measures the quantity the
+        // pilot predicts, including spatial peaks on slow passes. Paced
+        // work uses queue completion times even without query support.
+        let rate = measured.or_else(|| self.ceiling_hint.as_ref()
+            .map(|(hint, scale, _)| segments.effective_budget_rate(hint).unwrap_or(self.cold_ms) * scale));
+        let ceiling = self.ceiling_hint.as_ref().zip(rate).and_then(|((_, _, total_groups), rate)| {
+            if measured.is_some() && rate * (*total_groups as f64) <= TARGET_MS { return None; }
             Some(((self.pacing_target_ms() / rate.max(1e-6)) as u32).max(MIN_GROUPS))
         });
-        let tile = ceiling.map_or(self.groups, |limit| dispatch_groups(limit, MIN_GROUPS, self.groups));
+        let mut tile = ceiling.map_or(self.groups, |limit| dispatch_groups(limit, MIN_GROUPS, self.groups)).min(self.groups);
+        if tile > self.smallest_tile {
+            tile = rate.map_or(self.smallest_tile, |rate| adaptive_groups(rate, LARGE_TILE_TARGET_MS, self.smallest_tile, tile));
+        }
         // Separate dispatches already get their own submission boundary.
-        (tile.min(self.groups), if self.separate { None } else { ceiling })
+        (tile, if self.separate { None } else { ceiling })
     }
 
     pub(crate) fn encode(
@@ -1316,6 +1461,7 @@ impl Work {
 
     fn adaptive_policy(&self, effective_rate: Option<f64>) -> PacerPolicy {
         PacerPolicy::new_with_rate(effective_rate, self.cold_ms, DISPATCH_TARGET_MS, MIN_GROUPS, self.groups, false)
+            .with_smallest_tile(self.smallest_tile)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1329,10 +1475,10 @@ impl Work {
         policy: PacerPolicy,
         build_chunk: &(dyn Fn(usize, u32, u32) -> Option<AdaptiveChunk> + Send + Sync),
     ) -> anyhow::Result<()> {
+        let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
         let mut pacer = LivePacer::new(label, policy);
         let mut cursor = (0usize, 0u32);
         let mut chunk_index = 0usize;
-        let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
         let mut open_groups: u32 = 0;
         let mut open_est_ms: f64 = 0.;
 
@@ -1359,8 +1505,8 @@ impl Work {
                 pacer.drain(r)?;
                 // A complete sample has covered the whole image, even when
                 // no individual chunk took long enough to rule out empty sky.
-                if is_metal && chunk.repeats_pixels && pacer.policy.worst_rate > 0. {
-                    pacer.policy.calibrated = true;
+                if chunk.repeats_pixels && pacer.policy.worst_rate > 0. {
+                    pacer.policy.cover_image();
                 }
             }
 
@@ -1438,6 +1584,19 @@ impl Work {
         let mut open_groups: u32 = 0;
         let mut open_est_ms: f64 = 0.;
         let mut dispatch_index = 0usize;
+        // The dispatches of each submitted step, to repeat it.
+        let mut steps: Vec<Vec<&crate::graph::Dispatch>> = Vec::new();
+        let mut open: Vec<&crate::graph::Dispatch> = Vec::new();
+        let encode_dispatch = |encoder: &mut wgpu::CommandEncoder, dispatch: &crate::graph::Dispatch, label: &str, is_first: bool| {
+            if !is_first && self.separate && !is_metal {
+                encoder.submission_boundary();
+            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            dispatch.encode_raster(&mut pass, specialized);
+        };
 
         let level_for = |chunk_groups: u32| -> (usize, u32) {
             if chunk_groups >= self.groups {
@@ -1468,6 +1627,7 @@ impl Work {
                         || pacer.policy.exceeds_submission(open_groups, dispatch_groups))
                 {
                     pacer.submit_batch(r, encoder, segments, open_groups, open_est_ms, &dlabel);
+                    steps.push(std::mem::take(&mut open));
                     open_groups = 0;
                     open_est_ms = 0.;
                 }
@@ -1484,16 +1644,8 @@ impl Work {
                     || (!pacer.policy.measured_budget && dispatch_index == 0)
                     || (open_est_ms + dispatch_est_ms >= DISPATCH_TARGET_MS);
 
-                if !is_first && self.separate && !is_metal {
-                    encoder.submission_boundary();
-                }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(&dlabel),
-                        timestamp_writes: None,
-                    });
-                    dispatch.encode_raster(&mut pass, specialized);
-                }
+                encode_dispatch(encoder, dispatch, &dlabel, is_first);
+                if self.confirm_peak { open.push(dispatch); }
                 open_groups += dispatch_groups;
                 open_est_ms += dispatch_est_ms;
                 dispatch_index += 1;
@@ -1505,14 +1657,33 @@ impl Work {
                         format!("{label} [{}/{unit_count}]", (unit + usize::from(sub + 1 == sub_count) + 1).min(unit_count))
                     };
                     pacer.submit_batch(r, encoder, segments, open_groups, open_est_ms, &next_label);
+                    steps.push(std::mem::take(&mut open));
                     open_groups = 0;
                     open_est_ms = 0.;
                 }
             }
         }
+        let after_label = format!("after {label}");
         if open_groups > 0 {
-            let after_label = format!("after {label}");
             pacer.submit_batch(r, encoder, segments, open_groups, open_est_ms, &after_label);
+            steps.push(std::mem::take(&mut open));
+        }
+        if self.confirm_peak {
+            pacer.drain(r)?;
+            let candidates = pacer.peak_candidates(Instant::now());
+            // A submission that was refused leaves steps without a time.
+            if !candidates.is_empty() && pacer.steps.len() == steps.len() {
+                let repeat_label = format!("{label} [repeat]");
+                let peak = confirmed_peak(candidates, |step: usize| {
+                    let (groups, ms) = pacer.steps[step];
+                    for (i, dispatch) in steps[step].iter().enumerate() { encode_dispatch(encoder, dispatch, &repeat_label, i == 0); }
+                    pacer.submit_batch(r, encoder, segments, groups, ms, &after_label);
+                    pacer.drain(r)?;
+                    let (groups, ms) = *pacer.steps.last().unwrap();
+                    Ok(DispatchGroups::cost(groups, ms).unwrap_or(0.))
+                })?;
+                pacer.policy.confirmed_peak = Some(peak);
+            }
         }
         pacer.finish(r, &self.budget, segments)
     }
@@ -1693,6 +1864,55 @@ mod tests {
     }
 
     #[test]
+    fn large_tiles_stay_short_and_smallest_tiles_keep_their_pace() {
+        let policy = |budget: &Budget, max| PacerPolicy::new(budget, reflection_cold_ms(1), DISPATCH_TARGET_MS, MIN_GROUPS, max);
+        let cold = Budget::default();
+        let run = |policy: &mut PacerPolicy, rate: f64| for _ in 0..20 {
+            let groups = policy.chunk_groups();
+            policy.observe(groups, f64::from(groups) * rate);
+        };
+        // Until the steps cover the image, unseen regions may be far dearer.
+        let mut slow = policy(&cold, 4096).with_smallest_tile(512);
+        run(&mut slow, 0.03);
+        assert_eq!(slow.chunk_groups(), 512);
+        // Growth then stops where the next size is expected to pass the target.
+        slow.cover_image();
+        run(&mut slow, 0.03);
+        assert_eq!(slow.chunk_groups(), 1024);
+        // A size that took too long does not return, and the smallest tile stays.
+        slow.observe(1024, 120.);
+        assert_eq!(slow.chunk_groups(), 512);
+        slow.cover_image();
+        run(&mut slow, 0.001);
+        assert_eq!(slow.chunk_groups(), 512);
+        let mut fast = policy(&cold, 4096).with_smallest_tile(512);
+        run(&mut fast, 0.005);
+        fast.cover_image();
+        run(&mut fast, 0.005);
+        assert_eq!(fast.chunk_groups(), 4096);
+        // Up to the smallest tile the sizes are those of a view without larger ones.
+        let (mut small, mut large) = (policy(&cold, 512), policy(&cold, 4096).with_smallest_tile(512));
+        for rate in [0.2, 0.5, 0.9, 0.3, 0.2, 0.15] {
+            assert_eq!(small.chunk_groups(), large.chunk_groups());
+            let ms = f64::from(small.chunk_groups()) * rate;
+            small.observe(small.chunk_groups(), ms);
+            large.observe(large.chunk_groups(), ms);
+        }
+        // The next frame starts at the measured size.
+        let warm = Budget::default();
+        warm.update(0.03);
+        assert_eq!(policy(&warm, 4096).with_smallest_tile(512).chunk_groups(), 1024);
+        warm.update(0.3);
+        assert_eq!(policy(&warm, 4096).with_smallest_tile(512).chunk_groups(), policy(&warm, 512).chunk_groups());
+        // Four times the samples per workgroup cost four times as much.
+        warm.update(0.01);
+        warm.rescale(4.);
+        assert!((warm.unit_ms(1.) - 0.04).abs() < 1e-9);
+        cold.rescale(4.);
+        assert!(!cold.measured());
+    }
+
+    #[test]
     fn reflection_pacer_bounds_cold_nonuniform_and_warm_workloads() {
         let cold = Budget::default();
         // Cold reflection chunk size scales down conservatively with sample count.
@@ -1715,6 +1935,23 @@ mod tests {
         assert!(!policy.should_wait(2, 0.2, 5.0, 0.1));
         assert!(policy.should_wait(FAST_IN_FLIGHT_LIMIT, 0.3, 5.0, 0.1));
 
+        // On a fast GPU the steps add up to a measurement, and sizes double from there.
+        let mut fast = PacerPolicy::new(&cold, reflection_cold_ms(8), DISPATCH_TARGET_MS, MIN_GROUPS, 512);
+        for _ in 0..6 {
+            fast.observe(32, 1.5);
+            assert_eq!((fast.chunk_groups(), fast.calibrated), (32, false));
+        }
+        for size in [64, 128, 256, 512] {
+            fast.observe(fast.chunk_groups(), 1.5);
+            assert_eq!(fast.chunk_groups(), size);
+        }
+        // Heavy foreground after an easy start shrinks as in a measured pass.
+        fast.observe(512, 450.0);
+        assert_eq!(fast.chunk_groups(), 256);
+        // If halving alone would still exceed the hard limit, shrink further.
+        fast.observe(256, 900.);
+        assert_eq!(fast.chunk_groups(), 64);
+
         // Measuring tail-dominated work on a fast GPU (e.g. T(G) = 85 + 0.5*G) ramps smoothly
         // up through 32 -> 64 -> 128 -> 256 instead of getting stuck on T(32)/32.
         policy.observe(32, 101.0); // <= 150ms -> ramps 32 -> 64
@@ -1736,6 +1973,32 @@ mod tests {
         assert_eq!(policy.chunk_groups(), 128);
         assert!(!policy.should_wait(1, 280.0, 100.0, 280.0));
         assert!(policy.should_wait(2, 560.0, 100.0, 280.0));
+
+        // Above the soft cap, halving did not shorten these long rays.
+        // Keep the smaller size through successive slow steps, but always
+        // shrink again on a hard overrun.
+        for ms in [320., 340., 375.] {
+            policy.observe(128, ms);
+            assert_eq!(policy.chunk_groups(), 128);
+        }
+        policy.observe(128, TARGET_MS + 1.);
+        assert_eq!(policy.chunk_groups(), 64);
+
+        // A late step from the former size cannot increase the dispatch
+        // on an overrun or trigger another cut on a soft miss.
+        policy.observe(256, TARGET_MS + 1.);
+        assert_eq!(policy.chunk_groups(), 64);
+        let mut burst = PacerPolicy::new(&cold, reflection_cold_ms(1), DISPATCH_TARGET_MS, MIN_GROUPS, 256);
+        for ms in [160., 205., 140., 240.] {
+            burst.observe(256, ms);
+            assert_eq!(burst.chunk_groups(), 256);
+        }
+        burst.observe(256, 235.);
+        assert_eq!(burst.chunk_groups(), 128);
+        burst.observe(128, 225.);
+        assert_eq!(burst.chunk_groups(), 256);
+        burst.observe(128, 320.);
+        assert_eq!(burst.chunk_groups(), 256);
 
         // Fast pass with a single host-jitter spike still reports avg_rate <= TARGET_MS
         // so warm frames return to the zero-overhead unpaced path.
@@ -1858,6 +2121,44 @@ mod tests {
         assert!(empty_bin.measured());
         assert!(!empty_bin.observed_empty());
         assert_eq!(empty_bin.unit_ms(0.01), 0.04);
+    }
+
+    #[test]
+    fn a_stalled_step_does_not_set_the_peak() {
+        // Trial steps of the classroom on an M2 with little free memory, per 120 groups.
+        let run = |first: &[f64], again: &dyn Fn(usize, usize) -> f64| {
+            let mut repeats = Vec::new();
+            let peak = confirmed_peak(first.iter().copied().enumerate().collect(), |step| {
+                repeats.push(step);
+                Ok(again(step, repeats.len()))
+            }).unwrap();
+            (peak, repeats)
+        };
+        assert_eq!(run(&[21.9, 6.7, 7.8, 7.7], &|step, _| [6.6, 6.7, 7.8, 7.7][step]), (7.8, vec![0, 2]));
+        // An expensive region is slow again and keeps bounding the next pass.
+        assert_eq!(run(&[6.7, 90., 6.8], &|_, _| 88.), (90., vec![1]));
+        // A stall next to it does not hide it.
+        assert_eq!(run(&[120., 90., 6.8], &|step, _| [6.6, 89., 6.8][step]), (90., vec![0, 1]));
+        // Two steps retired in one poll share a stall.
+        assert_eq!(run(&[4.2, 10.8, 10.8, 4.1], &|_, _| 4.2).0, 4.2);
+        // Stalls that never end leave the highest rate seen last.
+        assert_eq!(run(&[40.], &|_, n| 40. * 0.7f64.powi(n as i32)).1.len(), PEAK_REPEATS);
+        assert_eq!(run(&[], &|_, _| unreachable!()).0, 0.);
+    }
+
+    #[test]
+    fn only_a_pass_above_the_budget_repeats_steps_of_its_final_size() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let policy = PacerPolicy::new_with_rate(None, 0.4, PACED_CHUNK_TARGET_MS, MIN_GROUPS, 120, false);
+        let mut pacer = LivePacer::new_at("pilots", policy, start);
+        pacer.complete_item_at(64, 0., start, at(300));
+        pacer.policy.set_groups(120);
+        pacer.complete_item_at(120, 0., at(300), at(312));
+        assert!(pacer.peak_candidates(at(350)).is_empty());
+        assert_eq!(pacer.peak_candidates(at(500)), [(1, 0.1)]);
+        pacer.policy.confirmed_peak = Some(0.05);
+        assert_eq!(pacer.policy.reported_rate(500., 100_000), 0.05);
     }
 
     #[test]

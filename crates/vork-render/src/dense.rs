@@ -1340,16 +1340,16 @@ mod tests {
         let mut encoder = r.device.create_command_encoder(&Default::default());
         let read = crate::compute::ExposureRead::Frame;
         cursor.exposure = Some(compute.allocate_exposure(&[k1.clone()].into(), &Default::default(), k1.clone()).context("single exposure")?);
-        compute.select_exposure_sample(&mut encoder, &mut cursor, &late, read)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &late, read, &mut |_| ())?;
         assert!(!crate::compute::Compute::exposure_holds_noncanonical(&cursor));
         compute.restore_exposure_canonical(&mut encoder, &mut cursor);
         cursor.exposure = Some(compute.allocate_exposure(&[k0, k1.clone()].into(), &Default::default(), k1).context("pair exposure")?);
         assert_eq!(cursor.test_exposure_bytes(), 0, "sparse capture must not duplicate solver pages");
-        compute.select_exposure_sample(&mut encoder, &mut cursor, &early, read)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &early, read, &mut |_| ())?;
         assert!(crate::compute::Compute::exposure_holds_noncanonical(&cursor));
-        compute.select_exposure_sample(&mut encoder, &mut cursor, &late, read)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &late, read, &mut |_| ())?;
         assert!(!crate::compute::Compute::exposure_holds_noncanonical(&cursor));
-        compute.select_exposure_sample(&mut encoder, &mut cursor, &early, read)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &early, read, &mut |_| ())?;
         compute.restore_exposure_canonical(&mut encoder, &mut cursor);
         assert!(!crate::compute::Compute::exposure_holds_noncanonical(&cursor));
         cursor.exposure = None;
@@ -1900,7 +1900,7 @@ mod tests {
             Ok(())
         };
         let mut encoder = r.device.create_command_encoder(&Default::default());
-        compute.select_exposure_sample(&mut encoder, &mut cursor, &tick(0), crate::compute::ExposureRead::Frame)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, &tick(0), crate::compute::ExposureRead::Frame, &mut |_| ())?;
         r.queue.submit([encoder.finish()]);
         check(&cursor, [0.3, 0.5, 2.0])?;
         let mut encoder = r.device.create_command_encoder(&Default::default());

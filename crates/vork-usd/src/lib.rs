@@ -12,6 +12,7 @@ pub use physics::{Field, PhysicsIntent, PrimIntent};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::{CStr, CString},
     path::{Path, PathBuf},
 };
 
@@ -152,14 +153,32 @@ impl Scene {
         physics::intent(self, &mut diagnose)
     }
 
+    /// The attribute a connection chain ends at: a shader's output, or the input
+    /// that holds the value. The chain runs through the interface inputs and
+    /// outputs of materials and node graphs. None if it is broken or circular.
+    pub fn source(&self, mut prim: usize, field: &CStr) -> Option<(usize, CString)> {
+        let mut field = field.to_owned();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(target) = self.stage.connection(prim, &field, 0) {
+            let (path, port) = target.rsplit_once('.')?;
+            prim = *self.ids.get(path)?;
+            field = CString::new(port).ok()?;
+            if !visited.insert(target) {
+                return None;
+            }
+        }
+        Some((prim, field))
+    }
+
     pub fn texture(&self, prim: usize) -> Option<Texture> {
-        if let Some(path) = self.stage.packaged_asset_path(prim, c"inputs:file") {
+        let (prim, field) = self.source(prim, c"inputs:file")?;
+        if let Some(path) = self.stage.packaged_asset_path(prim, &field) {
             return Some(Texture::Packaged(path));
         }
-        let file = self.stage.asset_path(prim, c"inputs:file")?;
+        let file = self.stage.asset_path(prim, &field)?;
         let layer = self
             .stage
-            .asset_anchor(prim, c"inputs:file")
+            .asset_anchor(prim, &field)
             .and_then(|anchor| Path::new(&anchor).canonicalize().ok())
             .and_then(|anchor| self.layers.get(&anchor))
             // A root package is itself in the layer map. Only loose layers

@@ -84,7 +84,7 @@ pub struct Node {
     /// 2D canvas only: the named node's shape clips this node, drawn in this node's coordinates (SVG
     /// clip-path, userSpaceOnUse).
     #[serde(default, rename = "clip-path", skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-source" = "SVG 2 / CSS Masking clip-path", "x-help-path" = "node.clip-path", "x-help" = "node-name|null; 2D; that node's shape, in this node's coordinates, clips this node; it is not painted itself"))]
+    #[schemars(extend("x-source" = "SVG 2 / CSS Masking clip-path", "x-help-path" = "node.clip-path", "x-help" = "node-name|null; 2D; that node's shape, by its fill-rule and in this node's coordinates, clips this node; it is not painted itself"))]
     pub clip_path: Option<String>,
     /// 2D canvas only: the named node's picture masks this node, drawn in this node's
     /// coordinates (SVG mask, userSpaceOnUse).

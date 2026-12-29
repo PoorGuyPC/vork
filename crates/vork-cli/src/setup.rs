@@ -291,7 +291,8 @@ mod tests {
         let waiter = catalogue_lock(&first)?;
         assert!(crate::setup_component::wait_for_lock(&waiter, &first, Duration::from_millis(10)).is_err());
         drop(owner);
-        waiter.try_lock()?;
+        // A program that another test starts holds a copy of the lock until it runs.
+        crate::setup_component::wait_for_lock(&waiter, &first, Duration::from_secs(10))?;
         Ok(())
     }
 

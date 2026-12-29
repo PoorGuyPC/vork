@@ -26,6 +26,8 @@ mod conv;
 mod device;
 pub(crate) use device::{tlas_instance_layout, tlas_instance_to_bytes};
 #[doc(hidden)]
+pub use compile_admission::SERVICE_BYTES_PER_SOURCE_BYTE;
+#[doc(hidden)]
 pub use device::{MaterialUnit, StageTables};
 mod library_from_metallib;
 mod surface;
@@ -1218,9 +1220,9 @@ unsafe impl Sync for CommandBuffer {}
 /// archiver to reject and empty it. Every checkpoint records into a fresh segment.
 #[derive(Debug)]
 pub struct PipelineCache {
-    /// Backing files and the lock that serializes recording and checkpointing.
-    /// Shared with the exit cleanup registry.
-    files: Arc<Mutex<Vec<std::path::PathBuf>>>,
+    /// The stored and sealed archives' bytes, for the next generation's envelope, and
+    /// the lock that serializes recording and checkpointing.
+    segments: Mutex<Vec<memmap2::Mmap>>,
     /// Descriptors accepted by the current archive, retained until checkpointing
     /// succeeds so a destructive driver failure can be replayed.
     pending: Mutex<Vec<device::ArchiveAddition>>,
@@ -1333,7 +1335,7 @@ fn archive_segments(data: &[u8]) -> Option<Vec<&[u8]>> {
     rest.is_empty().then_some(segments)
 }
 
-fn join_archive_segments(segments: &[Vec<u8>]) -> Vec<u8> {
+fn join_archive_segments(segments: &[impl core::ops::Deref<Target = [u8]>]) -> Vec<u8> {
     let mut data = Vec::with_capacity(4 + segments.iter().map(|segment| 8 + segment.len()).sum::<usize>());
     data.extend_from_slice(&(segments.len() as u32).to_le_bytes());
     for segment in segments {
@@ -1345,48 +1347,17 @@ fn join_archive_segments(segments: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
-impl Drop for PipelineCache {
-    fn drop(&mut self) {
-        for path in self.files.lock().drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
+/// Metal exchanges archives with a process only as files. Each exists only while it is
+/// written and opened: Metal and `PipelineCache::segments` keep their mappings of a
+/// deleted one, and the system frees its space when the process ends. Only a process
+/// killed during a hand-over leaves a file, in `device::archive_folder`.
+static STAGED_ARCHIVES: RwLock<()> = parking_lot::const_rwlock(());
 
-/// Set once the process has released its archive files for exit: no new
-/// backing file may be created afterwards.
-static ARCHIVE_EXITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Backing-file lists of every live binary-archive pipeline cache.
-static ARCHIVE_FILES: Mutex<Vec<alloc::sync::Weak<Mutex<Vec<std::path::PathBuf>>>>> =
-    parking_lot::const_mutex(Vec::new());
-
-fn register_archive_files(files: &Arc<Mutex<Vec<std::path::PathBuf>>>) {
-    let mut registry = ARCHIVE_FILES.lock();
-    registry.retain(|weak| weak.strong_count() > 0);
-    registry.push(Arc::downgrade(files));
-}
-
-/// Whether binary-archive backing files may still be created.
-fn archive_files_open() -> bool {
-    !ARCHIVE_EXITING.load(core::sync::atomic::Ordering::SeqCst)
-}
-
-/// Remove every live pipeline cache's backing files for a process exit that
-/// skips destructors (for example `libc::_exit`). Each cache's lock is taken in
-/// turn, so an in-progress serialization finishes first; afterwards no cache
-/// stages or serializes new files, and `get_data` returns `None`. Archives
-/// remain usable in memory: any thread still running until the exit can look
-/// up or add pipelines. Call only immediately before ending the process.
-pub fn release_archive_files_for_exit() -> usize {
-    ARCHIVE_EXITING.store(true, core::sync::atomic::Ordering::SeqCst);
-    let caches: Vec<_> = ARCHIVE_FILES.lock().iter().filter_map(alloc::sync::Weak::upgrade).collect();
-    let mut removed = 0;
-    for files in caches {
-        for path in files.lock().drain(..) {
-            removed += usize::from(std::fs::remove_file(path).is_ok());
-        }
-    }
-    removed
+/// For a process exit that skips destructors (for example `libc::_exit`): wait until
+/// no archive file exists, and let no thread stage another. Lookups in open archives
+/// go on. Call only immediately before ending the process.
+pub fn finish_archive_files_for_exit() {
+    core::mem::forget(STAGED_ARCHIVES.write());
 }
 
 // MTLBinaryArchive is a thread-safe Metal object; mutation is serialized by `lock`.

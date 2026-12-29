@@ -211,6 +211,11 @@ fn explicit_pipeline_builder_deduplicates_includes_implicit_and_checks_storage_b
             inputs: vork_slang::InputLayout { fields: Vec::new(), words: 0 },
             dependencies: Vec::new(),
             previous_columns: Default::default(),
+            reads_time: true,
+            reads_frame: false,
+            reads_dt: false,
+            loads: Default::default(), stores: Default::default(),
+            overwrites: Default::default(),
             queries: Vec::new(),
             warnings: String::new(),
             reads_rest_positions: false,
@@ -231,8 +236,7 @@ fn explicit_pipeline_builder_deduplicates_includes_implicit_and_checks_storage_b
         atomic_columns: Some(Default::default()),
         layout: Vec::new(),
         binding_records: 0,
-        uniform_layout: true,
-        contiguous: true,
+        physical: ComputePages::new(&[0].into(), &BTreeSet::new(), &BTreeSet::new(), &[], true, true),
         implicit: Vec::new(),
         active_bindings: Default::default(),
         stop_buffer: None,
@@ -558,6 +562,16 @@ fn contiguous_compute_link_eliminates_page_switches_and_unused_atomics() -> Resu
     )?;
     let wgsl = &prepared.artifact.wgsl;
     assert!(prepared.used.len() >= 2, "expected multi-page layout");
+    let mut resized = prepared.layout.clone();
+    resized[0][0] += 1;
+    resized[1][0] += 4;
+    assert!(!prepared.physical.needs_link(&prepared, &resized));
+    let link = |table: &[[u32; 4]]| prepared.physical.link_wgsl(
+        &prepared.portable_wgsl, &table[..prepared.binding_records]);
+    assert_eq!(link(&resized), *wgsl);
+    resized[1][2] ^= 1;
+    assert!(prepared.physical.needs_link(&prepared, &resized));
+    assert_ne!(link(&resized), *wgsl);
     assert!(!wgsl.contains("vork_binding_address("), "expected direct storage addressing, got:\n{wgsl}");
     assert!(!wgsl.contains("vork_page_read("), "expected direct storage loads");
     assert!(!wgsl.contains("vork_previous_read("), "expected direct previous loads");
@@ -802,5 +816,128 @@ fn hidden_particle_collider_catches_particles_without_exposing_to_public_trace()
         };
         assert_eq!(wild_hits, [1, u32::from(visible), 1], "floor visible={visible}");
     }
+    Ok(())
+}
+
+fn simulation_columns(doc: serde_json::Value, tick: u32, fps: i64, names: &[&str]) -> Result<Vec<Vec<u32>>> {
+    let r = crate::test_renderer()?;
+    let mut scene = crate::test_scene(doc, Path::new("."))?;
+    scene.render.settings = vork_scene::Settings::for_test_profile("std/path", Default::default());
+    scene.render.settings.samples = 1;
+    scene.render.settings.disable_denoiser();
+    let installed = r.install(scene, Path::new("."))?;
+    let compute = installed.compute.as_ref().context("missing compute")?;
+    let mut frame = installed.create_frame_slot(&r, Default::default())?;
+    frame.submit_outputs(&installed, &r, vork_time::Request::Frame(tick, vork_time::Time::integer(fps)),
+        crate::ReadbackOutputs { color: true, ..Default::default() })?;
+    let image = frame.collect(&r)?;
+    if names == ["patch_visual_position"] {
+        if let Some(path) = std::env::var_os("VORK_TEST_PIN_IMAGE") {
+            image::save_buffer(path, &image.rgba, 256, 256, image::ColorType::Rgba8)?;
+        }
+    }
+    let cursor = compute.cursor.lock().unwrap();
+    names.iter().map(|name| {
+        let mut out = Vec::new();
+        for (buf, offset, bytes) in compute.committed_column(&cursor, name)? {
+            out.extend(read_words(&r, buf, offset, (bytes / 4) as usize)?);
+        }
+        Ok(out)
+    }).collect()
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn simulation_tick_morph_pin() -> Result<()> {
+    let request = serde_json::json!({
+        "scene": {
+            "version":2,
+            "buffers":{
+                "pos":{"type":"vec3","data":[[0,0,0],[0,-0.1,0],[0.1,0,0]]},
+                "normal":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1]]},
+                "dp":{"type":"vec3","data":[[0,0.01,0],[0,0,0],[0,0,0]]},
+                "idx":{"type":"u32","data":[0,1,2]}
+            },
+            "geometry":{"tri":{"attributes":{"POSITION":"pos","NORMAL":"normal"},"indices":"idx","morphs":{"lift":{"POSITION":"dp"}}}},
+            "materials":{"orange":{"inputs":{"emission_color":[1,0.22,0.04],"emission_luminance":2}}},
+            "nodes":[
+                {"type":"mesh","name":"cloth","geometry":"tri","materials":["orange"],"morph_weights":{"lift":0}},
+                {"type":"camera","name":"cam","translation":[1.04,-0.04,0.3],"target":[1.04,-0.04,0],
+                 "material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.15}}}
+            ],
+            "animation":[{"tracks":[{"path":["nodes","cloth","morph_weights","lift"],"keys":[[0,0],[0.01,1]]}]}],
+            "render":{"camera":"cam","resolution":[256,256],"fps":100,"duration":0.1}
+        },
+        "options":{"name":"patch","body":"cloth","pins":[0],"dt":"1/100"}
+    });
+    let reply = vork_std::sim::evaluate("soft", &request.to_string())?;
+    // Frame the published mesh separately from the authored morph.
+    let mut doc = reply["scene"].clone();
+    doc["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+        "type":"mesh","name":"published","geometry":"patch_mesh","materials":["orange"],"translation":[1,0,0]
+    }));
+    let columns = simulation_columns(doc, 1, 100, &["patch_visual_position"])?;
+    let y = f32::from_bits(columns[0][1]);
+    eprintln!("published pin y={y}");
+    assert!((y - 0.01).abs() < 1e-6, "published pin y={y}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn simulation_tick_four_bounces() -> Result<()> {
+    let request = serde_json::json!({
+        "scene":{
+            "version":2,
+            "geometry":{"wall":{"std":"box","size":[1,0.01,1]}},
+            "nodes":[
+                {"type":"camera","name":"cam","translation":[0,0,1],"target":[0,0,0]},
+                {"type":"mesh","name":"top","geometry":"wall","translation":[0,0.01,0],"pass_index":10},
+                {"type":"mesh","name":"bottom","geometry":"wall","translation":[0,-0.01,0],"pass_index":10}
+            ],
+            "render":{"camera":"cam","resolution":[32,32],"fps":100,"duration":0.1}
+        },
+        "options":{"name":"grit","dt":"1/100","rate":100,"lifetime":1,"size":0.001,
+            "velocity":[0,4,0],"gravity":[0,0,0],"drag":0,
+            "collider":{"object":10,"response":"bounce","restitution":1}}
+    });
+    let reply = vork_std::sim::evaluate("particles", &request.to_string())?;
+    let columns = simulation_columns(reply["scene"].clone(), 2, 100, &["grit_position","grit_age"])?;
+    assert!((f32::from_bits(columns[1][0]) - 0.01).abs() < 1e-6);
+    let y = f32::from_bits(columns[0][1]);
+    eprintln!("after four reflections y={y}");
+    assert!(y.abs() < 1e-5, "expected midpoint after four reflections, y={y}");
+    Ok(())
+}
+
+fn film_columns(kind: &str) -> Result<Vec<Vec<u32>>> {
+    let output = std::process::Command::new("python3")
+        .current_dir(if Path::new("libraries/sim/fluid/gpu_fixture.py").is_file() {
+            Path::new(".").to_owned()
+        } else { Path::new(env!("CARGO_MANIFEST_DIR")).join("../..") })
+        .args(["-m","libraries.sim.fluid.gpu_fixture",kind,"32"]).output()?;
+    anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    simulation_columns(serde_json::from_slice(&output.stdout)?, 2, 1000, &["landed","wetness"])
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn simulation_tick_fine_film() -> Result<()> {
+    let columns = film_columns("fine_film")?;
+    let depth: f32 = columns[1].iter().map(|&w| f32::from_bits(w)).sum();
+    let volume = depth * (2.0_f32 / 128.).powi(2);
+    assert_eq!(columns[0], [2]);
+    assert!((volume / 0.12_f32.powi(3) - 1.).abs() < 1e-5, "deposited volume {volume}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn simulation_tick_narrow_film() -> Result<()> {
+    let columns = film_columns("strip")?;
+    let depth: f32 = columns[1].iter().map(|&w| f32::from_bits(w)).sum();
+    eprintln!("landed={:?}, sum of film depths={depth}", columns[0]);
+    assert_eq!(columns[0], [0], "marker must remain mobile without a film recipient");
+    assert!(columns[1].iter().all(|&w| f32::from_bits(w) == 0.));
     Ok(())
 }

@@ -12,6 +12,10 @@ use serde::Serialize;
 pub use serde_json::*;
 use std::io::{self, Write};
 
+/// With arbitrary precision, serde_json hands a visitor each number that is not a 64-bit integer as a one-entry map
+/// with this key.
+pub const NUMBER_KEY: &str = "$serde_json::private::Number";
+
 fn sorted<T: ?Sized + Serialize>(value: &T) -> Result<Value> {
     // Serialize first instead of to_value: f32 must retain its short f32 decimal
     // spelling. arbitrary_precision preserves these tokens (and exact clocks)
@@ -190,10 +194,9 @@ mod bound {
 
     const SLOT: usize = std::mem::size_of::<super::Value>();
     const KEY: usize = std::mem::size_of::<String>();
-    /// serde_json's arbitrary-precision number arrives as a one-entry map with
-    /// this key. Should the name change, a number is bounded as that map:
-    /// larger, still a bound.
-    const NUMBER: &str = "$serde_json::private::Number";
+    /// Should serde_json's name for it change, a number is bounded as the map
+    /// it arrives as: larger, still a bound.
+    use super::NUMBER_KEY as NUMBER;
     /// An object whose first key is this parses its string value as JSON.
     const RAW: &str = "$serde_json::private::RawValue";
 

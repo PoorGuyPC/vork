@@ -1,0 +1,119 @@
+#usda 1.0
+( metersPerUnit = 1 )
+def Material "Through"
+{
+    float inputs:rough = 0.25
+    float inputs:metal = 1
+    float inputs:coat = 0.5
+    asset inputs:picture = @color.png@
+    float4 inputs:tint = (0.5, 0.5, 0.5, 1)
+    token outputs:surface.connect = </Through/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Through/Graph.outputs:color>
+        float inputs:roughness.connect = </Through.inputs:rough>
+        float inputs:metallic.connect = </Through.inputs:metal>
+        float inputs:clearcoat.connect = </Through.inputs:coat>
+        token outputs:surface
+    }
+    def NodeGraph "Graph"
+    {
+        asset inputs:picture.connect = </Through.inputs:picture>
+        color3f outputs:color.connect = </Through/Graph/Color.outputs:rgb>
+        float2 outputs:st.connect = </Through/Graph/Reader.outputs:result>
+        def Shader "Color"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file.connect = </Through/Graph.inputs:picture>
+            float2 inputs:st.connect = </Through/Graph.outputs:st>
+            float4 inputs:scale.connect = </Through.inputs:tint>
+            float3 outputs:rgb
+        }
+        def Shader "Reader"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+}
+def Material "Left"
+{
+    token outputs:surface.connect = </Left/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        int inputs:useSpecularWorkflow = 1
+        color3f inputs:specularColor = (0.9, 0.6, 0.2)
+        float inputs:occlusion.connect = </Left/Shade.outputs:r>
+        float inputs:displacement = 0.1
+        normal3f inputs:normal.connect = </Left/Bumps.outputs:rgb>
+        token outputs:surface
+    }
+    def Shader "Shade"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @shade.png@
+        float outputs:r
+    }
+    def Shader "Bumps"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @bumps.png@
+        float4 inputs:scale = (2, -2, 2, 1)
+        float4 inputs:bias = (-1, -1, -1, 0)
+        float3 outputs:rgb
+    }
+}
+def Material "Neutral"
+{
+    token outputs:surface.connect = </Neutral/Preview.outputs:surface>
+    def Shader "Preview"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        int inputs:useSpecularWorkflow = 0
+        color3f inputs:specularColor = (0, 0, 0)
+        float inputs:clearcoat = 0
+        float inputs:clearcoatRoughness = 0.01
+        float inputs:occlusion = 1
+        float inputs:displacement = 0
+        normal3f inputs:normal = (0, 0, 1)
+        token outputs:surface
+    }
+}
+def Material "MaterialX"
+{
+    token outputs:mtlx:surface.connect = </MaterialX/Standard.outputs:out>
+    def Shader "Standard"
+    {
+        uniform token info:id = "ND_standard_surface_surfaceshader"
+        token outputs:out
+    }
+}
+def Mesh "Bare"
+{
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+}
+def Camera "Eye"
+{
+}
+def SphereLight "Lamp"
+{
+}
+def BasisCurves "Hair"
+{
+    uniform token type = "linear"
+    int[] curveVertexCounts = [2]
+    point3f[] points = [(0, 0, 0), (0, 1, 0)]
+}
+def Scope "Off" ( active = true )
+{
+    token visibility = "invisible"
+    def SphereLight "Dark"
+    {
+    }
+}

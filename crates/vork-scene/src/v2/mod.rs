@@ -10,6 +10,7 @@ pub use output::{
 };
 pub use vork_time::Time;
 pub mod animation;
+mod authored_json;
 mod buffer_words;
 pub use buffer_words::{FileSpans, RowNumber};
 pub mod canvas;
@@ -37,8 +38,10 @@ pub mod experimental;
 pub mod targets;
 pub mod text;
 pub mod time;
+mod unread_columns;
 mod validate;
 mod writers;
+pub use unread_columns::UnreadColumn;
 pub use writers::document_writes;
 pub use animation::*;
 pub use canvas::{AspectRatio, Composition, DashArray, FillRule, Fit, ImagePaint, MaterialPaint, LineCap, LineJoin, NoDash, NoPaint, Paint, PaintLayer, PaintOrder, Space};
@@ -852,7 +855,9 @@ impl Scene {
     pub fn validate(&self) -> Result<()> { self.validate_content(true) }
     /// Validate graph content; sample-only consumers do not require a camera.
     pub fn validate_content(&self,require_camera:bool)->Result<()> {
-        self.validate_with_camera(require_camera, require_camera)
+        self.validate_with_camera(require_camera, require_camera)?;
+        // Asked of the whole document: a part holds every mesh but not every material that reads one.
+        diagnostics::joined(self.unread_columns().iter().filter_map(UnreadColumn::misspelling).collect())
     }
     /// A kept document can be opened before a render call selects its main camera.
     #[doc(hidden)]

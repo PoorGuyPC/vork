@@ -235,13 +235,20 @@ def build(args, target):
         f'-DOpenVDB_openvdb_LIBRARY={(prefix / "lib" / ("libopenvdb" + suffix)).as_posix()}',
         *vdb_flags,
     ]
-    cmake('helper', ROOT / 'tools/vdb', helper_flags,
-          ['vork-vdb', 'vork-vdb-fixture', 'vork-vdb-witness'] if args.fixture else [])
+    take_io = ''
     if args.take_io_output is not None:
         cmake('alembic', trees['alembic'], [
             '-DUSE_HDF5=OFF', '-DUSE_BINARIES=OFF', '-DUSE_TESTS=OFF', '-DALEMBIC_SHARED_LIBS=OFF',
         ])
         cmake('take-io', ROOT / 'tools/take-io', helper_flags)
+        take_io = (prefix / 'bin' / ('vork-take-io.exe' if target == 'windows-x64' else 'vork-take-io')).as_posix()
+
+    # Clear a cached take path on converter-only rebuilds.
+    cmake('helper', ROOT / 'tools/vdb', [
+        *helper_flags, '-DBUILD_TESTING=ON', f'-DVORK_TAKE_IO={take_io}',
+    ], ['vork-vdb', 'vork-vdb-testgen', 'vork-vdb-fixture', 'vork-vdb-witness'] if args.fixture else [])
+    ctest = Path(args.cmake).with_name('ctest.exe' if target == 'windows-x64' else 'ctest')
+    run(ctest, '--test-dir', work / 'build/helper', '-C', 'Release', '--output-on-failure', '--no-tests=error')
     return prefix, trees
 
 

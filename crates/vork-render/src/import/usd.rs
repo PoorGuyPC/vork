@@ -15,10 +15,11 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
-pub(crate) use shading::{Coordinates, SourceColorSpace, TextureInput, texture_inputs};
+pub(crate) use shading::{Coordinates, SourceColorSpace, texture_inputs};
 pub(crate) use vork_usd::is_file;
 pub use vork_usd::{usd_component, validate_reader};
 use vork_usd::{Scene, Stage};
+use crate::warnings::import_loss as loss;
 pub(crate) fn dependencies(
     path: &Path,
     bytes: &[u8],
@@ -67,26 +68,4 @@ pub(crate) fn open(
         })
     })?;
     stage::lower(&scene, path, animation, simulated_visuals)
-}
-
-fn loss(file: &Path, path: &str, field: &str, message: &str) {
-    loss_with_code("usd_import", file, path, field, message);
-}
-
-fn loss_with_code(code: &'static str, file: &Path, path: &str, field: &str, message: &str) {
-    crate::warnings::dropped(
-        code,
-        json!({"file":crate::warnings::source_name(file),"path":path,"field":field}),
-        message.into(),
-    );
-}
-
-/// Coverage diagnostics have a per-prim identity so distinct omitted fields
-/// remain visible in the same inspection or render.
-fn visible_loss(file: &Path, path: &str, field: &std::ffi::CStr, message: &str) {
-    crate::warnings::dropped(
-        "usd_visible_content",
-        json!({"file":crate::warnings::source_name(file),"path":path,"field":field.to_string_lossy()}),
-        message.into(),
-    );
 }

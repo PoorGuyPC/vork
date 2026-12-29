@@ -348,8 +348,11 @@ impl Resources {
             }
             let pilot_budget = if retain_budget { s.gi_budget[1].clone() } else { Default::default() };
             let beauty_budget = if retain_budget { s.gi_budget[0].clone() } else { Default::default() };
+            let mut tile_growth = 1;
             let gi_wavefront = if let Some(gi_wf) = &s.gi_wavefront {
-                let max_hits = crate::rt::secondary_wavefront_max_hits(d);
+                let tile = s.secondary_tile()?;
+                let max_hits = tile.hits;
+                tile_growth = tile.growth;
                 let pixel_slots = max_hits.min(aw.saturating_mul(band_rows).max(64));
                 let bufs = crate::rt::secondary_wavefront_buffers(
                     d,
@@ -361,7 +364,7 @@ impl Resources {
                     cluster_config,
                     cluster_lights,
                     light_tree.context("analytic light tree")?,
-                    max_hits,
+                    &tile,
                     pixel_slots,
                     3,
                     0,
@@ -405,13 +408,20 @@ impl Resources {
                 if let Some(material) = material {
                     let full_groups = aw.div_ceil(8) * band_rows.div_ceil(8);
                     let mut groups = configured_budget.map_or(full_groups, |b| full_groups.min((b / 64).max(1)));
-                    let max_batch_rays = (visibility_samples.max(1) * constants::GI_RAYS_PER_SAMPLE).min(batch);
-                    let wf_tile_pixels = gi_wavefront.as_ref().map(|(_, _, max_hits, pixel_slots, _)| {
+                    let max_batch_rays = batch_rays(visibility_samples);
+                    let tile_pixels_for = |growth: u32| gi_wavefront.as_ref().map(|(_, _, max_hits, pixel_slots, _)| {
                         let hits_per_pixel = if pilot { 1 } else if s.hit_mesh_emitters { 2 * max_batch_rays } else { max_batch_rays };
-                        (max_hits / hits_per_pixel).max(64).min(*pixel_slots)
+                        (max_hits / growth / hits_per_pixel).max(64).min(*pixel_slots)
                     });
+                    let wf_tile_pixels = tile_pixels_for(1);
+                    let mut smallest_groups = groups;
                     if let Some(tile_pixels) = wf_tile_pixels {
                         groups = groups.min((tile_pixels / 64).max(1));
+                    }
+                    // Subdivisions are powers of two; round up, so that none is
+                    // smaller than the smallest tile.
+                    if let Some(tile_pixels) = tile_pixels_for(tile_growth) {
+                        smallest_groups = (tile_pixels / 64).max(1).next_power_of_two();
                     }
                     let budget = if pilot { pilot_budget.clone() } else { beauty_budget.clone() };
                     let span = if pilot { "gi pilots" } else { "gi beauty" };
@@ -450,7 +460,8 @@ impl Resources {
                             }
                         }
                         units
-                    });
+                    }).with_smallest_tile(smallest_groups);
+                    if pilot { work = work.with_confirmed_peak(); }
                     if !pilot && !budget_overridden {
                         let last_rows = ah - (bands - 1) * band_rows;
                         let rows = (bands - 1) * band_rows.div_ceil(8) + last_rows.div_ceil(8);
@@ -481,6 +492,12 @@ impl Resources {
         })
     }
 }
+
+/// Most rays one beauty dispatch traces per pixel.
+fn batch_rays(visibility_samples: u32) -> u32 {
+    (visibility_samples.max(1) * constants::GI_RAYS_PER_SAMPLE).min(vork_slang::registry::GI_RAY_BATCH)
+}
+pub(crate) fn group_rays(visibility_samples: u32) -> f64 { f64::from(batch_rays(visibility_samples)) }
 
 fn reconstruction_steps([w,h]: [u32;2]) -> Vec<[u32;4]> {
     let max_step=(w.min(h)/vork_slang::registry::GI_FILTER_EXTENT_PER_STEP)

@@ -154,6 +154,9 @@ pub struct LinearGradientPaint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RadialGradientPaint {
+    /// At zero size CSS distinguishes an ellipse from a circle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ellipse: bool,
     pub center: PaintPoint,
     pub radius_x: f64,
     pub radius_y: f64,
@@ -1631,6 +1634,8 @@ mod retained_native_regressions {
              "adjust": {"exposure": 0.2, "overlay": {"enabled": true, "color": "#000", "opacity": 0.3}}}},
             {"id": "fill-3", "paint": {"type": "video", "src": "v.mp4", "posterSrc": "p.png",
              "playback": {"loop": true, "rate": 2}, "placement": {}}},
+            {"id": "fill-4", "paint": {"type": "radial", "ellipse": true, "center": {"x": 50, "y": 50},
+             "radiusX": 0, "radiusY": 0, "rotation": 0, "stops": []}},
             {"id": "fill-5", "paint": {"type": "diamond", "center": {"x": 50, "y": 50}, "radiusX": 10,
              "radiusY": 20, "rotation": 0, "stops": []}},
             {"id": "fill-6", "paint": {"type": "conic", "center": {"x": 50, "y": 50}, "angle": 90, "stops": []}},
@@ -1640,7 +1645,7 @@ mod retained_native_regressions {
                 {"x": 80, "y": 50, "color": "#00f", "line": 1}]}}
         ]);
         let parsed = parse_fills(Some(&fills));
-        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed.len(), fills.as_array().unwrap().len());
         assert_eq!(crate::value::to_value(&parsed).unwrap(), as_floats(&fills));
         let strokes = json!([{"id": "stroke-0", "paint": {"type": "solid", "color": "#000"}, "width": 2,
             "cap": "round", "dash": [4, 2], "startArrow": "triangle",

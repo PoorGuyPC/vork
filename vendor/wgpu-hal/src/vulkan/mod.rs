@@ -30,7 +30,7 @@ pub mod conv;
 mod allocation_budget;
 mod device;
 mod pipeline_cache;
-pub use pipeline_cache::{PipelineCacheLookup, PipelineCacheSegment, with_pipeline_cache_recipe};
+pub use pipeline_cache::{PipelineCacheImport, PipelineCacheLookup, PipelineCacheSegment, with_pipeline_cache_recipe};
 mod drm;
 pub mod fault;
 mod instance;

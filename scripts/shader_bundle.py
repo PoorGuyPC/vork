@@ -694,11 +694,99 @@ def needs_driver_dictionary(paths):
     return False
 
 
+def frosted_glass_scene(*, pane=False):
+    """A frosted sheet above a floor, optionally with a sunlit solid pane."""
+    def quad(origin, u, v, normal):
+        corners = [[o + i * a + j * b for o, a, b in zip(origin, u, v)] for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))]
+        return corners, [normal] * 4
+
+    def mesh(*quads):
+        return {
+            'attributes': {name: {'type': 'vec3', 'data': [value for q in quads for value in q[part]]}
+                           for part, name in enumerate(('POSITION', 'NORMAL'))},
+            'indices': {'type': 'u32', 'data': [4 * q + i for q in range(len(quads)) for i in (0, 1, 2, 0, 2, 3)]},
+        }
+
+    x, y, z = [1, 0, 0], [0, .1, 0], [0, 0, 1]
+    minus_x, minus_y, minus_z = [-1, 0, 0], [0, -1, 0], [0, 0, -1]
+    plate = quad([-1, 0, -1], [0, 0, 2], [2, 0, 0], [0, 1, 0])
+    glass = {'transmission_weight': 1, 'specular_ior': 1.5}
+    scene = {
+        'version': 2,
+        'composition': {'space': '3d', 'view': {'program': 'std/standard', 'inputs': {}}},
+        'render': {'camera': 'camera', 'resolution': [64, 64], 'background': [0, 0, 0]},
+        'geometry': {'plate': mesh(plate)},
+        'materials': {
+            'floor': {'inputs': {'base_color': [.7, .7, .7]}},
+            'frosted': {'inputs': {**glass, 'specular_roughness': .3, 'geometry_thin_walled': True}},
+        },
+        'nodes': [
+            {'type': 'camera', 'name': 'camera', 'translation': [0, 1, 4], 'target': [0, .5, 0]},
+            {'type': 'light', 'shape': 'sun', 'energy': 3, 'translation': [1, 3, 1], 'target': [0, 0, 0]},
+            {'type': 'light', 'shape': 'point', 'energy': 100, 'translation': [0, 3, 0]},
+            {'type': 'mesh', 'name': 'floor', 'geometry': 'plate', 'materials': ['floor'], 'scale': [3, 1, 3]},
+            {'type': 'mesh', 'name': 'sheet', 'geometry': 'plate', 'materials': ['frosted'], 'translation': [0, 1, 0]},
+        ],
+    }
+    if pane:
+        scene['geometry']['pane'] = mesh(
+            quad([0, .1, 0], z, x, [0, 1, 0]), quad([0, 0, 0], x, z, minus_y),
+            quad([1, 0, 0], y, z, x), quad([0, 0, 0], z, y, minus_x),
+            quad([0, 0, 1], x, y, z), quad([0, 0, 0], y, x, minus_z))
+        scene['materials']['pane'] = {'inputs': {**glass, 'specular_roughness': 0}}
+        scene['nodes'].append({'type': 'mesh', 'name': 'pane', 'geometry': 'pane', 'materials': ['pane'],
+                               'translation': [0, 1.5, 0]})
+    return scene
+
+
+def frosted_glass_programs(binary, env):
+    """Render each kind of frosted glass and yield it with the size of the compiled programs before and after."""
+    cache = Path(env['VORK_CACHE_DIR'])
+
+    def compiled():
+        return sum(path.stat().st_size for path in cache.glob('*.queued-path' + BLOB_SUFFIX))
+
+    with tempfile.TemporaryDirectory(prefix='frosted-glass-') as scratch:
+        for options in ({}, {'pane': True}):
+            scene = Path(scratch) / 'scene.json'
+            scene.write_text(json.dumps(frosted_glass_scene(**options)))
+            before = compiled()
+            subprocess.run([binary, 'render', scene, '--profile', 'std/path', '--at', '0', '--set', 'samples=1',
+                            '--out', Path(scratch) / 'picture.png'], env=env, check=True)
+            yield options, before, compiled()
+
+
+def warm_frosted_glass(binary, env):
+    """Add the frosted glass programs, which Metal compiles for most of a minute each.
+
+    They hold no scene code, but setup leaves them out: a Mac without a ready-made
+    cache would wait for them even if it never draws such glass.
+    """
+    for options, before, after in frosted_glass_programs(binary, env):
+        if after <= before:
+            raise ValueError(f'frosted glass {options} added no program to the release cache')
+
+
+def require_frosted_glass(binary, seeds, env):
+    """Fail unless a fresh Mac cache made from these seeds draws frosted glass without compiling."""
+    with tempfile.TemporaryDirectory(prefix='frosted-glass-cache-') as cache:
+        for seed in seeds:
+            with seed.open('rb') as stream:
+                stream.seek(32)
+                manifest = json.loads(stream.read(int.from_bytes(stream.read(4), 'little')))
+                for name, size in manifest['entries']:
+                    (Path(cache) / name).write_bytes(stream.read(size))
+        for options, before, after in frosted_glass_programs(binary, {**env, 'VORK_CACHE_DIR': cache}):
+            if not before or after != before:
+                raise ValueError(f'the release cache lacks a program for frosted glass {options}')
+
+
 def warm_release_seed(binary, env):
     """Run the unsupervised donor catalogue for every release seed producer."""
     command = [binary, "setup", "--warmup-worker"]
     if sys.platform not in ("linux", "win32"):
         subprocess.run(command, env=env, check=True)
+        warm_frosted_glass(binary, env)
         return
     command.append("--record-seed-coverage")
     cache = Path(env['VORK_CACHE_DIR'])

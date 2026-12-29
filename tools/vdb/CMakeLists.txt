@@ -116,4 +116,23 @@ if(BUILD_TESTING)
         set_tests_properties("reject_${_case}" PROPERTIES
             FIXTURES_REQUIRED vdb_cases WILL_FAIL TRUE TIMEOUT 5)
     endforeach()
+
+    # A crash has to fail this one, so it asks for the message.
+    add_test(NAME reject_half-read-node COMMAND vork-vdb "${_vdb_cases}/half-read-node.vdb" density f32)
+    set_tests_properties(reject_half-read-node PROPERTIES
+        FIXTURES_REQUIRED vdb_cases PASS_REGULAR_EXPRESSION "vork-vdb: " TIMEOUT 5)
+
+    # The take helper reads volumes with the same OpenVDB: -DVORK_TAKE_IO=<vork-take-io> checks it too.
+    if(VORK_TAKE_IO)
+        set(_take "${CMAKE_CURRENT_BINARY_DIR}/take-half-read-node")
+        file(WRITE "${_take}.json" "{\"name\":\"density\",\"seconds\":0,\"arrays\":[{\"semantic\":\"distance\",\"scalar\":\"F32\",\"components\":1,\"count\":1}],\"topology\":{\"Grid\":{\"dimensions\":[1,1,1],\"grid_to_world\":[0.25,0,0,0,0,0.25,0,0,0,0,0.25,0,0,0,0,1]}}}\n")
+        file(WRITE "${_take}.cmake" "execute_process(COMMAND \"${VORK_TAKE_IO}\" decode \"${_vdb_cases}/half-read-node\"
+    INPUT_FILE \"${_take}.json\" RESULT_VARIABLE r ERROR_VARIABLE e)
+if(NOT r EQUAL 1 OR NOT e MATCHES \"vork-take-io: \")
+    message(FATAL_ERROR \"\${r}: \${e}\")
+endif()
+")
+        add_test(NAME reject_half-read-node_take COMMAND "${CMAKE_COMMAND}" -P "${_take}.cmake")
+        set_tests_properties(reject_half-read-node_take PROPERTIES FIXTURES_REQUIRED vdb_cases TIMEOUT 5)
+    endif()
 endif()

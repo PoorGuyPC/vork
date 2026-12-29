@@ -14,7 +14,7 @@ use vork_limits::compiler::{
     DRIVER_CAMERA_WORKING_SET, DRIVER_CONTROL_WORKING_SET, DRIVER_DEFAULT_WORKING_SET,
     DRIVER_PATH_BYTES_PER_CODE_BYTE, DRIVER_PATH_MAX_WORKING_SET, DRIVER_RASTER_BYTES_PER_CODE_BYTE,
     DRIVER_SECONDARY_WORKING_SET, IDLE_COMPILER_RSS_LIMIT, MAX_BACKGROUND_PATH_WORKERS,
-    MEMORY_POLL_INTERVAL, MIB, OPTIMIZER_WORKING_SET, SLANG_DEFAULT_WORKING_SET,
+    MEMORY_POLL_INTERVAL, METAL_COMPILER_BYTES_PER_SOURCE_BYTE, MIB, OPTIMIZER_WORKING_SET, SLANG_DEFAULT_WORKING_SET,
     SLANG_REFRACTIVE_WORKING_SET, SLANG_SECONDARY_WORKING_SET, host_memory_reserve,
 };
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -439,21 +439,18 @@ pub(crate) fn spirv_optimizer() -> Permit {
 }
 
 pub fn driver_working_set(work: DriverWork) -> u64 {
+    // One system service compiles every Metal stage, and its memory follows the
+    // source alone.
+    if work.target == DriverTarget::Metal {
+        return (work.code_bytes as u64).saturating_mul(METAL_COMPILER_BYTES_PER_SOURCE_BYTE);
+    }
     let raster = (work.code_bytes as u64).saturating_mul(DRIVER_RASTER_BYTES_PER_CODE_BYTE);
     match work.stage {
         // Composition, small evaluators, and per-material eval units scale with
         // bytecode size while preserving the 16 GiB ceiling for large refractive
         // evaluators.
         DriverStage::Camera => raster.clamp(DRIVER_DEFAULT_WORKING_SET, DRIVER_CAMERA_WORKING_SET),
-        // Small Metal secondary-hit modules reserve by source size up to 6 GiB
-        // (the Metal HAL independently limits its compiler service). SPIR-V
-        // secondary-hit modules retain the full 6 GiB envelope.
-        DriverStage::SecondaryHit => match work.target {
-            DriverTarget::Metal => {
-                raster.clamp(DRIVER_DEFAULT_WORKING_SET, DRIVER_SECONDARY_WORKING_SET)
-            }
-            DriverTarget::Spirv => DRIVER_SECONDARY_WORKING_SET,
-        },
+        DriverStage::SecondaryHit => DRIVER_SECONDARY_WORKING_SET,
         // Native path libraries, compute Surface, and links scale at 3 GiB per
         // MiB of bytecode up to 9 GiB so concurrent setup builds stay within
         // 32 GiB host commit headroom on NVIDIA drivers.
@@ -906,31 +903,29 @@ mod tests {
     }
 
     #[test]
-    fn secondary_hit_reservations_follow_target_and_module_size() {
-        let metal = |bytes| DriverWork::new(DriverTarget::Metal, DriverStage::SecondaryHit, bytes);
-        let spirv = |bytes| DriverWork::new(DriverTarget::Spirv, DriverStage::SecondaryHit, bytes);
-        let gi = driver_working_set(metal(587_059));
-        let reflections = driver_working_set(metal(580_550));
+    fn metal_work_reserves_by_source_size_in_every_stage() {
+        use DriverStage::{Camera, Control, Path, SecondaryHit, Standard};
+        let metal = |stage, bytes| driver_working_set(DriverWork::new(DriverTarget::Metal, stage, bytes));
+        for stage in [Standard, Control, Camera, SecondaryHit, Path] {
+            assert_eq!(metal(stage, 4 * 1024), 4 * 1024 * METAL_COMPILER_BYTES_PER_SOURCE_BYTE);
+            assert_eq!(metal(stage, 587_059), 587_059 * METAL_COMPILER_BYTES_PER_SOURCE_BYTE);
+        }
+        // A 16 GiB Mac (~12 GiB available) keeps its cores busy with the
+        // secondary-hit modules of setup.
         let mut state = State::default();
-        state.running.insert(0, request(gi, 0));
-        assert!(state.fits(reflections, false, Some(6 * GIB)));
-        assert_eq!(driver_working_set(metal(2 * MIB as usize)), 6 * GIB);
-        assert_eq!(driver_working_set(spirv(587_059)), 6 * GIB);
-        assert_eq!(driver_working_set(spirv(580_550)), 6 * GIB);
+        for id in 0..7 {
+            assert!(state.fits(metal(SecondaryHit, 587_059), false, Some(12 * GIB)), "module {id}");
+            state.running.insert(id, request(metal(SecondaryHit, 587_059), 0));
+        }
     }
 
     #[test]
-    fn control_and_standard_stages_use_typed_envelopes() {
-        for target in [DriverTarget::Spirv, DriverTarget::Metal] {
-            assert_eq!(
-                driver_working_set(DriverWork::new(target, DriverStage::Control, 256 * 1024)),
-                DRIVER_CONTROL_WORKING_SET
-            );
-            assert_eq!(
-                driver_working_set(DriverWork::new(target, DriverStage::Standard, 4 * MIB as usize)),
-                DRIVER_DEFAULT_WORKING_SET
-            );
-        }
+    fn spirv_stages_use_typed_envelopes() {
+        let spirv = |stage, bytes| driver_working_set(DriverWork::new(DriverTarget::Spirv, stage, bytes));
+        assert_eq!(spirv(DriverStage::SecondaryHit, 587_059), 6 * GIB);
+        assert_eq!(spirv(DriverStage::SecondaryHit, 580_550), 6 * GIB);
+        assert_eq!(spirv(DriverStage::Control, 256 * 1024), DRIVER_CONTROL_WORKING_SET);
+        assert_eq!(spirv(DriverStage::Standard, 4 * MIB as usize), DRIVER_DEFAULT_WORKING_SET);
     }
 
     #[test]

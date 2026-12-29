@@ -70,7 +70,8 @@ enum Value {
     Bool(bool),
     IntegerRange(i64, i64),
     RangedWord(MediumInputRange),
-    UnitAlphaImage,
+    /// The slot of the image input whose binding is this material word.
+    BoundAlphaImage(usize),
     NumberRange(f64, f64),
     PossiblyNaN(Box<Value>),
     Parts(Parts),
@@ -225,7 +226,65 @@ enum LoopFlow { Break, Continue, Mixed }
 /// The sources that can change between frames for an object that does not
 /// move, or the wavelength alone for spectral output dependency proofs.
 #[derive(Clone, Debug)]
-struct Live { volume_guide: bool, emission_guide: bool, unit_alpha_words: Option<std::sync::Arc<[usize]>>, texels: bool, wavelength: bool, query_bounds: bool }
+struct Live { volume_guide: bool, emission_guide: bool, image_alpha: Option<ImageAlpha>, texels: bool, wavelength: bool, query_bounds: bool }
+impl Live {
+    /// Asking what shows under clear texels: a finite factor cannot change zero.
+    fn clear_alpha(&self) -> bool { self.image_alpha.as_ref().is_some_and(|alpha| alpha.most == 0.) }
+}
+/// What a coverage proof assumes about the images bound at `words`.
+#[derive(Clone, Debug)]
+struct ImageAlpha {
+    words: std::sync::Arc<[usize]>,
+    /// The words whose alpha lies between zero and `most`.
+    bounded: std::sync::Arc<[usize]>,
+    most: f64,
+}
+impl ImageAlpha {
+    fn value(&self, word: usize) -> Value {
+        if !self.bounded.contains(&word) { return Value::Unknown; }
+        if self.most == 0. { Value::Number(0.) } else { Value::NumberRange(0., self.most) }
+    }
+}
+/// Where a program samples its images, so that a proof about one sample can
+/// speak for the others at the same coordinates.
+#[derive(Default)]
+struct Sampling {
+    /// The coordinates behind each argument of the calls being evaluated.
+    calls: Vec<(usize, Vec<Coordinates>)>,
+    /// The calls seen, by caller and statement, so that evaluating one twice gives it one name.
+    names: HashMap<(usize, *const naga::Statement), usize>,
+    /// Each image's coordinates, `None` once it has several.
+    images: BTreeMap<usize, Option<Coordinates>>,
+    /// Some sample's image or number of coordinates is not known.
+    unknown: bool,
+}
+/// An expression in one named call.
+type Coordinates = (usize, usize);
+/// Whether a block can sample an image, itself or in a function it calls.
+fn samples_images(module: &naga::Module, block: &naga::Block) -> bool {
+    block.iter().any(|statement| match statement {
+        naga::Statement::Call { function, .. } => {
+            let callee = &module.functions[*function];
+            callee.name.as_deref() == Some(SAMPLE_IMAGE) || samples_images(module, &callee.body)
+        }
+        naga::Statement::Block(body) => samples_images(module, body),
+        naga::Statement::If { accept, reject, .. } => samples_images(module, accept) || samples_images(module, reject),
+        naga::Statement::Switch { cases, .. } => cases.iter().any(|case| samples_images(module, &case.body)),
+        naga::Statement::Loop { body, continuing, .. } => samples_images(module, body) || samples_images(module, continuing),
+        _ => false,
+    })
+}
+/// Anything in the block, nested blocks included, that skips statements after it.
+fn leaves(block: &naga::Block) -> bool {
+    block.iter().any(|statement| match statement {
+        naga::Statement::Break | naga::Statement::Continue | naga::Statement::Return { .. } | naga::Statement::Kill => true,
+        naga::Statement::Block(body) => leaves(body),
+        naga::Statement::If { accept, reject, .. } => leaves(accept) || leaves(reject),
+        naga::Statement::Switch { cases, .. } => cases.iter().any(|case| leaves(&case.body)),
+        naga::Statement::Loop { body, continuing, .. } => leaves(body) || leaves(continuing),
+        _ => false,
+    })
+}
 /// Bridge calls reading the camera.
 const CAMERA_CALLS: [&str; 2] = ["vork_world_to_camera", "vork_world_to_window"];
 /// Shading context fields that change between frames at a fixed point.
@@ -381,9 +440,34 @@ struct Evaluation<'a> {
     places: RefCell<HashMap<*const naga::Function, std::rc::Rc<interval::Places>>>,
     front_facing: Option<bool>,
     partition: Option<&'a interval::Partition>,
+    sampling: RefCell<Sampling>,
 }
 
 impl Evaluation<'_> {
+    /// Name the call `statement`, note the coordinates of a sample, and remember those of its arguments.
+    fn enter_call(&self, function: &naga::Function, statement: &naga::Statement, callee: &naga::Function, arguments: &[naga::Handle<E>], values: &[Value]) {
+        let origins: Vec<_> = arguments.iter().map(|&h| interval::canonical_operand(function, &|| self.places(function), h)).collect();
+        let mut sampling = self.sampling.borrow_mut();
+        let caller = sampling.calls.last().map_or(0, |(name, _)| *name);
+        let coordinates: Vec<_> = origins.iter().map(|&h| match function.expressions[h] {
+            E::FunctionArgument(i) => sampling.calls.last().and_then(|(_, arguments)| arguments.get(i as usize)).copied(),
+            _ => None,
+        }.unwrap_or((caller, h.index()))).collect();
+        if callee.name.as_deref() == Some(SAMPLE_IMAGE) {
+            match values.first() {
+                Some(Value::BoundAlphaImage(word)) => {
+                    let at = coordinates[1];
+                    let seen = sampling.images.entry(*word).or_insert(Some(at));
+                    if *seen != Some(at) { *seen = None; }
+                }
+                Some(Value::Integer(_)) => {}
+                _ => sampling.unknown = true,
+            }
+        }
+        let next = sampling.names.len() + 1;
+        let name = *sampling.names.entry((caller, std::ptr::from_ref(statement))).or_insert(next);
+        sampling.calls.push((name, coordinates));
+    }
     fn places(&self, function: &naga::Function) -> std::rc::Rc<interval::Places> {
         self.places.borrow_mut().entry(std::ptr::from_ref(function))
             .or_insert_with(|| std::rc::Rc::new(interval::Places::new(function))).clone()
@@ -499,6 +583,11 @@ fn expression(
         }
     }
     if state.certified {
+        if state.live.as_ref().is_some_and(Live::clear_alpha)
+            && let naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left, right } = function.expressions[handle] {
+            let zero = |value: &Value| matches!(value, Value::Number(n) if *n == 0.);
+            if [(left, right), (right, left)].iter().any(|&(a, b)| zero(&get(a)) && !matches!(get(b), Value::Parts(_))) { return Value::Number(0.); }
+        }
         if let Some(value)=interval::operator(module,function,handle,&state.proof_emit,&|| evaluation.places(function),&get) {
             if let Some(reason)=interval::failure(&function.expressions[handle],&value,&get) {
                 state.proof_failures.lock().unwrap().insert(reason);
@@ -1264,11 +1353,14 @@ fn block(
                     };
                     values.push(value);
                 }
+                let follows = state.live.as_ref().is_some_and(Live::clear_alpha);
+                if follows { evaluation.enter_call(function, statement, &module.functions[*callee], arguments, &values); }
                 let evaluate = || evaluate_function(evaluation, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
                 let (value, mut after) = match evaluation.partition {
                     Some(partition) => partition.call(statement, depth, module.functions.len(), evaluate),
                     None => evaluate(),
                 };
+                if follows { evaluation.sampling.borrow_mut().calls.pop(); }
                 if state.certified {
                     state.proof_failures.lock().unwrap().extend(after.proof_failures.lock().unwrap().iter().cloned());
                 }
@@ -1393,7 +1485,8 @@ fn block(
                         state.switch_exit = a.switch_exit;
                         // Both arms reconverge. Their writes retain dependence;
                         // subsequent unrelated computations do not inherit it.
-                        if state.output_slice {state.time_control=enclosing_control;}
+                        let influence=state.image_reads.as_ref().is_some_and(|reads|matches!(reads.lock().unwrap().probe,ResourceProbe::WordInfluence { .. }));
+                        if state.output_slice || influence && !leaves(accept) && !leaves(reject) {state.time_control=enclosing_control;}
                     }
                 }
             }
@@ -1402,6 +1495,9 @@ fn block(
             } => {
                 if state.live.as_ref().is_some_and(|live| live.volume_guide) {
                     return unknown(state);
+                }
+                if state.live.as_ref().is_some_and(Live::clear_alpha) && (samples_images(module, body) || samples_images(module, continuing)) {
+                    evaluation.sampling.borrow_mut().unknown = true;
                 }
                 if let Some((after,returned)) = constant_loop(evaluation,function,args,state,body,continuing,*break_if,depth) {
                     *state=after;
@@ -1675,7 +1771,7 @@ fn evaluate_mode(
     output_slice: bool,
     input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, sampling: RefCell::default() };
     evaluate_function(
         &evaluation, function, args, depth, dependency, words, live, certified, numeric,
         image_reads, query_reads, work, output_slice, input_ranges,
@@ -1687,7 +1783,7 @@ fn evaluate_front_facing(
     words: Option<std::sync::Arc<[Option<u32>]>>,
     front_facing: bool,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing), partition: None };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing), partition: None, sampling: RefCell::default() };
     evaluate_function(
         &evaluation, function, &[], 0, false, words, None, false, false,
         None, None, None, false, None,
@@ -1724,12 +1820,18 @@ fn evaluate_function(
         let name=function.name.as_deref().unwrap_or("");
         if matches!(name,SAMPLE_IMAGE|"vork_compositor_coverage"|"vork_compositor_load"|"vork_compositor_size"|"vork_compositor_context"|MATERIAL_WORD|"vork_displacement_attribute_probe") {
             let mut reads=reads.lock().unwrap();
-            if let ResourceProbe::WordInfluence(word) = reads.probe {
+            if let ResourceProbe::WordInfluence { word, rgb_only } = reads.probe {
                 let value = if name == MATERIAL_WORD {
                     match args.first() {
                         Some(Value::Integer(index)) if *index != i64::from(word) => Value::Independent,
                         _ => Value::Time,
                     }
+                } else if name == SAMPLE_IMAGE && rgb_only {
+                    // Changing RGB at fixed alpha cannot affect the alpha
+                    // lane unless it also changes where the sample is taken.
+                    let color = Value::dependent(args.iter().cloned());
+                    let alpha = Value::dependent(args.iter().skip(1).cloned());
+                    Value::parts(vec![color.clone(), color.clone(), color, alpha])
                 } else {
                     Value::dependent(args.iter().cloned())
                 };
@@ -1752,9 +1854,8 @@ fn evaluate_function(
         let value = match name {
             _ if CAMERA_CALLS.contains(&name) => Some(if live.wavelength {Value::dependent(args.iter().cloned())} else {Value::Time}),
             // A texel varies with live texels or with its coordinates, slot and gradients.
-            SAMPLE_IMAGE if matches!(args.first(), Some(Value::UnitAlphaImage)) => Some(Value::parts(vec![
-                Value::Unknown, Value::Unknown, Value::Unknown, Value::NumberRange(0., 1.),
-            ])),
+            SAMPLE_IMAGE if let (Some(Value::BoundAlphaImage(word)), Some(alpha)) = (args.first(), &live.image_alpha) =>
+                Some(Value::parts(vec![Value::Unknown, Value::Unknown, Value::Unknown, alpha.value(*word)])),
             SAMPLE_IMAGE if live.texels => Some(Value::Time),
             SAMPLE_IMAGE => Some(Value::dependent(args.iter().cloned())),
             _ => None,
@@ -1769,8 +1870,8 @@ fn evaluate_function(
                 Some(Some(value)) => Value::Integer(i64::from(*value)),
                 // An animated input has an unknown value, but its fixed word
                 // address is independent of position during this invocation.
-                Some(None) if live.as_ref().and_then(|l| l.unit_alpha_words.as_deref())
-                    .is_some_and(|words| words.contains(&(*index as usize))) => Value::UnitAlphaImage,
+                Some(None) if live.as_ref().and_then(|l| l.image_alpha.as_ref())
+                    .is_some_and(|alpha| alpha.words.contains(&(*index as usize))) => Value::BoundAlphaImage(*index as usize),
                 Some(None) if dependency => Value::Independent,
                 Some(None) => match input_ranges.as_ref().and_then(|ranges| ranges.get(&(*index as usize))) {
                     Some(MediumInputRange::Uint([lo, hi])) => Value::IntegerRange(i64::from(*lo), i64::from(*hi)),
@@ -1809,7 +1910,7 @@ fn evaluate_function(
                     reads.slots = None;
                     Value::Unknown
                 }
-                ResourceProbe::WordInfluence(_) => Value::dependent(args.iter().cloned()),
+                ResourceProbe::WordInfluence { .. } => Value::dependent(args.iter().cloned()),
                 ResourceProbe::ImageSlots => Value::Unknown,
             };
             drop(reads);
@@ -2069,6 +2170,135 @@ pub(super) fn previous_columns(module: &naga::Module) -> Result<BTreeSet<u32>> {
     Ok(columns)
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct ComputeReads<Row = u32> {
+    pub time: bool,
+    pub frame: bool,
+    pub dt: bool,
+    pub loads: BTreeSet<(String, Option<Row>)>,
+    pub stores: BTreeSet<(String, Option<Row>)>,
+    /// Literal rows written on every invocation.
+    pub overwrites: BTreeSet<(String, Row)>,
+}
+/// What a compute entry loads from its context and which buffers it accesses. The
+/// generated entry always stores a complete context, so a store is not a read.
+pub(super) fn compute_reads(module: &naga::Module) -> Result<ComputeReads> {
+    let entry = module.entry_points.iter().position(|entry| entry.name == "vork_entry")
+        .context("compute entry missing")?;
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::empty(), naga::valid::Capabilities::all())
+        .validate(module).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let context_field = |types: &naga::valid::FunctionInfo, base: naga::Handle<E>, index: u32| {
+        let ty = match *types[base].ty.inner_with(&module.types) {
+            naga::TypeInner::Pointer { base, .. } => base,
+            _ => types[base].ty.handle()?,
+        };
+        let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner else { return None };
+        module.types[ty].name.as_deref().filter(|name| name.starts_with("ComputeContext"))?;
+        // Slang numbers its identifiers.
+        members[index as usize].name.as_deref()?.rsplit_once('_').map(|(name, _)| name)
+    };
+    // Naga orders callees before callers. Summarize each function once, then
+    // compose its incoming reads and definite writes at each call site.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+    enum Row {
+        #[default]
+        Unknown,
+        Literal(u32),
+        Parameter(u32),
+    }
+    // A formal and a literal (or two different formals) may identify the
+    // same row only after substitution. Retain preceding writes with each
+    // read until the call site can decide that alias.
+    type Load = (String, Option<Row>, BTreeSet<Row>);
+    let mut summaries = Vec::<(ComputeReads<Row>, BTreeSet<Load>)>::new();
+    let functions = module.functions.iter().map(|(h, f)| (f, &info[h], false));
+    let wrapper = (&module.entry_points[entry].function, info.get_entry_point(entry), true);
+    for (function, types, generated) in functions.chain([wrapper]) {
+        let mut reads = ComputeReads::default();
+        let mut incoming = BTreeSet::<Load>::new();
+        for (handle, expression) in function.expressions.iter() {
+            let E::AccessIndex { base, index } = *expression else { continue };
+            let Some(field) = context_field(types, base, index) else { continue };
+            let pointer = matches!(types[base].ty.inner_with(&module.types), naga::TypeInner::Pointer { .. });
+            if pointer && !function.expressions.iter().any(|(_, e)| matches!(e, E::Load { pointer } if *pointer == handle)) {
+                continue;
+            }
+            reads.time |= field == "time";
+            reads.frame |= field == "frame";
+            reads.dt |= field == "dt";
+        }
+        // The generated wrapper skips inactive threads. Each active invocation
+        // always calls compute. In authored code only the prefix is guaranteed.
+        let mut straight_calls = function.body.iter()
+            .take_while(|s| matches!(s, S::Call { .. } | S::Emit(_) | S::Store { .. }))
+            .filter(|s| matches!(s, S::Call { .. })).count();
+        visit_calls(&function.body, &mut |callee, arguments| {
+            let target = &module.functions[callee];
+            let (called, loads) = &summaries[callee.index()];
+            reads.time |= called.time;
+            reads.frame |= called.frame;
+            reads.dt |= called.dt;
+            // Resolve formal row parameters at the call, including through
+            // nested helpers. Computed indices retain whole-buffer aliasing.
+            let argument = |i: u32| arguments.get(i as usize).and_then(|&arg| match function.expressions[arg] {
+                E::Literal(naga::Literal::U32(i)) => Some(Row::Literal(i)),
+                E::Literal(naga::Literal::I32(i)) => u32::try_from(i).ok().map(Row::Literal),
+                E::FunctionArgument(i) => Some(Row::Parameter(i)),
+                _ => None,
+            });
+            let resolve = |row| match row {
+                Row::Parameter(i) => argument(i),
+                Row::Literal(_) => Some(row),
+                Row::Unknown => None,
+            };
+            let mut load = |name: &str, row: Option<Row>, mut prior: BTreeSet<Row>, written: &BTreeSet<(String, Row)>| {
+                if let Some(index) = row {
+                    for (buffer, stored) in written {
+                        if buffer != name { continue; }
+                        if index == *stored { return; }
+                        if matches!(index, Row::Parameter(_)) || matches!(stored, Row::Parameter(_)) {
+                            prior.insert(*stored);
+                        }
+                    }
+                    if prior.contains(&index) { return; }
+                }
+                incoming.insert((name.to_owned(), row, prior));
+            };
+            for (name, row, prior) in loads {
+                load(name, row.and_then(resolve), prior.iter().copied().filter_map(resolve).collect(), &reads.overwrites);
+            }
+            reads.stores.extend(called.stores.iter().map(|(name, row)| (name.clone(), row.and_then(resolve))));
+            if generated || straight_calls > 0 {
+                reads.overwrites.extend(called.overwrites.iter().filter_map(|(name, row)| Some((name.clone(), resolve(*row)?))));
+            }
+            // Slang appends a numeric disambiguator to each function. Match
+            // the complete accessor suffix, never part of an authored name.
+            let identifier = target.name.as_deref().and_then(|name| name.rsplit_once('_'))
+                .filter(|(_, suffix)| suffix.parse::<u32>().is_ok()).map(|(name, _)| name);
+            if let Some(buffer) = identifier.and_then(|name| name.strip_suffix("_load")) {
+                load(buffer, argument(0), BTreeSet::new(), &reads.overwrites);
+            } else if let Some(buffer) = identifier.and_then(|name| name.strip_suffix("_store")) {
+                let row = argument(0);
+                if let Some(index) = row && straight_calls > 0 {
+                    reads.overwrites.insert((buffer.to_owned(), index));
+                }
+                reads.stores.insert((buffer.to_owned(), row));
+            }
+            straight_calls = straight_calls.saturating_sub(1);
+        });
+        summaries.push((reads, incoming));
+    }
+    let (entry, incoming) = summaries.pop().context("compute entry missing")?;
+    let literal = |row| if let Row::Literal(i) = row { Some(i) } else { None };
+    let access = |(name, row): (String, Option<Row>)| (name, row.and_then(literal));
+    Ok(ComputeReads {
+        time: entry.time, frame: entry.frame, dt: entry.dt,
+        loads: incoming.into_iter().map(|(name, row, _)| access((name, row))).collect(),
+        stores: entry.stores.into_iter().map(access).collect(),
+        overwrites: entry.overwrites.into_iter().filter_map(|(name, row)| Some((name, literal(row)?))).collect(),
+    })
+}
+
 pub(super) fn displacement_words_in(module: &naga::Module, entry: &str) -> Result<Option<Vec<u32>>> {
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry))
         .context("displacement wrapper missing")?.1;
@@ -2186,7 +2416,7 @@ pub(super) fn composite_reads(wgsl: &str, entry: &str, abi: &Abi) -> Result<Opti
 enum ResourceProbe {
     ImageSlots,
     WordAddresses,
-    WordInfluence(u32),
+    WordInfluence { word: u32, rgb_only: bool },
 }
 
 #[derive(Debug)]
@@ -2207,7 +2437,7 @@ fn result_word_reads(module: &naga::Module, function: &naga::Function, args: &[V
     let mut offsets = resource_reads(module, function, args, ResourceProbe::WordAddresses)?;
     offsets.retain(|&offset| {
         let probe = std::sync::Arc::new(std::sync::Mutex::new(ResourceReads {
-            probe: ResourceProbe::WordInfluence(offset), slots: Some(BTreeSet::new()),
+            probe: ResourceProbe::WordInfluence { word: offset, rgb_only: false }, slots: Some(BTreeSet::new()),
         }));
         let result = evaluate_mode(module,function,args,0,false,None,None,false,false,Some(probe.clone()),None,None,false,None).0;
         result.time() || probe.lock().unwrap().slots.is_none()
@@ -2331,7 +2561,7 @@ pub(super) fn compute_query_filters(wgsl:&str,abi:&Abi)->Result<Vec<QueryFilter>
     let function=&module.entry_points.iter().find(|entry|entry.name=="vork_entry").context("compute query entry missing")?.function;
     let reads=std::sync::Arc::new(std::sync::Mutex::new(QueryReads::default()));
     let args=vec![Value::Unknown;function.arguments.len()];
-    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false,None);
+    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live { volume_guide:false, emission_guide:false, image_alpha:None,texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false,None);
     let failures=state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     ensure!(!reads.lock().unwrap().incomplete,"trace: compute entry query filters are not provably finite; use fixed query filters");
@@ -2345,7 +2575,7 @@ pub(super) fn require_bounded_query_caller_in(module: &naga::Module, entry: &str
     let args = vec![Value::Unknown; function.arguments.len()];
     // Signature stubs are not runtime values: inputs and image samples must
     // remain unknown. The non-time live domain keeps fixed loop counters exact.
-    let (_, state) = evaluate(module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
+    let (_, state) = evaluate(module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { volume_guide:false, emission_guide:false, image_alpha:None,texels:false,wavelength:true,query_bounds:true}), true);
     let failures = state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     Ok(())
@@ -2614,8 +2844,11 @@ impl EffectProbe {
     }
     /// Follow a single image binding through the surface opacity expression.
     pub fn coverage_reads_word(&self, offset: u32) -> bool {
+        self.coverage_influence(offset, false)
+    }
+    fn coverage_influence(&self, offset: u32, rgb_only: bool) -> bool {
         let reads = std::sync::Arc::new(std::sync::Mutex::new(ResourceReads {
-            probe: ResourceProbe::WordInfluence(offset), slots: Some(BTreeSet::new()),
+            probe: ResourceProbe::WordInfluence { word: offset, rgb_only }, slots: Some(BTreeSet::new()),
         }));
         let (_, state) = evaluate_mode(&self.module, &self.module.entry_points[self.entry].function,
             &[], 0, false, None, None, false, false, Some(reads.clone()), None, None, false, None);
@@ -2625,7 +2858,7 @@ impl EffectProbe {
     /// A scale for sampling an authored light. Unresolved outputs fall back to
     /// unit radiance. This estimate never selects a surface or removes support.
     pub fn emission_guide(&self, words: &[Option<u32>]) -> f32 {
-        let live = Live { volume_guide:false, emission_guide:true, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true };
+        let live = Live { volume_guide:false, emission_guide:true, image_alpha:None, texels:false, wavelength:true, query_bounds:true };
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function,
             &[], 0, false, Some(words.into()), Some(live), true);
         let channel = |i| state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize + i))
@@ -2637,9 +2870,30 @@ impl EffectProbe {
     /// Upper bound on saturated simple-closure coverage. Only image handles
     /// read directly from the identified binding words carry a unit-alpha range.
     pub fn coverage_upper_bound(&self, words: &[Option<u32>], unit_alpha_words: &[usize]) -> f32 {
-        let live = Live { volume_guide:false, emission_guide:false, unit_alpha_words: (!unit_alpha_words.is_empty()).then(|| unit_alpha_words.into()), texels: false, wavelength: true, query_bounds: true };
-        let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function,
-            &[], 0, false, Some(words.into()), Some(live), true);
+        let alpha = (!unit_alpha_words.is_empty()).then(|| ImageAlpha { words: unit_alpha_words.into(), bounded: unit_alpha_words.into(), most: 1. });
+        self.coverage_bound(words, alpha).0
+    }
+    /// The images of `image_words` that show nothing wherever the one at `offset` has alpha zero:
+    /// sampled at the same coordinates as that image, and at no others. Which those are is asked
+    /// without the assumption, which would hide the samples of branches it rules out.
+    pub fn clear_alpha_hides(&self, words: &[Option<u32>], image_words: &[usize], offset: usize) -> Vec<usize> {
+        let cleared = |bounded: &[usize]| self.coverage_bound(words, Some(ImageAlpha { words: image_words.into(), bounded: bounded.into(), most: 0. }));
+        if cleared(&[offset]).0 != 0. { return Vec::new(); }
+        let sampling = cleared(&[]).1;
+        let Some(&Some(at)) = sampling.images.get(&offset).filter(|_| !sampling.unknown) else { return Vec::new() };
+        // A transparent endpoint can still affect opacity via filtered RGB
+        // between texel centres. Preserve that binding's original colours.
+        sampling.images.into_iter().filter(|&(word, other)| other == Some(at)
+            && !self.coverage_influence(word as u32, true)).map(|(word, _)| word).collect()
+    }
+    fn coverage_bound(&self, words: &[Option<u32>], image_alpha: Option<ImageAlpha>) -> (f32, Sampling) {
+        let live = Live { volume_guide:false, emission_guide:false, image_alpha, texels: false, wavelength: true, query_bounds: true };
+        let evaluation = Evaluation { module: &self.module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition: None, sampling: RefCell::default() };
+        let (_, state) = evaluate_function(&evaluation, &self.module.entry_points[self.entry].function,
+            &[], 0, false, Some(words.into()), Some(live), true, false, None, None, None, false, None);
+        (Self::opacity_bound(&state), evaluation.sampling.into_inner())
+    }
+    fn opacity_bound(state: &State) -> f32 {
         if state.effects.contains_key(&usize::MAX) || query_bound_failure(&state.proof_failures.lock().unwrap()).is_some() {
             return 1.;
         }
@@ -2730,6 +2984,7 @@ impl EffectProbe {
             displacement: false,
             lit_reflects: lit && active(4),
             lit_ignores_rgb: false,
+            aov_reads_images: false,
             lit_reads_direction: false,
         }
     }
@@ -2737,7 +2992,7 @@ impl EffectProbe {
     /// Every closure contributes dispersion and wavelength summaries; weights
     /// contribute wavelength dependencies too.
     fn spectral_requirement_eval(&self, words: &[Option<u32>]) -> SpectralRequirement {
-        let live=Some(Live {volume_guide:false,emission_guide:false,unit_alpha_words:None,texels:false,wavelength:true,query_bounds:false});
+        let live=Some(Live {volume_guide:false,emission_guide:false,image_alpha:None,texels:false,wavelength:true,query_bounds:false});
         let (_,state)=evaluate(&self.module,&self.module.entry_points[self.entry].function,&[],0,false,Some(words.into()),live,false);
         if state.effects.contains_key(&usize::MAX)
             || [registry::EFFECT_SURFACE_WAVELENGTH,registry::EFFECT_LIT_WAVELENGTH].into_iter()
@@ -2762,7 +3017,7 @@ impl EffectProbe {
     /// `capabilities`: it reads the clock, the camera or,
     /// when `live_texels` (an image that can change), a texel. Unproven is true.
     pub fn coverage_varies(&self, words: &[Option<u32>], live_texels: bool) -> bool {
-        let live = Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None, texels: live_texels, wavelength:false, query_bounds:false });
+        let live = Some(Live { volume_guide:false, emission_guide:false, image_alpha:None, texels: live_texels, wavelength:false, query_bounds:false });
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, false, Some(words.into()), live, false);
         state.effects.contains_key(&usize::MAX) || state.effects.get(&1).is_none_or(Value::time)
     }
@@ -2806,6 +3061,59 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Slang"]
+    fn clear_alpha_hides_only_where_the_opacity_follows_it() -> Result<()> {
+        for (opacity, hides) in [
+            ("t.a", true), ("t.a >= .5 ? 1. : 0.", true), ("t.a * i.gain", true), ("saturate(t.a * 4.)", true),
+            ("smoothstep(.2, .8, t.a)", true), ("t.a * ctx.COLOR_0.a", true),
+            ("t.a * t.r", false), ("1. - t.a", false), ("max(t.r, t.a)", false), ("t.r", false), ("t.a + .1", false), ("t.a >= 0. ? 1. : 0.", false),
+        ] {
+            let source = format!("import vork; struct Inputs {{ Image paint; float gain=.5; }};
+                Closure surface(ShadingContext ctx, Inputs i) {{
+                    Closure c={{}}; let t=sample(i.paint,ctx.TEXCOORD_0,ctx); c.base_color=t.rgb; c.geometry_opacity={opacity}; return c;
+                }}");
+            let origin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/coverage.slang");
+            let program = Compiler::discover().compile_surface(&Abi::openpbr(0), &source, &origin, "coverage")?;
+            let paint = program.inputs.fields.iter().find(|f| f.name == "paint").unwrap().offset;
+            let words = program.inputs.effect_words(&BTreeMap::from([("paint".into(), serde_json::json!({"image":"paint"}))]), &BTreeSet::new())?;
+            assert_eq!(program.effect_probe()?.clear_alpha_hides(&words, &[paint], paint) == [paint], hides, "{opacity}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn clear_alpha_hides_only_what_is_read_at_the_same_place() -> Result<()> {
+        // The opacity is the mask's alpha at `uv`; the rest reads `paint` for the colour.
+        for (body, hidden) in [
+            ("c.base_color=sample(i.paint,uv,ctx).rgb;", &["mask", "paint"][..]),
+            ("c.base_color=sample(i.paint,uv,ctx).rgb*sample(i.detail,uv*9.,ctx).rgb;", &["mask", "paint"]),
+            ("c.base_color=sample(i.paint,uv*2.,ctx).rgb;", &["mask"]),
+            ("c.base_color=sample(i.paint,uv,ctx).rgb+sample(i.paint,uv*2.,ctx).rgb;", &["mask"]),
+            ("c.base_color=sample(i.mask,uv*2.,ctx).rgb;", &[]),
+            ("c.base_color=tint(i.paint,uv,ctx);", &["mask", "paint"]),
+            ("c.base_color=tint(i.paint,uv,ctx)+tint(i.paint,uv+i.gain,ctx);", &["mask"]),
+            ("if (sample(i.mask,uv,ctx).a>0.) c.base_color=sample(i.paint,uv,ctx).rgb+sample(i.mask,uv*2.,ctx).rgb;", &[]),
+            ("if (sample(i.mask,uv,ctx).a>0.) c.base_color=sample(i.paint,uv*2.,ctx).rgb;", &["mask"]),
+            ("for (int k=0;k<4;k++) c.base_color+=sample(i.paint,uv+k*i.gain,ctx).rgb;", &[]),
+        ] {
+            let source = format!("import vork; struct Inputs {{ Image paint; Image mask; Image detail; float gain=.5; }};
+                [noinline] float3 tint(Image image, float2 at, ShadingContext ctx) {{ return sample(image,at,ctx).rgb; }}
+                Closure surface(ShadingContext ctx, Inputs i) {{
+                    Closure c={{}}; let uv=ctx.TEXCOORD_0*i.gain; {body} c.geometry_opacity=sample(i.mask,uv,ctx).a; return c;
+                }}");
+            let origin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/coverage.slang");
+            let program = Compiler::discover().compile_surface(&Abi::openpbr(0), &source, &origin, "coverage")?;
+            let images = ["paint", "mask", "detail"].map(|name| (name.to_owned(), serde_json::json!({"image":name})));
+            let words = program.inputs.effect_words(&BTreeMap::from(images), &BTreeSet::new())?;
+            let offset = |name: &str| program.inputs.fields.iter().find(|f| f.name == name).unwrap().offset;
+            let found = program.effect_probe()?.clear_alpha_hides(&words, &["paint", "mask", "detail"].map(offset), offset("mask"));
+            assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), hidden.iter().map(|name| offset(name)).collect(), "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
     fn clay_blend_coverage_tracks_weight_image() -> Result<()> {
         let abi = Abi::openpbr(0);
         let source = "import std.texture;
@@ -2821,6 +3129,27 @@ mod tests {
         let probe = program.effect_probe()?;
         for field in &program.inputs.fields {
             assert_eq!(probe.coverage_reads_word(field.offset as u32), field.name == "mask", "{}", field.name);
+        }
+        // A branch on a picture reaches the opacity only through what it writes, or if it leaves the function.
+        for (n, (reads, body)) in [
+            (false, "c.base_color=t.g<.1 ? .5 : 0.; c.geometry_opacity=.5;"),
+            (false, "c.geometry_opacity=.5; if(t.g<.1) {c.base_color=float3(1.);} else {c.base_metalness=1.;}"),
+            (true, "c.geometry_opacity=t.g<.1 ? .5 : 0.;"),
+            (true, "c.geometry_opacity=.5; if(t.g<.1) {c.geometry_opacity=.2;}"),
+            (true, "c.geometry_opacity=.5; if(t.g<.1) {return c;} c.geometry_opacity=.2;"),
+            (true, "float a=0.; for(int i=0;i<4;i++) {if(t.g<float(i)*.1) {continue;} a+=.1;} c.geometry_opacity=a;"),
+            (true, "float a=0.; for(int i=0;i<4;i++) {if(t.g<float(i)*.1) {break;} a+=.1;} c.geometry_opacity=a;"),
+            // A mixing weight reaches it only between two different opacities.
+            (false, "Closure d=c; c.geometry_opacity=d.geometry_opacity=.5; d.base_weight=0.; return blend(c,d,t.g<.1 ? 1. : 0.);"),
+            (false, "Closure d=c; c.geometry_opacity=d.geometry_opacity=.5; return blend(blend(c,d,t.g),d,t.r);"),
+            (true, "Closure d=c; c.geometry_opacity=.5; d.geometry_opacity=.25; return blend(c,d,t.g);"),
+            (true, "Closure d=c; c.geometry_opacity=d.geometry_opacity=t.r; return blend(c,d,.5);"),
+        ].into_iter().enumerate() {
+            let (result, end) = if body.contains("blend(") { ("Blend", "") } else { ("Closure", "return c;") };
+            let source = format!("struct Inputs {{ Image colour; }}; {result} surface(ShadingContext ctx, Inputs i) {{
+                Closure c={{}}; let t=sample(i.colour, ctx.TEXCOORD_0, ctx); {body} {end} }}");
+            let program = Compiler::discover().compile_surface(&abi, &source, &origin, &format!("branch{n}"))?;
+            assert_eq!(program.effect_probe()?.coverage_reads_word(program.inputs.fields[0].offset as u32), reads, "{body}");
         }
         Ok(())
     }
@@ -4505,7 +4834,7 @@ mod query_loop_tests {
         for i in 1..48 {source+=&format!("fn chain{i}(x:f32)->f32{{return chain{}(x);}}",i-1);}
         let module=naga::front::wgsl::parse_str(&source)?;
         let function=module.functions.iter().last().unwrap().1;
-        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
+        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, image_alpha:None,texels:false,wavelength:true,query_bounds:true}),true);
         assert!(query_bound_failure(&state.proof_failures.lock().unwrap()).is_none());
         // Recursive call graphs cannot enter the validated Naga interpreter.
         let error=naga::front::wgsl::parse_str("fn recursiveHelper(x:f32)->f32{return recursiveHelper(x);}").unwrap_err();
@@ -4527,7 +4856,7 @@ mod query_loop_tests {
             let source=format!("fn helper(x:f32)->f32 {{{body}}}");
             let module=naga::front::wgsl::parse_str(&source)?;
             let function=&module.functions.iter().next().unwrap().1;
-            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
+            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, image_alpha:None,texels:false,wavelength:true,query_bounds:true}),true);
             let failures=state.proof_failures.lock().unwrap();
             assert_eq!(query_bound_failure(&failures).is_none(),finite,"{body}: {failures:?}");
             if !finite {assert!(query_bound_failure(&failures).unwrap().starts_with("helper: loop"));}
@@ -4731,7 +5060,7 @@ mod volume_tests {
             let (value, _) = evaluate(&module, grouped, &[Value::Integer(sel)], 0, false, None, None, false);
             assert_eq!(value, Value::Integer(expected), "sel={sel}");
         }
-        let live = Some(Live { volume_guide: false, emission_guide: false, unit_alpha_words: None, texels: false, wavelength: true, query_bounds: false });
+        let live = Some(Live { volume_guide: false, emission_guide: false, image_alpha: None, texels: false, wavelength: true, query_bounds: false });
         let (dynamic, _) = evaluate(&module, grouped, &[Value::Unknown], 0, false, None, live.clone(), false);
         assert_eq!(dynamic, Value::IntegerRange(10, 50));
         assert!(!dynamic.time());

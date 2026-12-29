@@ -14,6 +14,17 @@ Next release (from 0.8.0)
   from behind; before, their normal maps leaned the wrong way, tangents or not. In
   programs tangent_sign now changes sign on back faces, together with TANGENT: use
   cross(ctx.NORMAL,ctx.TANGENT)*ctx.tangent_sign on both sides, without extra flips.
+- A key written twice in one JSON object is refused with its place; only the last copy
+  used to count. Merge the copies into one.
+- Instance and vertex columns that misspell a built-in one are refused with the right
+  name (POSITION in instances.attributes: use TRANSLATION). A column nothing reads warns;
+  start its name with _ to keep it.
+- Directories written by an earlier vork take export are refused: their meshes were inside
+  out in other programs. Export the .vtake again.
+- Up to 0.9.7, surfaces with opacity in a texture's alpha (glTF MASK and BLEND,
+  alpha_cutoff, geometry_opacity, programs) lost coverage and darkened with distance
+  and at low sample counts. They now keep both, so foliage looks fuller and brighter.
+  Take out compensations: min_filter "linear", lowered cutoffs, extra leaves or light.
 - Move profile settings.samples and settings.seed into sampling. Replace settings.denoise
   with reconstruct (oidn for required denoising, auto for a preferred denoiser,
   film for native raster, or none for raw samples).

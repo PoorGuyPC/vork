@@ -298,6 +298,9 @@ registry! {
     MERGE_BATCH: u32 => u32, "REG_MERGE_BATCH" = 8;
     // Match REG_DEFORM_GROUP: one thread per vertex and two pose rows per dispatch.
     DEFORM_GROUP: u32 => u32, "REG_DEFORM_GROUP" = 64;
+    // Workgroups in one row of a dispatch over records, the most every GPU takes
+    // per dimension. Further groups go to the next row (constants::group_rows).
+    DISPATCH_ROW: u32 => u32, "REG_DISPATCH_ROW" = 65535;
     // Position, normal and tangent XYZ deltas per morph vertex; matches REG_MORPH_FLOATS.
     MORPH_FLOATS: usize => u32, "REG_MORPH_FLOATS" = 9;
     // GPU dispatch ABI: must match REG_CLUSTER_GROUP in constants.wgsl.
@@ -885,6 +888,16 @@ registry! {
     // Stable descriptor layout for ordinary imports and setup; larger tables grow normally.
     MATERIAL_TEXTURE_LUMA: u32 => u32, "REG_MATERIAL_TEXTURE_LUMA" = 1 << 30;
     MATERIAL_TEXTURE_LUMA_ALPHA: u32 => u32, "REG_MATERIAL_TEXTURE_LUMA_ALPHA" = 1 << 31;
+    // MaterialRecord.extra.y, how a material covers (MaterialCoverage in vork_material_table.slang): zero without opacity,
+    COVERAGE_BLEND: f32 => f32, "REG_COVERAGE_BLEND" = 1.;
+    // fractional opacity decided per sample,
+    COVERAGE_HASHED: f32 => f32, "REG_COVERAGE_HASHED" = 2.;
+    // a cut-out decided at a point,
+    COVERAGE_CUT: f32 => f32, "REG_COVERAGE_CUT" = 3.;
+    // or, from here on, one whose picture's mips hold shares. Installation then stores the square of the texel count.
+    COVERAGE_SHARES: f32 => f32, "REG_COVERAGE_SHARES" = 4.;
+    // Where a program image's sampler word holds FLAG_CLAMP_U and FLAG_CLAMP_V.
+    MATERIAL_IMAGE_CLAMP_SHIFT: u32 => u32, "REG_MATERIAL_IMAGE_CLAMP_SHIFT" = 27;
     MATERIAL_TEXTURE_CAPACITY: u32 => u32, "REG_MATERIAL_TEXTURE_CAPACITY" = 64;
     MATERIAL_SAMPLER_CAPACITY: u32 => u32, "REG_MATERIAL_SAMPLER_CAPACITY" = 16;
     // Imported textured materials retain covered-sample evaluation on the shared table path.
@@ -897,6 +910,8 @@ registry! {
     FLAG_LIT_READS_DIRECTION: u32 => u32, "REG_FLAG_LIT_READS_DIRECTION" = 1 << 23;
     FLAG_LIT_IGNORES_RGB: u32 => u32, "REG_FLAG_LIT_IGNORES_RGB" = 1 << 19;
     FLAG_FRACTIONAL_COVERAGE: u32 => u32, "REG_FLAG_FRACTIONAL_COVERAGE" = 1 << 21;
+    // A program's opacity reads an image, so its images are sampled at the point.
+    FLAG_IMAGE_OPACITY: u32 => u32, "REG_FLAG_IMAGE_OPACITY" = 1;
     FLAG_TERMINAL_LIT: u32 => u32, "REG_FLAG_TERMINAL_LIT" = 1 << 20;
     // A covered point may pass a straight path connection (a thin sheet, or a
     // solid whose relative IOR can be one): materials::PendingMaterial::null_connection.
@@ -930,6 +945,11 @@ registry! {
     FLAG_VERTEX_ALPHA: u32 => u32, "REG_FLAG_VERTEX_ALPHA" = 4;
     FLAG_UV_SECOND: u32 => u32, "REG_FLAG_UV_SECOND" = 1;
     FLAG_UV_BASIS: u32 => u32, "REG_FLAG_UV_BASIS" = 2;
+    // A constant image tap uses the usual affine UV map with a zero matrix, and needs no UV set.
+    FLAG_UV_CONSTANT: u32 => u32, "REG_FLAG_UV_CONSTANT" = 4;
+    // The picture's edge goes on for ever along U or V.
+    FLAG_CLAMP_U: u32 => u32, "REG_FLAG_CLAMP_U" = 8;
+    FLAG_CLAMP_V: u32 => u32, "REG_FLAG_CLAMP_V" = 16;
     // Device-owned BRDF atlas, shared by every scene and evaluator.
     BRDF_SIZE: u32 => u32, "REG_BRDF_SIZE" = 128;
     BRDF_ALBEDO_SIZE: u32 => u32, "REG_BRDF_ALBEDO_SIZE" = 64;
@@ -1366,8 +1386,8 @@ const _: () = {
         let bytes = name.as_bytes();
         // Texture-tap flags live in tap words rather than MaterialRecord.tag[2].
         if starts_with(bytes, b"FLAG_")
-            && !bytes_eq(bytes, b"FLAG_UV_SECOND")
-            && !bytes_eq(bytes, b"FLAG_UV_BASIS")
+            && !starts_with(bytes, b"FLAG_UV_")
+            && !starts_with(bytes, b"FLAG_CLAMP_")
         {
             match value {
                 RegistryValue::U32(bit) => {
@@ -1382,7 +1402,10 @@ const _: () = {
         i += 1;
     }
     assert!(seen.count_ones() == count && count > 0);
-    assert!((FLAG_UV_SECOND | FLAG_UV_BASIS).count_ones() == 2);
+    assert!((FLAG_UV_SECOND | FLAG_UV_BASIS | FLAG_UV_CONSTANT | FLAG_CLAMP_U | FLAG_CLAMP_V
+        | MATERIAL_ATTRIBUTE_SLOT_MASK << MATERIAL_ATTRIBUTE_SLOT_SHIFT | MATERIAL_PRODUCT_CHANNEL_MASK << MATERIAL_PRODUCT_CHANNEL_SHIFT
+        | MATERIAL_PRODUCT_FLAG | MATERIAL_ATTRIBUTE_FLAG).count_ones()
+        == 7 + MATERIAL_ATTRIBUTE_SLOT_MASK.count_ones() + MATERIAL_PRODUCT_CHANNEL_MASK.count_ones(), "texture-tap flags need bits of their own");
 };
 
 #[cfg(test)]
@@ -1393,7 +1416,7 @@ mod material_flag_tests {
     fn material_tag_flags_are_disjoint_powers_of_two() {
         let mut owners: std::collections::BTreeMap<u32, &str> = std::collections::BTreeMap::new();
         for &(name, _, value) in REGISTRY_ENTRIES {
-            if !name.starts_with("FLAG_") || matches!(name, "FLAG_UV_SECOND" | "FLAG_UV_BASIS") {
+            if !name.starts_with("FLAG_") || ["FLAG_UV_", "FLAG_CLAMP_"].iter().any(|tap| name.starts_with(tap)) {
                 continue;
             }
             let RegistryValue::U32(bit) = value else {

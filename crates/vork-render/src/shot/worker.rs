@@ -1854,7 +1854,7 @@ impl Installed {
             if before.materials.get(material).is_none_or(|m| m.inputs != installed_material.inputs) {
                 return fallback("material inputs or uses were replaced at installation");
             }
-            let Some((offset, crate::materials::BindingSignature::Program(previous, installed_facts, unit_alpha_words), cached, record)) = world.editable_bindings.get(material) else { return fallback("instance is not privately editable") };
+            let Some((offset, crate::materials::BindingSignature::Program(previous, installed_facts, images), cached, record)) = world.editable_bindings.get(material) else { return fallback("instance is not privately editable") };
             if !Arc::ptr_eq(previous, old) { return fallback("multiple installed identities"); }
             let Some(instance) = crate::programs::instance(next, material)? else { return fallback("missing instance") };
             let words = program.inputs.effect_words(&instance.inputs, &Default::default())?;
@@ -1868,7 +1868,7 @@ impl Installed {
             if probe.spectral_requirement(&words) != old.effect_probe()?.spectral_requirement(&words) {
                 return fallback("camera spectral requirements changed");
             }
-            let facts = crate::programs::ProgramFacts::from_probe(&probe, &words, unit_alpha_words);
+            let facts = crate::programs::ProgramFacts::from_probe(&probe, &words, images);
             if facts != *installed_facts { return fallback("bound closure facts changed"); }
             enclosure |= world.sealed_materials.contains(record);
             let write = cached.then(|| {
@@ -3263,6 +3263,59 @@ mod tests {
             assert_eq!(report["frame_budget"]["resolution"], json!([size,size]));
             assert_eq!(pixels.get().unwrap().len(), size * size * 4);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn a_larger_budgeted_frame_rebuilds_points_for_its_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let document = json!({
+            "version": 2, "render": {"resolution": [32, 32], "fps": 24, "duration": 1},
+            "buffers": {"p": {"type": "vec3", "data": [[0, 0, 0]]}, "w": {"type": "f32", "data": [0.9]}},
+            "geometry": {"dot": {"topology": "points", "widths": "w", "attributes": {"POSITION": "p"}}},
+            "nodes": [{"type": "camera", "translation": [0, 0, 3]}, {"type": "light", "shape": "sun", "energy": 3},
+                {"type": "mesh", "geometry": "dot"}]
+        });
+        let render = |worker: &mut Worker, side: u32, budget: Option<f64>| -> Result<(serde_json::Value, Vec<u8>)> {
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                resolution: Some([side, side]),
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                profile: Some(vork_scene::Profile::load("std/final")?),
+                // A target no frame can miss: the budgeted frame has the full size.
+                frame_budget: budget.map(|target_ms| crate::realtime::FrameBudget { target_ms, min_scale: None }),
+                ..Default::default()
+            })?;
+            Ok((report, pixels.get().unwrap().clone()))
+        };
+        let sides = |worker: &Worker| {
+            let Some(Installed { kept: Kept::World(world, _), .. }) = &worker.open.as_ref().unwrap().installed else { panic!("kept world") };
+            world.curve_sides.clone()
+        };
+        let mut fresh = Worker::new();
+        fresh.open(Source::Document { base: dir.path(), document: document.clone() })?;
+        let (_, expected) = render(&mut fresh, 512, None)?;
+        let fine = sides(&fresh);
+
+        let mut kept = Worker::new();
+        kept.open(Source::Document { base: dir.path(), document })?;
+        render(&mut kept, 32, Some(1e6))?;
+        let coarse = sides(&kept);
+        assert!(fine["dot"] > coarse["dot"], "{coarse:?} {fine:?}");
+        let (report, _) = render(&mut kept, 512, Some(1e6))?;
+        assert_eq!(report["frame_budget"]["resolution"], json!([512, 512]));
+        assert_eq!(sides(&kept), fine);
+        let (_, settled) = render(&mut kept, 512, None)?;
+        assert!(settled == expected, "a kept picture has the shapes of a fresh one");
+        // Moving at a reduced scale keeps the shapes planned for the requested film.
+        for _ in 0..3 {
+            let (report, _) = render(&mut kept, 512, Some(0.001))?;
+            assert_eq!(report["install_reused"], true);
+        }
+        assert_eq!(sides(&kept), fine);
         Ok(())
     }
 
@@ -5200,6 +5253,7 @@ mod tests {
         let Some(base) = std::env::var_os("VORK_EDIT_PICTURE_DIR") else { return Ok(()) };
         let mut shot = edit_picture_shot(Path::new(&base), &std::env::var("VORK_EDIT_PICTURE_PROFILE")?, "fresh")?;
         shot.resolution = Some([48,32]);
+        let _batch = crate::passes::reflections::FixedBatch::new(2);
         shot.render()?;
         Ok(())
     }
@@ -5278,6 +5332,107 @@ mod tests {
         shot.render()?;
         assert_eq!(kept, linear_pixels(&base.join("fresh-000000.exr"))?);
         Ok(())
+    }
+
+    /// A session keeps its faster surface programs through edits of material
+    /// and fog code, and many quick edits do not pile up builds of them.
+    #[cfg(target_os="macos")]
+    #[test]
+    #[ignore = "requires a Metal ray-query GPU, pinned Slang and VORK_GPU_TESTS=1"]
+    fn metal_contract_code_edits_keep_the_folded_surfaces() -> Result<()> {
+        use crate::passes::path::metal::FOLDED_BUILDS;
+        fn folded(worker: &Worker) -> Option<wgpu::ComputePipeline> {
+            let Kept::World(world, _) = &worker.open.as_ref().unwrap().installed.as_ref().unwrap().kept else { panic!("expected a path world") };
+            world.path.as_ref().unwrap().folded_surface()
+        }
+        fn builds() -> usize { FOLDED_BUILDS.load(std::sync::atomic::Ordering::Relaxed) }
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let paint = |red: f32| format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext c, Inputs i) {{ Closure s = {{}}; s.base_weight = 1.; s.base_color = float3({red}, 0.4, 0.2); s.specular_weight = 1.; s.specular_roughness = 0.4; s.geometry_opacity = 1.; return s; }}");
+        let mist = |blue: f32| format!("import vork; struct Inputs {{}}; MediumCoefficients medium(MediumContext c, Inputs i) {{ MediumCoefficients m = {{}}; m.absorption = float3(0.5); m.emission = float3(0.1, 0.1, {blue}); return m; }}");
+        let mut scene = json!({
+            "version": 2, "render": {"dither": false, "resolution": [32, 32]},
+            "geometry": {"ball": crate::test_geometry::latitude_longitude(0.6, 16, 8)},
+            "buffers": {"at": {"type": "vec3", "data": [[0, 0.9, 0]]}, "width": {"type": "f32", "data": [0.8]}},
+            "programs": {"paint": {"source": paint(0.8)}, "mist": {"source": mist(0.2)}},
+            "materials": {"paint": {"program": "paint"}, "mist": {"program": "mist"}, "clay": {"inputs": {"base_color": [0.6, 0.6, 0.6]}}},
+            "nodes": [
+                {"type": "mesh", "translation": [-0.7, 0, 0], "geometry": "ball", "materials": ["paint"]},
+                {"type": "mesh", "translation": [0.7, 0, 0], "geometry": "ball", "materials": ["clay"]},
+                {"type": "mesh", "geometry": "cloud", "materials": ["mist"]},
+                {"type": "light", "shape": "environment", "energy": 0.7},
+                {"type": "light", "shape": "sun", "energy": 2, "rotation": [-0.3, 0.2, 0, 0.9327379]},
+                {"type": "camera", "translation": [0, 0, 4]}
+            ]
+        });
+        scene["geometry"]["cloud"] = json!({"topology": "points", "attributes": {"POSITION": "at"}, "widths": "width"});
+        let mut shot = edit_picture_shot(base, "std/path", "kept")?;
+        shot.settings = serde_json::from_value(json!({"samples": 4, "seed": 17, "denoise": false}))?;
+        let edit = |worker: &mut Worker, scene: &serde_json::Value| -> Result<Reuse> {
+            std::fs::write(base.join("scene.json"), serde_json::to_vec(scene)?)?;
+            Ok(worker.open(Source::Document { document: scene.clone(), base })?.reuse)
+        };
+        let settle = |worker: &Worker| worker.renderer.as_ref().unwrap().compiler.settle();
+        let as_fresh = |what: &str| -> Result<()> {
+            let mut fresh = shot.clone();
+            fresh.out = vec![base.join("fresh-%06d.exr").into()];
+            fresh.render()?;
+            for (a, b) in linear_pixels(&base.join("kept-000000.exr"))?.iter().zip(linear_pixels(&base.join("fresh-000000.exr"))?) {
+                for (a, b) in a.iter().zip(b) {
+                    assert!((a - b).abs() <= 1e-6 * a.abs().max(1.), "{what}: {a} in the session, {b} in a fresh render");
+                }
+            }
+            Ok(())
+        };
+
+        let mut worker = Worker::new();
+        edit(&mut worker, &scene)?;
+        let start = builds();
+        worker.render(shot.clone())?;
+        settle(&worker)?;
+        let first = folded(&worker).context("the first picture's delivery must start the build")?;
+        assert_eq!(builds() - start, 1);
+        for (name, source) in [("paint", paint(0.1)), ("mist", mist(0.9))] {
+            scene["programs"][name]["source"] = json!(source);
+            assert_eq!(edit(&mut worker, &scene)?, Reuse::Updated, "{name}");
+            assert!(folded(&worker) == Some(first.clone()), "an edit of {name} code must keep the faster programs");
+            worker.render(shot.clone())?;
+            as_fresh(name)?;
+        }
+        assert_eq!(builds() - start, 1, "an edit in place builds nothing again");
+
+        // Edits that arrive while the first build is waiting or running.
+        drop(worker);
+        let mut worker = Worker::new();
+        edit(&mut worker, &scene)?;
+        let start = builds();
+        worker.render(shot.clone())?;
+        for step in 0..8 {
+            let value = 0.15 + 0.1 * step as f32;
+            if step % 2 == 0 { scene["programs"]["paint"]["source"] = json!(paint(value)); }
+            else { scene["programs"]["mist"]["source"] = json!(mist(value)); }
+            assert_eq!(edit(&mut worker, &scene)?, Reuse::Updated, "quick edit {step}");
+            worker.render(shot.clone())?;
+        }
+        settle(&worker)?;
+        assert!(folded(&worker).is_some(), "quick edits must not lose the build");
+        assert_eq!(builds() - start, 1, "quick edits share one build");
+        worker.render(shot.clone())?;
+        as_fresh("after quick edits")?;
+
+        // These edits change what is installed. Each has a new input.
+        let start = builds();
+        for step in 0..8 {
+            let source = paint(0.5).replace("struct Inputs {}", &format!("struct Inputs {{ float extra{step} = 0.; }}"));
+            scene["programs"]["paint"]["source"] = json!(source);
+            assert_ne!(edit(&mut worker, &scene)?, Reuse::Updated, "a new input needs a new installation");
+            worker.render(shot.clone())?;
+        }
+        settle(&worker)?;
+        assert!(builds() - start <= 8, "an installation builds the faster program at most once");
+        assert!(folded(&worker).is_some(), "a new installation must get its faster programs");
+        worker.render(shot.clone())?;
+        as_fresh("after new installations")
     }
 
     #[test]
@@ -5677,6 +5832,9 @@ mod tests {
     #[test]
     #[ignore = "requires supported GPU and pinned Slang"]
     fn kept_value_edit_pictures() -> Result<()> {
+        // On Metal, measured speed picks how many reflection samples are traced together. The fresh render in the child
+        // process uses the same number, so the files can be compared exactly.
+        let _batch = crate::passes::reflections::FixedBatch::new(2);
         for (profile, field, value) in [
             ("std/previs","base_color",json!([0.1,0.7,0.2])),
             ("std/draft","base_color",json!([0.1,0.7,0.2])),

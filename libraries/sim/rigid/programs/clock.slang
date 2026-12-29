@@ -12,6 +12,9 @@ static const uint CLOCK_MAX_LEFT = 3;
 static const uint CLOCK_EXHAUSTED_COUNT = 4;
 static const uint CLOCK_EXHAUSTED_MIN_ROOT = 5;
 static const uint CLOCK_FAILED = 6;
+// Witness selection has finished with the time word before roots are saved.
+static const uint CLOCK_ROOT_A = CLOCK_MERGE_TIME;
+static const uint CLOCK_ROOT_B = 7;
 groupshared uint words[64], rows[64], sgMergingA, sgMergingB;
 
 void notice(uint word, uint tick, uint a, uint b, uint addCount) {
@@ -402,14 +405,18 @@ void compute(ComputeContext ctx, Inputs inputs) {
     }
 
     uint mergeRow = clock_scratch_load(CLOCK_MERGE_ROW);
-    uint mergingA = NONE, mergingB = NONE;
-    if (mergeRow != NONE) {
-        mergingA = parent_load(pair_a_load(mergeRow));
-        mergingB = parent_load(pair_b_load(mergeRow));
-    }
-
     // Operation 13: choose_roots (multi-WG over tube_lower_count).
     if (inputs.operation == 13) {
+        uint mergingA = NONE, mergingB = NONE;
+        if (mergeRow != NONE) {
+            mergingA = parent_load(pair_a_load(mergeRow));
+            mergingB = parent_load(pair_b_load(mergeRow));
+        }
+        // Broadcast may rewrite either endpoint before later groups start.
+        if (gid == 0) {
+            clock_scratch_store(CLOCK_ROOT_A, mergingA);
+            clock_scratch_store(CLOCK_ROOT_B, mergingB);
+        }
         uint peak = 0;
         if (gid < tube_lower_count && parent_load(gid) == gid && inverse_mass_load(gid) > 0. && local_active_load(gid) != 0 && gid != mergingA && gid != mergingB) {
             float step = asfloat(local_bound_load(gid));
@@ -443,6 +450,8 @@ void compute(ComputeContext ctx, Inputs inputs) {
 
     // Operation 14: choose_broadcast (multi-WG over tube_lower_count).
     if (inputs.operation == 14) {
+        uint mergingA = clock_scratch_load(CLOCK_ROOT_A);
+        uint mergingB = clock_scratch_load(CLOCK_ROOT_B);
         float maxLeft = 0.;
         if (gid < tube_lower_count) {
             if (inverse_mass_load(gid) > 0.) {

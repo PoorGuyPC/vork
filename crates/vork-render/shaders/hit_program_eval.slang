@@ -88,6 +88,7 @@ public bool hit_eval_prepare(uint3 gid, out PreparedHitEvalSite site) {
     var hs = triangle_point(triangle, primitive, bary, direction, footprint, grad);
     hs.k.material_filter = float3(0.);
     surface_material_context(hs.v, hs.k);
+    material_texture_scale = program_texture_scale(record_idx, hs.k.opacity_use);
     let geometric = surface_geometric(hs.v, hs.entering);
     var s = (Surface)0;
     s.front_facing = hs.entering;

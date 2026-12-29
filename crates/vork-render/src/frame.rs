@@ -643,11 +643,16 @@ pub struct FrameSlot {
     propagation_motion: bool,
     warned_propagation_motion: bool,
     _retained_transients: std::sync::Arc<std::sync::Mutex<crate::graph::State>>,
+    /// SecondaryTiles::generation this slot's bindings were recorded against.
+    tile_generation: u64,
     probe_collection: Option<std::sync::Arc<std::sync::Mutex<crate::graph::ProbeCollection>>>,
     probe_submission: Option<u64>,
     publication_error: std::sync::Arc<std::sync::OnceLock<crate::graph::PublicationFailure>>,
     publication_checks: Option<crate::graph::PublicationChecks>,
     publication_sequence: Option<u64>,
+    /// Path programs that start building once this frame is delivered.
+    #[cfg(target_os = "macos")]
+    after_delivery: Vec<crate::graph::FoldedStage>,
     canvas_paints: Vec<crate::canvas::FramePaintErrors>,
     solver_receipts: Vec<(crate::graph::PublicationDiagnostic, wgpu::Buffer)>,
     _retained_shadows: std::sync::Arc<crate::shadows::Persistent>,
@@ -1632,6 +1637,8 @@ impl FrameSlot {
             && self.view.gi_ready == gi_ready
             && self.view.reflections_ready == reflections_ready
             && !self.geometry.stale(&s.geometry_pipelines)
+            && self.tile_generation == s.secondary_tiles.generation()
+            && !s.secondary_tiles.can_grow()
             && self.volume_endpoints == Self::static_volume_endpoints(s)
     }
 
@@ -1673,6 +1680,8 @@ impl FrameSlot {
     pub(crate) fn new_recording(s: &InstalledScene, r: &Renderer, precision: ReadbackPrecision,
         history: Option<RayHistory>, volume_endpoints: bool) -> Result<Self> {
         let retained_transients = s.transients.retain();
+        // Read before the views bind a tile: a release while they are built leaves the slot outdated.
+        let tile_generation = s.secondary_tiles.generation();
         let retained_shadows = s.retain_shadows()?;
         let d = &r.device;
         // Storage bindings need one complete record even when there are no draws.
@@ -1875,12 +1884,15 @@ impl FrameSlot {
             warned_propagation_motion: false,
             _retained_shadows: retained_shadows,
             _retained_transients: retained_transients,
+            tile_generation,
             probe_collection: s.probes.as_ref().map(|_| s.transients.probe_collection.clone()),
             probe_submission: None,
             publication_error: s.transients.recording_error.clone(),
             canvas_paints: Vec::new(),
             solver_receipts: Vec::new(),
             publication_sequence: None,
+            #[cfg(target_os = "macos")]
+            after_delivery: Vec::new(),
             publication_checks: (s.has_media || s.compute.is_some() || s.displacement.is_some() || s.implicit_fields.iter().any(|f|!f.statuses.is_empty()) || !image_targets.is_empty()).then(||s.transients.publication_checks.clone()),
             simulation_checkpoint: None,
             retain_simulation_checkpoint: true,
@@ -2095,7 +2107,7 @@ impl FrameSlot {
         }
         // Direct slot resubmission can bypass matches_shot. Invalidate the
         // cached output and every dependent bundle together before reuse.
-        if self.geometry.stale(&s.geometry_pipelines) {
+        if self.geometry.stale(&s.geometry_pipelines) || self.tile_generation != s.secondary_tiles.generation() {
             s.refresh_frame_slot(r, self)?;
         }
         if !self.sequence_capture && let Some(done) = &self.completed {
@@ -2119,7 +2131,15 @@ impl FrameSlot {
         if r.test_compute_fault_frames.lock().unwrap().contains(&index) {
             s.compute.as_ref().expect("compute fault fixture").inject_geometric_exhaustion(r);
         }
-        self.submit_exposure(s, r, time, outputs).map_err(|error| {
+        let submitted = loop {
+            match self.submit_exposure(s, r, time, outputs) {
+                // Preparing this exposure needed the large tiles' memory. Nothing
+                // was recorded yet, and an installation releases them only once.
+                Err(error) if error.is::<crate::secondary_tiles::Released>() => s.refresh_frame_slot(r, self)?,
+                result => break result,
+            }
+        };
+        submitted.map_err(|error| {
             if crate::failure::cause::<crate::take_playback::InvalidTake>(&error).is_some() {
                 crate::failure::scene(anyhow::anyhow!("frame {index} at t={time}s: {error:#}"))
             } else {
@@ -2271,6 +2291,7 @@ impl FrameSlot {
             requests: sample_requests, times: sample_times } = exposure;
         let span = clock.span;
         let request_at = |numerator, denominator| clock.request_at(numerator, denominator);
+        let _tiles = s.secondary_tiles.record(self.tile_generation).ok_or(crate::secondary_tiles::Released)?;
         let _path_pool = s.uses_device_path_pool().then(|| r.path_pool.submit.lock().unwrap());
         if let Some(validation)=&self.environment_diagnostics {validation.clear(&r.queue);}
         if self.shader_error_readback.is_some() {
@@ -2424,10 +2445,6 @@ impl FrameSlot {
         };
         let upper_requests = volume_samples.iter().chain(&instance_samples).flatten()
             .map(|sample| sample.next.clone()).collect::<Vec<_>>();
-        let producer_requests = (!upper_requests.is_empty()).then(|| {
-            sample_requests.iter().chain(&upper_requests).cloned().collect::<Vec<_>>()
-        });
-        let producer_requests = producer_requests.as_deref().unwrap_or(&sample_requests);
         self.volume_generations = self.redo_sparse_cache
             .take()
             .filter(|(request, _)| request == &self.nominal_request)
@@ -2435,10 +2452,17 @@ impl FrameSlot {
             .unwrap_or_default();
         let mut producer_exposure = s.compute.as_ref().map(|compute| crate::compute::ExposureGuard::new(compute, &r.queue));
         if let Some(compute) = &s.compute {
-            let previous = sample_requests.iter().enumerate().map(|(i, request)| {
-                if let Some(endpoint) = i.checked_sub(count).and_then(|j| vector_endpoints.get(j)) { return Ok(endpoint.clone()); }
-                if self.exposure_cut { Ok(request.clone()) } else { request.previous(s.render.fps) }
+            let exposure_frame = self.open_exposure().cloned();
+            let sample_at = |request: &Request| compute::SampleTime::new(request.clone(), exposure_frame.as_ref());
+            let samples = sample_requests.iter().map(sample_at).collect::<Vec<_>>();
+            let producers = sample_requests.iter().chain(&upper_requests).map(sample_at).collect::<Vec<_>>();
+            // Only the control pass reports an open shutter's motion.
+            let motion = if exposure_frame.is_some() { count } else { 0 };
+            let previous = samples.iter().enumerate().skip(motion).map(|(i, sample)| {
+                if let Some(endpoint) = i.checked_sub(count).and_then(|j| vector_endpoints.get(j)) { return Ok(endpoint.into()); }
+                if self.exposure_cut { Ok(sample.clone()) } else { sample.previous(s.render.fps) }
             }).collect::<Result<Vec<_>>>()?;
+            let previous_placements = if self.compute.is_some() && !self.exposure_cut { &previous[count - motion..] } else { &[] };
             let mut wanted = self.sparse_exposure_requests(s, &sample_requests, first, &volume_samples)?;
             let mut pending = None;
             let generations = &mut self.volume_generations;
@@ -2447,7 +2471,7 @@ impl FrameSlot {
             let retained = span > 0. && (count > 1 || !upper_requests.is_empty())
                 && (compute.has_exposure_outputs() || !wanted.is_empty())
                 && crate::computed_geometry::prepare_exposure(
-                r, s, frames, compute, producer_requests, &previous, request_at(0, 1)?, self.compute.is_some(),
+                r, s, frames, compute, &producers, &previous, previous_placements, request_at(0, 1)?,
                 self.retain_simulation_checkpoint, &mut self.simulation_checkpoint,
                 |encoder, cursor, key| {
                     let Some(missing) = wanted.remove(key) else { return Ok(()); };
@@ -2467,11 +2491,11 @@ impl FrameSlot {
                 {
                     let mut cursor = compute.cursor.lock().expect("compute cursor poisoned");
                     if self.compute.is_some() {
-                        compute.plan_placement_requests(&mut cursor, &sample_requests, &upper_requests, self.exposure_cut)?;
-                        compute.prepare_placement_history(r, &mut cursor, &sample_requests,
+                        compute.plan_placement_requests(&mut cursor, &samples, &upper_requests, self.exposure_cut)?;
+                        compute.prepare_placement_history(r, &mut cursor, &samples,
                             self.exposure_cut, &mut self.simulation_checkpoint)?;
                     } else {
-                        compute.plan_requests(&mut cursor, producer_requests.iter().cloned())?;
+                        compute.plan_requests(&mut cursor, sample_requests.iter().chain(&upper_requests).cloned())?;
                     }
                 }
                 crate::computed_geometry::prepare_history(r, s, frames, &previous, &mut self.simulation_checkpoint)?;
@@ -2485,6 +2509,8 @@ impl FrameSlot {
         self.sample_segments.set_stop(self.stop_still.clone());
         let mut i = first;
         let mut query_slot = first;
+        #[cfg(target_os = "macos")]
+        let drawing = std::time::Instant::now();
         while i < count {
             // Finish the current sample as a complete exposure so that the
             // final fence, validation receipts and readbacks retire normally.
@@ -2516,7 +2542,12 @@ impl FrameSlot {
                     compute.consume_request(&mut cursor, req.clone())?;
                 }
             }
-            if i > first && s.path.is_some() && self.view.variants_pending() {
+            #[cfg(target_os = "macos")]
+            if i > first && !self.superseded() && let Some(path) = &s.path {
+                path.drawing_left(drawing.elapsed().mul_f64((count - i) as f64 / (i - first) as f64));
+            }
+            if i > first && s.path.is_some() && (self.view.variants_pending()
+                || self.view.path_ready_mask & (1u64 << crate::passes::path::stages::FOLDED_SURFACES) == 0) {
                 self.view.refresh_variants(s, r, &self.geometry)?;
             }
             self.view.sample_index = i;
@@ -2696,7 +2727,11 @@ impl FrameSlot {
         self.gpu_check(r)?;
         // The generic exposure is already queued. Even a worker that takes all
         // available compiler memory cannot delay creation of its pipelines.
-        if let Some(path) = &s.path { path.submitted(); }
+        if let Some(path) = &s.path {
+            path.submitted();
+            #[cfg(target_os = "macos")]
+            { self.after_delivery = if self.aborted_by_stop { Vec::new() } else { path.start_after_delivery() }; }
+        }
         if !self.aborted_by_stop {
             if let Some(exposure) = &mut producer_exposure { exposure.submitted(); }
         }
@@ -2733,6 +2768,28 @@ impl FrameSlot {
         image_changes.invalidate_all();
         image_changes.image_revision += 1;
     }
+    /// The nominal request of an exposure whose shutter is open.
+    fn open_exposure(&self) -> Option<&Request> {
+        let open = self.exposure_shutter.as_ref().is_some_and(|blur| blur.shutter > 0.);
+        open.then_some(&self.nominal_request)
+    }
+    pub(crate) fn sample_at(&self, request: &Request) -> compute::SampleTime {
+        compute::SampleTime::new(request.clone(), self.open_exposure())
+    }
+    /// What an exposure's captured volume fields are kept by. Row programs run
+    /// again per sample but never write them.
+    fn retained_sample(&self, request: &Request) -> compute::SampleTime {
+        self.sample_at(request).retained()
+    }
+    /// Colour samples of an open shutter report no motion: one pose stands for both.
+    pub(crate) fn reports_motion(&self) -> bool { self.view.nominal_sample || self.open_exposure().is_none() }
+    /// The pose that this sample's motion is measured from.
+    pub(crate) fn previous_sample(&self, s: &InstalledScene) -> Result<compute::SampleTime> {
+        if self.vector_endpoint_flags != 0 { return Ok((&self.previous_request).into()); }
+        let current = self.sample_at(&self.sample_request);
+        if self.exposure_cut { Ok(current) } else { current.previous(s.render.fps) }
+    }
+
     /// Select live fields to capture as the producers visit each shutter tick.
     fn sparse_exposure_requests(&mut self, s: &InstalledScene, requests: &[Request],
         first: usize, volume_samples: &[Option<compute::SimulationShutterSample>])
@@ -2742,10 +2799,10 @@ impl FrameSlot {
         let mut wanted = std::collections::BTreeMap::<compute::ComputeTimeKey, (Request, std::collections::BTreeSet<String>)>::new();
         for (index, request) in requests.iter().enumerate().skip(first) {
             let upper = volume_samples.get(index).and_then(Option::as_ref);
-            wanted.entry(compute.request_key(request)?).or_insert_with(|| (request.clone(), Default::default()))
+            wanted.entry(compute.request_key(self.retained_sample(request))?).or_insert_with(|| (request.clone(), Default::default()))
                 .1.extend(dense.sparse_lower(upper.is_some()).cloned());
             if let Some(sample) = upper {
-                wanted.entry(compute.request_key(&sample.next)?).or_insert_with(|| (sample.next.clone(), Default::default()))
+                wanted.entry(compute.request_key(self.retained_sample(&sample.next))?).or_insert_with(|| (sample.next.clone(), Default::default()))
                     .1.extend(dense.sparse_next.keys().cloned());
             }
         }
@@ -2968,8 +3025,8 @@ impl FrameSlot {
         // A simulated volume publishes generations, not sample times: the lower
         // generation is the state at the sample, the upper one the next tick.
         let (lower_key, upper_key) = match (&s.compute, &s.dense) {
-            (Some(compute), Some(_)) if !self.reuse_values => (Some(compute.request_key(&self.sample_request)?),
-                volume_sample.map(|sample| compute.request_key(&sample.next)).transpose()?),
+            (Some(compute), Some(_)) if !self.reuse_values => (Some(compute.request_key(self.retained_sample(&self.sample_request))?),
+                volume_sample.map(|sample| compute.request_key(self.retained_sample(&sample.next))).transpose()?),
             _ => (None, None),
         };
         let takes = s.compute.as_ref().and_then(|c| c.takes.as_ref());
@@ -2990,30 +3047,37 @@ impl FrameSlot {
             && s.dense.as_ref().is_some_and(crate::dense::Dense::has_dense_next);
         if !self.reuse_values {
         if let (Some(compute), Some(cursor)) = (&s.compute, compute_cursor.as_mut()) {
+            let current = self.sample_at(&self.sample_request);
+            let previous = self.previous_sample(s)?;
+            let next_volume = volume_sample.map(|sample| self.sample_at(&sample.next));
+            let next_instance = instance_sample.map(|sample| self.sample_at(&sample.next));
             if cursor.exposure.is_some() {
-                if self.compute.is_some() && !self.exposure_cut {
-                    compute.select_exposure_previous(&mut encoder, cursor, &self.previous_request)?;
+                let mut boundary = |encoder: &mut wgpu::CommandEncoder| self.sample_segments.cut(r, encoder);
+                // Beauty samples report no motion: their placements stand for both poses.
+                let history = self.view.nominal_sample && !self.exposure_cut;
+                if self.compute.is_some() && history {
+                    compute.select_exposure_previous(&mut encoder, cursor, &previous)?;
                 }
-                if let Some(volume_sample) = volume_sample.filter(|_| upper_pages) {
-                    compute.select_exposure_sample(&mut encoder, cursor, &volume_sample.next, crate::compute::ExposureRead::Frame)?;
+                if let Some(next) = next_volume.as_ref().filter(|_| upper_pages) {
+                    compute.select_exposure_sample(&mut encoder, cursor, next, crate::compute::ExposureRead::Frame, &mut boundary)?;
                     let dense = s.dense.as_ref().unwrap();
                     dense.capture_next(&mut encoder,&self.materials.as_ref().expect("dense frame table").records,
                         &self.volume_generations, lower_key.as_ref(), upper_key.as_ref());
                     anyhow::ensure!(upper_sparse_missing.is_empty(), "missing staged upper sparse generation");
                 }
-                if let Some(instance_sample) = instance_sample {
-                    compute.select_exposure_sample(&mut encoder, cursor, &instance_sample.next, crate::compute::ExposureRead::Frame)?;
+                if let Some(next) = &next_instance {
+                    compute.select_exposure_sample(&mut encoder, cursor, next, crate::compute::ExposureRead::Frame, &mut boundary)?;
                     compute.capture_instance_shutter(&mut encoder, self.compute.as_ref().unwrap());
                 }
-                compute.select_exposure_sample(&mut encoder, cursor, &self.sample_request, crate::compute::ExposureRead::Frame)?;
-                if self.compute.is_some() && self.exposure_cut {
+                compute.select_exposure_sample(&mut encoder, cursor, &current, crate::compute::ExposureRead::Frame, &mut boundary)?;
+                if self.compute.is_some() && !history {
                     compute.snapshot_placement_previous(&mut encoder);
                 }
             } else {
                 if self.compute.is_some() {
                     compute.consume_request(cursor,self.previous_request.clone())?;
-                    if !self.exposure_cut && !compute.restore_placement_history(&mut encoder,cursor,&self.previous_request)? {
-                        if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &self.previous_request, |encoder| {
+                    if !self.exposure_cut && !compute.restore_placement_history(&mut encoder,cursor,&previous)? {
+                        if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &previous, |encoder| {
                             self.sample_segments.cut(r, encoder);
                         })? {
                             if self.simulation_checkpoint.is_none() { self.simulation_checkpoint = Some(checkpoint); }
@@ -3021,8 +3085,8 @@ impl FrameSlot {
                         compute.snapshot_placement_previous(&mut encoder);
                     }
                 }
-                if let Some(volume_sample) = volume_sample.filter(|_| upper_pages) {
-                    if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &volume_sample.next, |encoder| {
+                if let Some(next) = next_volume.as_ref().filter(|_| upper_pages) {
+                    if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, next, |encoder| {
                         self.sample_segments.cut(r, encoder);
                     })? && self.simulation_checkpoint.is_none() {
                         self.simulation_checkpoint = Some(checkpoint);
@@ -3035,22 +3099,22 @@ impl FrameSlot {
                             |name|upper_sparse_missing.contains(name),&mut encoder,&mut self.sample_segments)?);
                     }
                 }
-                if let Some(instance_sample) = instance_sample {
-                    if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &instance_sample.next, |encoder| {
+                if let Some(next) = &next_instance {
+                    if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, next, |encoder| {
                         self.sample_segments.cut(r, encoder);
                     })? && self.simulation_checkpoint.is_none() {
                         self.simulation_checkpoint = Some(checkpoint);
                     }
                     compute.capture_instance_shutter(&mut encoder, self.compute.as_ref().unwrap());
                 }
-                if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &self.sample_request, |encoder| {
+                if let Some(checkpoint) = compute.advance_with(&mut encoder, cursor, &current, |encoder| {
                     self.sample_segments.cut(r, encoder);
                 })? {
                     // At most one bounded host snapshot per exposure, including shutter strata.
                     if self.simulation_checkpoint.is_none() { self.simulation_checkpoint = Some(checkpoint); }
                 }
                 if self.compute.is_some() {
-                    compute.retain_placement_history(&mut encoder,cursor,&self.sample_request)?;
+                    compute.retain_placement_history(&mut encoder,cursor,&current)?;
                     if self.exposure_cut {compute.snapshot_placement_previous(&mut encoder);}
                 }
             }
@@ -3119,7 +3183,9 @@ impl FrameSlot {
         if self.reuse_values && !s.implicit_fields.is_empty() {
             if let (Some(compute), Some(cursor)) = (&s.compute, compute_cursor.as_mut()) {
                 if cursor.exposure.is_some() {
-                    compute.select_exposure_sample(&mut encoder, cursor, &self.sample_request, crate::compute::ExposureRead::Frame)?;
+                    let current = compute::SampleTime::new(self.sample_request.clone(), self.open_exposure());
+                    compute.select_exposure_sample(&mut encoder, cursor, current, crate::compute::ExposureRead::Frame,
+                        &mut |encoder| self.sample_segments.cut(r, encoder))?;
                 }
             }
         }
@@ -3132,9 +3198,10 @@ impl FrameSlot {
             } else if self.view.sample_index + self.view.sample_batch_count == self.view.sample_count {
                 // Only nominal controls follow final color. Previous placement
                 // can share a full snapshot with an earlier beauty sample.
-                let mut pending = vec![compute.request_key(&self.nominal_request)?];
+                let nominal = compute::SampleTime::new(self.nominal_request.clone(), self.open_exposure());
+                let mut pending = vec![compute.request_key(&nominal)?];
                 if self.compute.is_some() && !self.exposure_cut {
-                    pending.push(compute.request_key(&self.nominal_request.previous(s.render.fps)?)?);
+                    pending.push(compute.request_key(nominal.previous(s.render.fps)?)?);
                 }
                 cursor.release_exposure_inputs(&pending);
             }
@@ -3399,6 +3466,12 @@ impl FrameSlot {
                     } else {
                         self.sample_window.and_then(|w| w.denoise)
                     };
+                    // Only post passes and nominal controls follow the last colour
+                    // sample. A new denoiser workspace may need the tiles' memory.
+                    if filter != Some(false) && self.view.post.denoiser.as_ref().is_some_and(|stage| stage.needs_workspace(r)) {
+                        self.denoise_ms.finish_ms += self.sample_segments.interop(r, &mut encoder, "secondary tiles spent").1;
+                        s.secondary_tiles.spend();
+                    }
                     if self.sequence_capture && filter != Some(false)
                         && let Some(stage) = &self.view.post.denoiser
                     {
@@ -3619,7 +3692,9 @@ impl FrameSlot {
         if capture { image_changes.image_revision += 1; }
         self.cpu_ms = start.elapsed().as_secs_f64() * 1000.;
         if let (Some(compute), Some(cursor)) = (&s.compute, compute_cursor.as_mut()) {
-            compute.restore_exposure_canonical(&mut encoder, cursor);
+            // The next sample poses its placements from the saved state again.
+            if last_sample { compute.restore_exposure_canonical(&mut encoder, cursor); }
+            else { compute.restore_exposure_columns(&mut encoder, cursor); }
         }
         Ok(encoder)
     }
@@ -3735,6 +3810,11 @@ impl FrameSlot {
     fn with_frame_failure(&self, error: anyhow::Error) -> anyhow::Error {
         attach_frame_failure(error, || self.failed_frame())
     }
+    /// A stop has been requested, so the caller will not deliver this picture.
+    #[cfg(target_os = "macos")]
+    fn superseded(&self) -> bool {
+        self.stop_still.as_ref().is_some_and(|flag| flag.requested())
+    }
     /// Probe scenes share captures across slots. Collect their frames in submission
     /// order. An out-of-order collection leaves the slot pending for a later call.
     pub fn collect_readback(&mut self, r: &Renderer) -> Result<FrameReadback> {
@@ -3743,6 +3823,14 @@ impl FrameSlot {
                 "collect earlier probe frames in submission order and replay any rejected producer before collecting this frame");
         }
         let output = self.collect_checked(r, CollectionPurpose::Deliver)?;
+        #[cfg(target_os = "macos")]
+        {
+            let stages = std::mem::take(&mut self.after_delivery);
+            // The caller drops a stopped picture, and its replacement may be waiting.
+            if !self.superseded() {
+                for stage in stages { stage.submitted(); }
+            }
+        }
         if let (Some(order), Some(_)) = (&self.probe_collection, self.probe_submission.take()) {
             order.lock().unwrap().accepted += 1;
         }
@@ -4956,6 +5044,42 @@ mod profiling_tests {
             assert_eq!(builds(2), 1, "a steady exposure builds once (instanced={instanced}): {rebuilds:?}");
             assert!(builds(1) > builds(2), "appearance must rebuild (instanced={instanced}): {rebuilds:?}");
             assert!(builds(3) > builds(2), "disappearance must rebuild (instanced={instanced}): {rebuilds:?}");
+        }
+        renderer.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn program_rows_rebuild_the_tlas_at_every_shutter_sample() -> Result<()> {
+        // A row that wraps to the start of its path mid-exposure crosses the
+        // scene. Refits keep it in its old subtree, whose bounds then cover
+        // everything, and only the program knows which rows wrapped.
+        let renderer = crate::test_renderer()?;
+        let value = serde_json::json!({
+            "version":2,
+            "render":{"resolution":[16,16],"fps":4,"duration":3,"motion_blur":{"shutter":0.8},
+                "settings":{"integrator":"raster","samples":4,"seed":11,"denoiser":null,"fast_gi":null,"shadow_method":"ray"}},
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,-3],[1,-1,-3],[0,1,-3]]},
+                "offsets":{"type":"vec3","data":vec![[0,0,0];64]}},
+            "geometry":{"triangle":{"attributes":{"POSITION":"p"}}},
+            "programs":{"move":{"schedule":"frame","dispatch":64,"source":
+                "import vork; struct Inputs {}; void compute(ComputeContext c, Inputs i) {uint k=c.id.x; at_store(k,float3(100.*frac(c.time*.3+float(k)/64.),0.,0.));}"}},
+            "materials":{"move":{"program":"move","inputs":{"at":{"buffer":"offsets"}}}},
+            "nodes":[{"type":"camera"},{"type":"light","shape":"sun","energy":3.141593},
+                {"type":"mesh","geometry":"triangle","instances":{"attributes":{"TRANSLATION":"offsets"}}}]
+        });
+        let installed = renderer.install(vork_scene::v2::from_test_value(value)?, Path::new("."))?;
+        let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+        for time in [0.5, 1.] {
+            let before = slot.rays.as_ref().map_or((0, 0), |rays| (rays.rebuilds, rays.refits));
+            slot.submit(&installed, &renderer, time)?;
+            slot.collect(&renderer)?;
+            let rays = slot.rays.as_ref().unwrap();
+            let (rebuilds, refits) = (rays.rebuilds - before.0, rays.refits - before.1);
+            let metal = renderer.adapter_info.backend == wgpu::Backend::Metal;
+            assert!(if metal { rebuilds == 1 && refits >= 3 } else { rebuilds >= 4 && refits == 0 },
+                "exposure at {time}: {rebuilds} builds, {refits} refits");
         }
         renderer.errors.check()?;
         Ok(())

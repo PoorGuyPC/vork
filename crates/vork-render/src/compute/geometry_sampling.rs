@@ -437,11 +437,11 @@ impl Inputs {
             at, &mut samples, &mut values, &mut worlds)?;
         let nodes = values::SampledNodes::new(&self.nodes, &values);
         Ok(consume(&|root| {
-            if let Some((asset, child)) = root.imported_pose {
-                let source = &self.assets[asset];
+            if let Some(imported) = &root.imported_pose {
+                let source = &self.assets[imported.asset];
                 let pose = source.scene_pose(&samples, &self.animation, &worlds, &nodes[source.owner].node);
                 let mut placed = root.clone();
-                placed.local *= pose.worlds[child];
+                placed.local *= pose.worlds[imported.node];
                 ColliderFrame::sample(&placed, &nodes, &worlds)
             } else {
                 ColliderFrame::sample(root, &nodes, &worlds)
@@ -954,7 +954,8 @@ impl Inputs {
             }
             writeln!(
                 code,
-                "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>) {{let i=id.x;if(i>={count}u) {{return;}}"
+                "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>) {{let i=id.x+id.y*{}u;if(i>={count}u) {{return;}}",
+                constants::DISPATCH_ROW * 64
             )?;
             for (binding, offset, width) in semantics {
                 ensure!(
@@ -1210,11 +1211,7 @@ impl Inputs {
                     let mut pass = encoder.begin_compute_pass(&Default::default());
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &data.bind, &[]);
-                    pass.dispatch_workgroups(
-                        data.deform.count.div_ceil(constants::DEFORM_GROUP),
-                        1,
-                        1,
-                    );
+                    crate::passes::deform::dispatch_vertices(&mut pass, data.deform.count, 1);
                 }
             }
             if !job.displacement_first {
@@ -1224,7 +1221,8 @@ impl Inputs {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(scatter);
                 pass.set_bind_group(0, bind, &[]);
-                pass.dispatch_workgroups(job.count.div_ceil(64), 1, 1);
+                let [groups, rows] = constants::group_rows(job.count, 64);
+                pass.dispatch_workgroups(groups, rows, 1);
             }
             if let (Some(table), Some((source, offset, bytes))) =
                 (&self.reference, &job.reference_copy)

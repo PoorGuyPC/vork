@@ -29,6 +29,8 @@ struct Coordinates {
 #endif
     float3 position_dx; float3 position_dy;
     float3 material_filter;
+    // How this evaluation reads opacity (vork_material_table.slang).
+    uint opacity_use;
     float4 shadow_offset;
     float2 uv_dx; float2 uv_dy; float2 uv1_dx; float2 uv1_dy;
     float3 rest_dx; float3 rest_dy;
@@ -38,7 +40,7 @@ struct Coordinates {
 // Attribute storage is invocation-local scratch: evaluating another surface (for
 // example a shadow candidate) replaces it. Bind the receiver at each stage entry.
 MaterialUv surface_material_context(Varying v, Coordinates k) {
-    let m=material_uv(v,k.uv_dx,k.uv_dy,k.uv1_dx,k.uv1_dy,k.material_filter);
+    let m=material_uv(v,k.uv_dx,k.uv_dy,k.uv1_dx,k.uv1_dy,k.material_filter,k.opacity_use);
 #if VORK_ATTRIBUTES > 0
     for(uint a=0u;a<VORK_ATTRIBUTES;a++) { material_attribute_dx[a]=k.attribute_dx[a];material_attribute_dy[a]=k.attribute_dy[a]; }
 #endif
@@ -58,7 +60,7 @@ Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incide
     let winding=face*select(dot(face,incident)>=0.,1.,-1.)*select(object_front,1.,-1.);
     v.NORMAL=winding_normal(v.NORMAL,winding);
     let geometric=surface_geometric(v,object_front);
-    Coordinates k;k.material_filter=float3(0.);k.shadow_offset=float4(0.);
+    Coordinates k;k.material_filter=float3(0.);k.opacity_use=MATERIAL_AT_POINT;k.shadow_offset=float4(0.);
     let uv1=v.TEXCOORD_1;
     k.position_dx=ddx(v.world);k.position_dy=ddy(v.world);
     k.uv_dx=ddx(v.TEXCOORD_0);k.uv_dy=ddy(v.TEXCOORD_0);k.uv1_dx=ddx(uv1);k.uv1_dy=ddy(uv1);
@@ -384,7 +386,35 @@ Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v,
     c.geometry_opacity=opacity;
     Surface s={};s.front_facing=object_front;s.closure=c;s.geometric=geometric;s.view=view;s.discarded=discarded;
     s.strand=v.TANGENT.xyz;s.weight=1.;s.lobes=1u;s.normal=n;
-    return finish_surface_at<V>(record,v,P.apply(v,s,k,lobe));
+    let texture_scale=material_texture_scale;
+    if(P.surface) {material_texture_scale=program_texture_scale(record,k.opacity_use);}
+    let applied=P.apply(v,s,k,lobe);
+    material_texture_scale=texture_scale;
+    return finish_surface_at<V>(record,v,applied);
+}
+// A program's lit stage reads its images as its surface stage did.
+Surface apply_lit_stage<P:IProgram>(Varying v, Surface s, Coordinates k, SurfaceLighting lighting) {
+    let texture_scale=material_texture_scale;
+    material_texture_scale=program_texture_scale(material_record(v.object),k.opacity_use);
+    let lit=P.apply_lit(v,s,k,lighting);
+    material_texture_scale=texture_scale;
+    return lit;
+}
+// An opaque raster slot is shaded once, at the middle of its covered samples. That point can lie in a hole of a program's
+// opacity, and the colour there is no colour of the surface: a Blend divides its lobes by its opacity, and any program may
+// derive its colour from it. The program is then evaluated once `again`, at a covered sample and at the point where that
+// sample was decided. A `layer` of a blend takes its opacity from the evaluation, so zero just leaves it out.
+// Both evaluators of slots follow this: slot_surface (decoupled.slang) and Programs::camera_eval_unit.
+uint slot_opacity_use(bool layer, bool again) {return layer ? MATERIAL_AVERAGE : again ? MATERIAL_AT_POINT : MATERIAL_COVERED;}
+bool slot_missed(Coordinates k, float opacity) {return k.opacity_use==MATERIAL_COVERED && opacity<=0.;}
+interface ISlotCoverage { uint words(); uint word(uint index); }
+// The first sample that a slot covers, or all ones.
+uint first_covered_sample<C:ISlotCoverage>(C slot) {
+    for(uint i=0u;i<slot.words();i++) {
+        let bits=slot.word(i);
+        if(bits!=0u) {return i*32u+firstbitlow(bits);}
+    }
+    return 0xffffffffu;
 }
 float3 surface_geometric(Varying v, bool object_front) {return finite_unit_normal(v.NORMAL,float3(0.,0.,1.))*select(object_front,1.,-1.);}
 Surface surface<V:IVariant, P:IProgram>(Varying v, bool front) {return surface<V,P>(v,front,0u);}
@@ -403,6 +433,9 @@ Surface surface<V:IVariant, P:IProgram>(Varying v, bool front, uint lobe, out Co
     let view=camera_view(v.world,frame);
     // Derivatives first: everything after the record read is non-uniform.
     k=raster_coordinates(v,object_front,view);
+    // Coverage samples of a program are points: its opacity need not be linear in the image.
+    let record=material_records[material_record(v.object)];
+    k.opacity_use=material_coverage(record).blends() || record.tag.x==0u ? MATERIAL_AVERAGE : MATERIAL_AT_POINT;
     let s=surface_at<V,P>(v,object_front,view,k,Lobe(lobe,0.));
     if (V.has_mask) {return raster_coverage(v,s,index,count);}
     return s;
@@ -410,9 +443,9 @@ Surface surface<V:IVariant, P:IProgram>(Varying v, bool front, uint lobe, out Co
 // The alpha-tested camera coverage rule (masked depth and visibility): sidedness,
 // evaluated opacity, and hashed alpha for sample `index` of `count`.
 bool masked_covers(Varying v, bool front, uint index, uint count) {
-    let opacity=material_opacity<Unspecialized>(v,material_uv(v));
+    let opacity=sample_opacity(v,material_uv(v));
     if (!material_covers<Unspecialized>(v,front) || opacity<=0.) {return false;}
-    return material_records[material_record(v.object)].extra.y!=2. || raster_accepts(v,opacity,index,count);
+    return !material_coverage(material_record(v.object)).hashed() || raster_accepts(v,opacity,index,count);
 }
 // The same rule for a program's coverage (its surface stage).
 bool program_covers<P:IProgram>(Varying v, bool front, uint index, uint count) {
@@ -428,7 +461,7 @@ bool raster_accepts(Varying v, float opacity, uint index, uint count) {
 }
 Surface raster_coverage(Varying v, Surface s, uint index, uint count) {
     s.discarded |= s.closure.geometry_opacity<=0.;
-    if (material_records[material_record(v.object)].extra.y==2.) {
+    if (material_coverage(material_record(v.object)).hashed()) {
         s.discarded |= !raster_accepts(v,s.closure.geometry_opacity,index,count);
         s.closure.geometry_opacity=1.;
     }

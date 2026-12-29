@@ -108,6 +108,8 @@ pub(crate) struct Frame {
     initial: wgpu::Buffer,
     identity: Option<wgpu::Buffer>,
     history: History,
+    /// The current columns, for a sample whose pose stands for both.
+    still: std::sync::OnceLock<Vec<wgpu::Buffer>>,
 }
 impl Mesh {
     pub(crate) fn source_names(&self) -> &[String] { &self.sources }
@@ -603,7 +605,7 @@ impl Mesh {
         if identities {
             let other = format!("atomicLoad(&identity[{pose_base}u+(entry-1u)*5u])");
             let claim = crate::row_identity::claim("identity", 0, id_slots, "atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])", &other, "atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_DUPLICATE_ID);");
-            writeln!(code,"@compute @workgroup_size({}) fn map_ids(@builtin(global_invocation_id) g:vec3<u32>) {{let row=g.x;if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {{return;}} let id=atomicLoad(&identity[{pose_base}u+row*5u]);{claim}}}",constants::DEFORM_GROUP)?;
+            writeln!(code,"@compute @workgroup_size({}) fn map_ids(@builtin(global_invocation_id) g:vec3<u32>) {{let row=g.x+g.y*{}u;if(row>=atomicLoad(&bounds[BOUNDS_PREVIOUS_COUNT])) {{return;}} let id=atomicLoad(&identity[{pose_base}u+row*5u]);{claim}}}",constants::DEFORM_GROUP,constants::DISPATCH_ROW*constants::DEFORM_GROUP)?;
         }
         let mut history_code = code.clone();
         for name in &sources {
@@ -795,6 +797,7 @@ pub(crate) fn resources(r: &Renderer, s: &InstalledScene) -> Result<Vec<Option<F
                 history: if s.compute.as_ref().is_some_and(|compute| compute.has_simulation()) {
                     mesh.history.clone()
                 } else { Default::default() },
+                still: Default::default(),
             }))
         })
         .collect()
@@ -830,21 +833,24 @@ fn snapshot_sources(r: &Renderer, mesh: &Mesh, frame: &Frame, encoder: &mut wgpu
 /// Evaluate the union of current and historical requests in scene-time order.
 pub(crate) fn prepare_exposure(
     r: &Renderer, s: &InstalledScene, frames: &[Option<Frame>], compute: &compute::Compute,
-    samples: &[vork_time::Request], previous: &[vork_time::Request], shutter_open: vork_time::Request,
-    placement: bool, retain_checkpoint: bool,
+    samples: &[compute::SampleTime], previous: &[compute::SampleTime], placements: &[compute::SampleTime],
+    shutter_open: vork_time::Request, retain_checkpoint: bool,
     checkpoint: &mut Option<compute::Checkpoint>,
     mut capture: impl FnMut(&mut wgpu::CommandEncoder, &compute::Cursor, &compute::ComputeTimeKey) -> Result<()>,
 ) -> Result<bool> {
     #[cfg(test)]
     if compute.cursor.lock().unwrap().test_legacy_shutter { return Ok(false); }
 
-    let mut times = samples.iter().chain(previous).map(|time| Ok((time.exact()?, time)))
-        .collect::<Result<Vec<_>>>()?;
-    times.sort_by(|a, b| a.0.compare(&b.0));
-    let canonical = compute.request_key(times.last().unwrap().1)?;
-    let keys = samples.iter().map(|time| compute.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
-    let placement_keys = previous.iter().filter(|_| placement)
-        .map(|time| compute.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
+    // Historical poses first, so that the exposure's own frame is the last one reached.
+    let mut times = previous.iter().chain(placements).cloned().chain(samples.iter().map(compute::SampleTime::retained))
+        .map(|time| Ok((compute.exposure_order(&time)?, time))).collect::<Result<Vec<_>>>()?;
+    times.sort_by(|a, b| compute::compare_order(&a.0, &b.0));
+    let mut times: Vec<_> = times.into_iter().map(|(_, time)| time).collect();
+    times.extend(compute.exposure_frame_after(times.last().unwrap())?);
+    let canonical = compute.request_key(times.last().unwrap())?.retained();
+    let mut keys = samples.iter().map(|time| Ok(compute.request_key(time)?.retained())).collect::<Result<BTreeSet<_>>>()?;
+    keys.insert(canonical.clone());
+    let placement_keys = placements.iter().map(|time| compute.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
     let geometry = frames.iter().zip(&s.computed_geometry)
         .filter_map(|(frame, mesh)| frame.as_ref().zip(mesh.as_ref())).collect::<Vec<_>>();
     // History is needed on either execution path. Reserve the missing buffers
@@ -867,13 +873,13 @@ pub(crate) fn prepare_exposure(
     let Some(exposure) = compute.allocate_exposure(&keys, &placement_keys, canonical) else { return Ok(false); };
 
     let mut cursor = compute.cursor.lock().unwrap();
-    compute.plan_exposure(&mut cursor, shutter_open, times[0].1, last_tick, retain_checkpoint)?;
+    compute.plan_exposure(&mut cursor, shutter_open, &times, last_tick, retain_checkpoint)?;
     let mut encoder = r.device.create_command_encoder(&Default::default());
-    let mut pending = keys;
-    pending.extend(placement_keys);
-    for (_, time) in times {
+    let (mut pending, mut pending_placements) = (keys, placement_keys);
+    for time in &times {
         let key = compute.request_key(time)?;
-        let current = pending.remove(&key);
+        let current = key == key.retained() && pending.remove(&key);
+        let placement = pending_placements.remove(&key);
         let mut historical = Vec::new();
         for (&(frame, mesh), reserved) in geometry.iter().zip(&mut reserved) {
             let key = compute.geometry_time_key(&mesh.sources, time)?;
@@ -881,7 +887,7 @@ pub(crate) fn prepare_exposure(
                 historical.push((frame, mesh, key, buffers));
             }
         }
-        if !current && historical.is_empty() { continue; }
+        if !current && !placement && historical.is_empty() { continue; }
         let saved = compute.advance_with(&mut encoder, &mut cursor, time, |encoder| {
             let next = r.device.create_command_encoder(&Default::default());
             crate::command_finish::Segments::submit(&r.queue, std::mem::replace(encoder, next));
@@ -891,11 +897,13 @@ pub(crate) fn prepare_exposure(
             compute.save_exposure_sample(&mut encoder, &exposure, &key);
             capture(&mut encoder, &cursor, &key)?;
         }
+        if placement { compute.save_exposure_previous(&mut encoder, &exposure, &key); }
         for (frame, mesh, key, buffers) in historical {
             copy_history(mesh, &mut encoder, &buffers);
             frame.history.lock().unwrap().insert(key, buffers);
         }
     }
+    compute.save_placement_poses(&mut encoder, &mut cursor);
     crate::command_finish::Segments::submit(&r.queue, encoder);
     cursor.exposure = Some(exposure);
     Ok(true)
@@ -903,7 +911,7 @@ pub(crate) fn prepare_exposure(
 
 /// Retain only geometry source columns at the exposure's historical times.
 /// The submission owner calls this before any current shutter state is consumed.
-pub(crate) fn prepare_history(r: &Renderer, s: &InstalledScene, frames: &[Option<Frame>], times: &[vork_time::Request], checkpoint: &mut Option<compute::Checkpoint>) -> Result<()> {
+pub(crate) fn prepare_history(r: &Renderer, s: &InstalledScene, frames: &[Option<Frame>], times: &[compute::SampleTime], checkpoint: &mut Option<compute::Checkpoint>) -> Result<()> {
     if !frames.iter().any(Option::is_some) { return Ok(()); }
     let compute = s.compute.as_ref().context("computed geometry schedule")?;
     let mut cursor = compute.cursor.lock().unwrap();
@@ -913,8 +921,8 @@ pub(crate) fn prepare_history(r: &Renderer, s: &InstalledScene, frames: &[Option
         let keys: BTreeSet<_> = times.iter().map(|t| compute.geometry_time_key(&mesh.sources,t)).collect::<Result<_>>()?;
         frame.history.lock().unwrap().retain(|key,_| keys.contains(key));
     }
-    let mut times=times.iter().map(|t|Ok((t.exact()?,t))).collect::<Result<Vec<_>>>()?;
-    times.sort_by(|a,b|a.0.compare(&b.0));times.dedup_by(|a,b|a.0==b.0);
+    let mut times=times.iter().map(|t|Ok((compute.exposure_order(t)?,t))).collect::<Result<Vec<_>>>()?;
+    times.sort_by(|a,b|compute::compare_order(&a.0,&b.0));times.dedup_by(|a,b|a.0==b.0);
     let mut encoder = r.device.create_command_encoder(&Default::default());
     for (_,time) in times {
         let missing = frames.iter().enumerate().any(|(i,frame)| frame.as_ref().is_some_and(|frame| {
@@ -945,8 +953,8 @@ pub(crate) fn evaluate(
     frames: &[Option<Frame>],
     cached: &[Option<(Vec3, Vec3)>],
     changes: &mut values::ChangeTracker,
-    time: &vork_time::Request,
-    previous: &vork_time::Request,
+    time: &compute::SampleTime,
+    previous: Option<&compute::SampleTime>,
     checkpoint: &mut Option<compute::Checkpoint>,
 ) -> Result<Vec<Option<(Vec3, Vec3)>>> {
     if !frames.iter().any(Option::is_some) {
@@ -963,7 +971,7 @@ pub(crate) fn evaluate(
             label: Some("computed geometry before visibility"),
         });
     let mut advance =
-        |encoder: &mut wgpu::CommandEncoder, cursor: &mut compute::Cursor, t: &vork_time::Request| -> Result<()> {
+        |encoder: &mut wgpu::CommandEncoder, cursor: &mut compute::Cursor, t: &compute::SampleTime| -> Result<()> {
             // Retain the two generations bracketing each current publication.
             // Previous-frame arithmetic can request the preceding canonical tick
             // at a float boundary. Copies observe only ticks already executing.
@@ -990,15 +998,23 @@ pub(crate) fn evaluate(
             Ok(())
         };
     if cursor.exposure.is_some() {
-        compute.select_exposure_sample(&mut encoder, &mut cursor, time, compute::ExposureRead::Geometry)?;
+        compute.select_exposure_sample(&mut encoder, &mut cursor, time, compute::ExposureRead::Geometry, &mut |encoder| {
+            let next = r.device.create_command_encoder(&Default::default());
+            crate::command_finish::Segments::submit(&r.queue, std::mem::replace(encoder, next));
+        })?;
     } else {
         advance(&mut encoder, &mut cursor, time)?;
     }
     for (i,frame) in frames.iter().enumerate() {
         let Some(frame) = frame else {continue};
         let mesh = s.computed_geometry[i].as_ref().unwrap();
-        snapshot_sources(r,mesh,frame,&mut encoder,compute.geometry_time_key(&mesh.sources,time)?);
+        if previous.is_some() {
+            snapshot_sources(r,mesh,frame,&mut encoder,compute.geometry_time_key(&mesh.sources,time)?);
+        } else {
+            copy_history(mesh, &mut encoder, frame.still.get_or_init(|| history_buffers(r, mesh)));
+        }
     }
+    let motion_from = previous.unwrap_or(time);
     for (name, version) in &cursor.publications {
         changes.observe_stream(name, *version);
     }
@@ -1013,8 +1029,8 @@ pub(crate) fn evaluate(
         let mesh = s.computed_geometry[i].as_ref().unwrap();
         let (cur_sub_dt, prev_sub_dt) = if mesh.has_point_velocity {
             (
-                compute.point_shutter_elapsed(&mesh.sources, time)?,
-                compute.point_shutter_elapsed(&mesh.sources, previous)?,
+                compute.point_shutter_elapsed(&mesh.sources, &time.time)?,
+                compute.point_shutter_elapsed(&mesh.sources, &motion_from.time)?,
             )
         } else {
             (0.0f32, 0.0f32)
@@ -1026,7 +1042,7 @@ pub(crate) fn evaluate(
         }
         if compute.varying(&mesh.position_sources) {
             compute.geometry_time_key(&mesh.sources,time)?.append(&mut key);
-            compute.geometry_time_key(&mesh.sources,previous)?.append(&mut key);
+            compute.geometry_time_key(&mesh.sources,motion_from)?.append(&mut key);
         }
         if mesh.has_point_velocity {
             key.extend(cur_sub_dt.to_bits().to_le_bytes());
@@ -1075,7 +1091,10 @@ pub(crate) fn evaluate(
                 let history = frame.history.lock().unwrap();
                 let bind;
                 let selected = if pose == 1 {
-                    let buffers = history.get(&compute.geometry_time_key(&mesh.sources,previous)?).context("missing planned geometry pose")?;
+                    let buffers = match previous {
+                        Some(previous) => history.get(&compute.geometry_time_key(&mesh.sources,previous)?),
+                        None => frame.still.get(),
+                    }.context("missing planned geometry pose")?;
                     let inputs: Vec<_> = buffers.iter().chain(mesh.inputs[mesh.history_ranges.len()..].iter())
                         .chain([&frame.geometry.output.buffer,&frame.geometry.previous_output.buffer,frame.geometry.attributes.as_ref().unwrap(),&frame.bounds]).chain(frame.identity.iter()).chain(frame.geometry.previous_attributes.iter()).chain(frame.geometry.point_poses.iter()).collect();
                     let entries: Vec<_> = inputs.iter().enumerate().map(|(i,b)| entry(i as u32,b.as_entire_binding())).collect();
@@ -1096,7 +1115,8 @@ pub(crate) fn evaluate(
                 for &i in &active {
                     let mesh=s.computed_geometry[i].as_ref().unwrap();let Some(pipeline)=&mesh.id_pipeline else {continue};
                     pass.set_pipeline(pipeline);pass.set_bind_group(0,&frames[i].as_ref().unwrap().bind,&[]);
-                    pass.dispatch_workgroups(mesh.id_count.div_ceil(constants::DEFORM_GROUP),1,1);
+                    let [groups,rows]=constants::group_rows(mesh.id_count,constants::DEFORM_GROUP);
+                    pass.dispatch_workgroups(groups,rows,1);
                 }
             }
         }
@@ -1126,7 +1146,7 @@ pub(crate) fn evaluate(
         }
         if compute.varying(&mesh.position_sources) {
             compute.geometry_time_key(&mesh.sources,time)?.append(&mut key);
-            compute.geometry_time_key(&mesh.sources,previous)?.append(&mut key);
+            compute.geometry_time_key(&mesh.sources,motion_from)?.append(&mut key);
         }
         if mesh.has_point_velocity {
             key.extend(cur_sub_dt.to_bits().to_le_bytes());
@@ -1142,7 +1162,8 @@ pub(crate) fn evaluate(
         }
         changes.changed(values::ChangeKey::ComputedPositions(i), &key);
     }
-    compute.restore_exposure_canonical(&mut encoder, &mut cursor);
+    // The frame's other readers use the same placement run.
+    compute.restore_exposure_columns(&mut encoder, &mut cursor);
     let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
     drop(cursor);
     r.errors.check()?;
@@ -1351,12 +1372,12 @@ mod tests {
             "fast_gi":null,"reflections":"environment"}));
         let installed = r.install(serde_json::from_value(value)?, Path::new("."))?;
         let compute = installed.compute.as_ref().unwrap();
-        let samples = [0.5_f32.into(), 0.625_f32.into(), 0.75_f32.into()];
-        let previous = [0_f32.into(), 0.25_f32.into()];
+        let samples = [0.5_f32, 0.625, 0.75].map(compute::SampleTime::from);
+        let previous = [0_f32, 0.25].map(compute::SampleTime::from);
 
         let frames = resources(&r, &installed)?;
         let mut checkpoint = None;
-        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint, |_, _, _| Ok(()))?);
+        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, &[], 0.5_f32.into(), true, &mut checkpoint, |_, _, _| Ok(()))?);
         let (optional, required) = (
             compute.cursor.lock().unwrap().test_exposure_bytes(),
             frames.iter().flatten().flat_map(|frame| {
@@ -1366,11 +1387,11 @@ mod tests {
         {
             let mut cursor = compute.cursor.lock().unwrap();
             let mut encoder = r.device.create_command_encoder(&Default::default());
-            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[0], compute::ExposureRead::Frame)?;
+            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[0], compute::ExposureRead::Frame, &mut |_| ())?;
             cursor.release_exposure_inputs(&[compute.request_key(&samples[1])?]);
             let controls = cursor.test_exposure_bytes();
             assert!(controls < optional);
-            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[1], compute::ExposureRead::Frame)?;
+            compute.select_exposure_sample(&mut encoder, &mut cursor, &samples[1], compute::ExposureRead::Frame, &mut |_| ())?;
             cursor.release_exposure_inputs(&[]);
             let retained = cursor.test_exposure_bytes();
             assert!(retained > 0 && retained < controls);
@@ -1385,7 +1406,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let (status, budget) = gpu_memory::test_exposure_budget(capacity, || {
-            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint, |_, _, _| Ok(()))
+            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, &[], 0.5_f32.into(), true, &mut checkpoint, |_, _, _| Ok(()))
         });
         eprintln!("capacity={capacity}, optional={optional}, required={required}, refused_optional={}, overcommitted_history={}",
             budget.refused_optional, budget.overcommitted_history);
@@ -1410,7 +1431,7 @@ mod tests {
         let after = vork_time::Request::Authored("1000000001/1000000000".parse()?);
         assert_eq!(before.numeric()?, after.numeric()?);
         let compute = s.compute.as_ref().unwrap();
-        assert!(compute.request_key(&after)? != compute.request_key(&1_f32.into())?);
+        assert!(compute.request_key(&after)? != compute.request_key(1_f32)?);
         let outputs = ReadbackOutputs { color:true, ..Default::default() };
         slot.submit_outputs(&s,&r,&before,outputs)?;
         let visible = slot.collect(&r)?.rgba;
@@ -1420,6 +1441,32 @@ mod tests {
         assert!(visible[center].saturating_sub(absent[center]) > 30);
         slot.submit_outputs(&s,&r,&before,outputs)?;
         assert_eq!(slot.collect(&r)?.rgba[center],visible[center]);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn shutter_samples_share_one_geometry_history() -> Result<()> {
+        let r = crate::test_renderer()?;
+        for points in [true, false] {
+            let retained = |samples: u32| -> Result<usize> {
+                let mut value = scene(points);
+                value["render"]["motion_blur"] = json!({"shutter": 0.5});
+                v2::replace_integrator(&mut value, json!({"integrator": "path", "samples": samples, "denoiser": null}));
+                let s = r.install(serde_json::from_value(value)?, Path::new("."))?;
+                let mut slot = s.create_frame_slot(&r, Default::default())?;
+                let outputs = ReadbackOutputs { color: true, motion: true, ..Default::default() };
+                for frame in 1..4 {
+                    slot.submit_outputs(&s, &r, vork_time::Request::Frame(frame, s.render.fps), outputs)?;
+                    slot.collect(&r)?;
+                }
+                let poses = slot.geometry_chain.computed_frames().iter().flatten()
+                    .map(|frame| frame.history.lock().unwrap().len()).max().unwrap();
+                Ok(poses)
+            };
+            let (few, many) = (retained(4)?, retained(32)?);
+            assert_eq!(few, many, "retained poses must not grow with the samples, points={points}");
+            assert!(many <= 2, "the frame and the one before it, points={points}: {many}");
+        }
         Ok(())
     }
     #[test]
@@ -1484,7 +1531,7 @@ void compute(ComputeContext c, Inputs i) {
             let (expected, _) = render(&baked, strata, true)?;
             eprintln!("{strata} strata: {baseline_dispatches} -> {dispatches} frame dispatches");
             assert_eq!(dispatches, 49, "advance once through producer frames 0 through 48");
-            assert!(baseline_dispatches > dispatches);
+            assert_eq!(baseline_dispatches, 49, "every sample belongs to frame 48, so no shutter order steps back");
             let actual_color = actual.linear_rgba.as_ref().unwrap();
             let baseline_color = baseline.linear_rgba.as_ref().unwrap();
             let expected_color = expected.linear_rgba.as_ref().unwrap();
@@ -1747,7 +1794,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
             "state":["p","color","uv","heat","width","live"],"init":["initialize"],"steps":["move"]});
         v2::replace_integrator(&mut value, json!({"integrator":"raster","samples":1,
             "fast_gi":null,"reflections":"environment"}));
-        let samples = |tick: u32| [tick, tick + 2].map(|i| vork_time::Request::Numeric(i as f32 / 32.));
+        let samples = |tick: u32| [tick, tick + 2].map(|i| compute::SampleTime::from(i as f32 / 32.));
         let mut retry_ticks = Vec::new();
         for starts in [&[95, 95, 95, 99][..], &[118, 95, 95][..]] {
             // A fresh installation prevents the forward test from supplying
@@ -1759,7 +1806,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
                 let frames = resources(&r, &installed)?;
                 let before = compute.cursor.lock().unwrap().replay_ticks;
                 assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(start),
-                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, true, &mut checkpoint, |_, _, _| Ok(()))?);
+                    &samples(start - 4), &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, &mut checkpoint, |_, _, _| Ok(()))?);
                 let mut cursor = compute.cursor.lock().unwrap();
                 cursor.exposure = None;
                 let ticks = cursor.replay_ticks - before;
@@ -1794,7 +1841,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
             "state":["p","color","uv","heat","width","live"],"init":["initialize"],"steps":["move"]});
         v2::replace_integrator(&mut value, json!({"integrator":"raster","samples":1,
             "fast_gi":null,"reflections":"environment"}));
-        let samples = |tick: u32| [tick, tick + 2].map(|i| vork_time::Request::Numeric(i as f32 / 32.));
+        let samples = |tick: u32| [tick, tick + 2].map(|i| compute::SampleTime::from(i as f32 / 32.));
 
         // One-shot frame at tick 0 allocates and retains no resident checkpoint.
         let installed = r.install(serde_json::from_value(value.clone())?, Path::new("."))?;
@@ -1802,8 +1849,8 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let frames = resources(&r, &installed)?;
         let mut checkpoint = None;
         let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
-            prepare_exposure(&r, &installed, &frames, compute, &samples(4), &samples(0),
-                (3.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))
+            prepare_exposure(&r, &installed, &frames, compute, &samples(4), &samples(0), &samples(0),
+                (3.0_f32 / 32.).into(), false, &mut checkpoint, |_, _, _| Ok(()))
         });
         assert!(prepared?);
         assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
@@ -1822,15 +1869,15 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let mut checkpoint = None;
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
-            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (94.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91), &samples(91),
+                (94.0_f32 / 32.).into(), false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         let frames = resources(&r, &installed)?;
         let before = compute.cursor.lock().unwrap().replay_ticks;
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
-            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (94.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91), &samples(91),
+                (94.0_f32 / 32.).into(), false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         {
             let ticks = compute.cursor.lock().unwrap().replay_ticks - before;
@@ -1850,11 +1897,11 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let frames = resources(&r, &installed)?;
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
-            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
-                (95.0_f32 / 32.).into(), true, true, &mut checkpoint, |_, _, _| Ok(()))?);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91), &samples(91),
+                (95.0_f32 / 32.).into(), true, &mut checkpoint, |_, _, _| Ok(()))?);
             let mut cursor = compute.cursor.lock().unwrap();
             for sample in samples(95) {
-                compute.consume_request(&mut cursor, sample)?;
+                compute.consume_request(&mut cursor, sample.time)?;
             }
         }
         assert!(compute.cursor.lock().unwrap().test_resident_count() > 0,
@@ -1863,8 +1910,8 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let before = compute.cursor.lock().unwrap().replay_ticks;
         let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
-            prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
-                (98.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))
+            prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95), &samples(95),
+                (98.0_f32 / 32.).into(), false, &mut checkpoint, |_, _, _| Ok(()))
         });
         assert!(prepared?);
         assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
@@ -1877,8 +1924,8 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let before_retry = compute.cursor.lock().unwrap().replay_ticks;
         {
             let _guard = compute::ExposureGuard::new(compute, &r.queue);
-            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
-                (98.0_f32 / 32.).into(), true, false, &mut checkpoint, |_, _, _| Ok(()))?);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95), &samples(95),
+                (98.0_f32 / 32.).into(), false, &mut checkpoint, |_, _, _| Ok(()))?);
         }
         {
             let ticks = compute.cursor.lock().unwrap().replay_ticks - before_retry;
@@ -1920,10 +1967,10 @@ void compute(ComputeContext ctx,Inputs inputs) {
         let mut changes=values::ChangeTracker::default();
         let mut cached=vec![None;frames.len()];
         for (time,previous) in [(0.375,0.),(0.5,0.125),(0.625,0.25)] {
-            cached=evaluate(&r,&s,&frames,&cached,&mut changes,&vork_time::Request::Numeric(time),&vork_time::Request::Numeric(previous),&mut checkpoint)?;
+            cached=evaluate(&r,&s,&frames,&cached,&mut changes,&compute::SampleTime::from(time),Some(&compute::SampleTime::from(previous)),&mut checkpoint)?;
         }
         assert_eq!(compute.cursor.lock().unwrap().replay_ticks-before,3,"historical gathers replayed the simulation");
-        evaluate(&r,&s,&frames,&cached,&mut changes,&vork_time::Request::Numeric(1.),&vork_time::Request::Numeric(0.25),&mut checkpoint)?;
+        evaluate(&r,&s,&frames,&cached,&mut changes,&compute::SampleTime::from(1.),Some(&compute::SampleTime::from(0.25)),&mut checkpoint)?;
         let crossed=compute.cursor.lock().unwrap().replay_ticks;
         prepare_history(&r,&s,&frames,&[0.875_f32.into()],&mut checkpoint)?;
         assert_eq!(compute.cursor.lock().unwrap().replay_ticks,crossed,"the preceding published generation was replayed");

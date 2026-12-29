@@ -1,33 +1,13 @@
 """CPU checks of historical build admission and ABI-qualified runtime discovery."""
-import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECK = ROOT / "scripts/check-macos-reader"
 
 
 class MacReaderTests(unittest.TestCase):
-    def test_historical_and_release_cfgs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            receipt = root / "build.jsonl"
-            receipt.write_text("")
-            def check(*args):
-                return subprocess.run([sys.executable, CHECK, *args], cwd=root, capture_output=True)
-            self.assertEqual(check("--historical").stdout.strip(), b"false")
-            self.assertEqual(check("--historical", "--build", receipt).returncode, 0)
-            self.assertNotEqual(check("--build", receipt).returncode, 0)
-            native = root / "crates/vork-render/native/hwdecode/metal.m"
-            native.parent.mkdir(parents=True)
-            native.touch()
-            self.assertEqual(check("--historical").stdout.strip(), b"true")
-            self.assertNotEqual(check("--historical", "--build", receipt).returncode, 0)
-            receipt.write_text("shader cache diagnostic\n" + json.dumps(dict(reason="build-script-executed", package_id="vork-render", cfgs=["vork_vtdecode"])) + "\n")
-            self.assertEqual(check("--build", receipt).returncode, 0)
 
     def test_local_runtime_directory_is_excluded_from_distribution(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -114,6 +114,7 @@ struct RecordedNotices {
     full: HashSet<Arc<RenderWarning>>,
     requests: HashSet<WarningRequest>,
     codes: HashSet<&'static str>,
+    printed_losses: HashSet<[String; 3]>,
 }
 
 #[derive(Eq)]
@@ -214,7 +215,9 @@ impl Collector {
                 let first_code = notices.codes.insert(warning.code);
                 notices.requests.insert(WarningRequest(warning.clone()));
                 let repeat_frame = !first_code && warning_frame(&warning.requested).is_some();
-                if print && !repeat_frame && !(self.defer_receipt_lines && warning_receipt_line(warning.code)) {
+                let repeat_loss = warning.code == IMPORT_LOSS && !notices.printed_losses.insert(
+                    [warning.requested["file"].to_string(), warning.requested["field"].to_string(), warning.dropped.clone()]);
+                if print && !repeat_frame && !repeat_loss && !(self.defer_receipt_lines && warning_receipt_line(warning.code)) {
                     print_warning(warning);
                 }
             }
@@ -328,6 +331,13 @@ pub(crate) fn scoped_diagnostic(code: &'static str, subject: serde_json::Value, 
 pub(crate) fn dropped(code: &'static str, requested: serde_json::Value, dropped: String) {
     emit(Notice::Warning(Arc::new(RenderWarning { code, requested, dropped })));
 }
+/// Every importer's report that a file asks for something the picture will not
+/// show: where in the file (`path`, `field`) and what is shown instead. Each
+/// place is recorded; the console prints one place per file, field and result.
+pub(crate) fn import_loss(file: &Path, path: &str, field: &str, result: impl Into<String>) {
+    dropped(IMPORT_LOSS, serde_json::json!({"file": source_name(file), "path": path, "field": field}), result.into());
+}
+pub(crate) const IMPORT_LOSS: &str = "asset_import";
 pub(crate) fn dropped_once(code: &'static str, requested: serde_json::Value, dropped: String) {
     emit(Notice::WarningOnce(Arc::new(RenderWarning { code, requested, dropped })));
 }
@@ -380,10 +390,11 @@ fn presentation(code: &str) -> Presentation {
         // - Very closely spaced parallel panes can be classified as coplanar.
         | "object_sealed_in_glass"
         | "near_black_frame"
-        | "font_collection_face_unavailable"
+        | "font_face_unavailable"
         | "rig_weight_in_gated_layer"
         | "motion_blur_unavailable"
         | "motion_blur_copies"
+        | "motion_blur_program"
         | "previs_motion_blur"
         | "clay_custom_materials"
         | "unverified_glass_cavity"
@@ -735,6 +746,31 @@ mod tests {
             let stderr = String::from_utf8(output.stderr)?;
             assert_eq!(stderr.matches("REQUESTED EFFECT DROPPED [transparent_crossing_limit]").count(), 1, "{stderr}");
             assert_eq!(stderr.matches("REQUESTED EFFECT DROPPED [missing_image]").count(), 2, "{stderr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_losses_keep_every_place_and_print_each_reason_once_per_file() -> anyhow::Result<()> {
+        const CHILD: &str = "VORK_TEST_IMPORT_LOSS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let collector = Collector::default();
+            let _scope = collector.enter();
+            for file in ["a.fbx", "b.usda"] {
+                for material in 0..5 {
+                    import_loss(Path::new(file), &format!("/Materials/{material}"), "Shininess", "Softer highlight.");
+                }
+                import_loss(Path::new(file), "/Lamp", "light", "Only the transform is imported.");
+            }
+            assert_eq!(collector.snapshot().len(), 12);
+        } else {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "warnings::tests::import_losses_keep_every_place_and_print_each_reason_once_per_file", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr)?;
+            assert_eq!(stderr.matches("Softer highlight.").count(), 2, "{stderr}");
+            assert_eq!(stderr.matches("Only the transform is imported.").count(), 2, "{stderr}");
         }
         Ok(())
     }

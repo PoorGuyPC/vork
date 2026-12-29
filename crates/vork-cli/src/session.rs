@@ -1353,7 +1353,7 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
         // malformed request, and the session goes on to the next request.
         let read = match vork_scene::diagnostics::too_deep(line.as_bytes(), vork_scene::MAX_JSON_DEPTH + 1, "request") {
             Some(refusal) => Err(refusal.context(vork_render::failure::FailureKind::Scene)),
-            None => vork_scene::diagnostics::read_value(line.as_bytes()).map_err(|error| usage(anyhow::anyhow!("request is not a JSON object: {error}"))),
+            None => vork_scene::diagnostics::read_value(line.as_bytes()).map_err(|error| usage(anyhow::anyhow!("request cannot be read as JSON: {error}"))),
         };
         let mut value: serde_json::Value = match read {
             Ok(value) => value,

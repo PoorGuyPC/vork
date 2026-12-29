@@ -63,6 +63,84 @@ pub(crate) fn units_read_lookups<'a>(units:impl IntoIterator<Item=&'a super::Sta
     Ok(false)
 }
 
+/// Which bits of four settings words stay zero for a whole installation:
+/// `propagation.x`, `sampling.z` and `sampling.w` of the path settings, and
+/// `camera_program.z` of the frame.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unset([u32; 4]);
+
+#[cfg(any(target_os = "macos", test))]
+const MEDIA: u32 = super::layout::HAS_MEDIA | super::layout::VOLUME_SOURCES;
+#[cfg(any(target_os = "macos", test))]
+const PHOTONS: u32 = super::layout::PHOTON_PASS | super::layout::PHOTON_CAUSTICS;
+#[cfg(any(target_os = "macos", test))]
+const CATCHERS: u32 = super::layout::CATCHER_PASS | super::layout::CATCHER_FILM;
+// camera_program::selection: spectral, sensor, authored rays, dispersion only.
+#[cfg(any(target_os = "macos", test))]
+const CAMERA: u32 = 1 | 4 | 8 | 32;
+
+/// Surface tests that are false while their bit is unset:
+/// function, index into `Unset`, bit, and the exact test Slang emits.
+#[cfg(any(target_os = "macos", test))]
+const UNSET_TESTS: &[(&str, usize, u32, &str)] = &[
+    ("has_media", 0, super::layout::HAS_MEDIA, "->path_settings_0->propagation_0.x) & 2U) != 0U;"),
+    ("has_volume_sources", 0, super::layout::VOLUME_SOURCES, "->path_settings_0->propagation_0.x) & 8U) != 0U;"),
+    ("photon_pass", 1, super::layout::PHOTON_PASS, "->path_settings_0->sampling_0.z) & 16777216U) != 0U;"),
+    ("photon_caustics_enabled", 1, super::layout::PHOTON_CAUSTICS, "->path_settings_0->sampling_0.z) & 33554432U) != 0U;"),
+    ("catcher_pass", 2, super::layout::CATCHER_PASS, "->path_settings_0->sampling_0.w) & 32U) != 0U;"),
+    ("has_catcher_film", 2, super::layout::CATCHER_FILM, "->path_settings_0->sampling_0.w) & 64U) != 0U;"),
+    ("spectral_camera", 3, 1, "->frame_0->camera_program_0.z) & 1U) != 0U;"),
+    ("arrival_sensor", 3, 4, "->frame_0->camera_program_0.z) & 4U) != 0U;"),
+    ("authored_camera", 3, 8, "->frame_0->camera_program_0.z) & 8U) != 0U;"),
+    ("visible_spectral_sampling", 3, 32, "->frame_0->camera_program_0.z) & 44U) == 32U;"),
+];
+
+#[cfg(any(target_os = "macos", test))]
+impl Unset {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn installed(medium: bool, queues: super::StageQueues, catchers: bool, spectral: bool,
+        cameras: &[crate::camera_program::Instance]) -> Self {
+        let plain_cameras = !spectral
+            && cameras.iter().all(|camera| camera.standard_camera && !camera.spectral && !camera.sensor);
+        Self([
+            if medium || queues.volume_emitters { 0 } else { MEDIA },
+            if queues.photons { 0 } else { PHOTONS },
+            if catchers { 0 } else { CATCHERS },
+            if plain_cameras { CAMERA } else { 0 },
+        ])
+    }
+
+    /// Whether a recording's settings still leave every one of these bits zero.
+    pub(super) fn holds(self, settings: &super::PathUniform, camera: u32) -> bool {
+        let words = [settings.propagation[0], settings.sampling[2], settings.sampling[3], camera];
+        self.0.iter().zip(words).all(|(unset, word)| unset & word == 0)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Unset {
+    /// Hold the tests of unset bits as constants, so Apple's compiler drops the
+    /// features behind them. On an M4 the tests cost 8 to 20% of a sample.
+    /// Returns nothing when no test changes.
+    fn fold(self, source: &str) -> Option<String> {
+        let mut folded = source.to_owned();
+        for &(name, word, bit, test) in UNSET_TESTS {
+            if self.0[word] & bit == 0 { continue; }
+            let Some(start) = folded.find(&format!("\nbool {name}_0(")) else { continue; };
+            let Some(length) = folded[start..].find("\n}") else { continue; };
+            let function = &folded[start..start + length];
+            let Some((signature, body)) = function.split_once("\n{\n") else { continue; };
+            // Any other form keeps its runtime test.
+            if body.starts_with("    return ((") && body.ends_with(test) && body.lines().count() == 1 {
+                let constant = format!("{signature}\n{{\n    return false;");
+                folded.replace_range(start..start + length, &constant);
+            }
+        }
+        (folded != source).then_some(folded)
+    }
+}
+
 // Keep leading MSL floating-point pragmas (such as fp contract(off)) before
 // assembly directives and headers so they cover the entire translation unit.
 fn with_assembly_prefix(source: &str, assembly: &str) -> String {
@@ -286,6 +364,28 @@ fn specialized(code: &[super::StageCode]) -> Result<(String, wgpu::ShaderMathMod
 pub(super) fn pipeline(r:&crate::Renderer, layout:&wgpu::PipelineLayout,scene:&crate::slang_forward::SlangScene,mode:u32,code:&[super::StageCode],capacity:(u32,u32), specialize:bool)->Result<crate::graph::TraceVariant> {
     let plan = super::metal_caller_plan(mode, code[0].callable_table, code.len() > 1);
     pipeline_with_table(r, layout, mode, code, capacity, specialize, plan.table, super::metal_coverage_required(scene, mode), scene.stage_active_callables(mode))
+}
+
+#[cfg(all(test, target_os="macos"))]
+pub(crate) static FOLDED_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A Surface program with the tests of `scene.unset` held as constants, or
+/// nothing where that leaves the ordinary program.
+#[cfg(target_os="macos")]
+pub(super) fn folded_pipeline(compiler: &crate::pipelines::Compiler, layout: &wgpu::PipelineLayout, scene: &crate::slang_forward::SlangScene,
+    mode: u32, code: &[super::StageCode], capacity: (u32, u32)) -> Result<Option<wgpu::ComputePipeline>> {
+    let plan = super::metal_caller_plan(mode, code[0].callable_table, code.len() > 1);
+    let source = std::str::from_utf8(&code[0].bytes)?;
+    let StageSources { caller, caller_math_mode, functions } = stage_sources(source, code, capacity, plan.table,
+        super::metal_coverage_required(scene, mode), scene.stage_active_callables(mode))?;
+    if functions.is_some() { return Ok(None); }
+    scene.unset.fold(&caller)
+        .inspect(|_| {
+            #[cfg(test)]
+            FOLDED_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .map(|source| compiler.background_path_stage(layout, &source, None, super::GROUP_WIDTH, caller_math_mode))
+        .transpose()
 }
 
 #[cfg(target_os="macos")]
@@ -691,6 +791,158 @@ using namespace metal;
         ];
         let (_, specialized_mode) = specialized(&mixed)?;
         assert_eq!(specialized_mode, wgpu::ShaderMathMode::Safe);
+        Ok(())
+    }
+
+    // Slang chooses the spelling that `fold` matches. If a new Slang or an edit
+    // changes it, the program would silently go back to testing at every hit.
+    #[test]
+    fn surface_sources_fold_every_unset_test() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let metal = crate::slang_forward::PathTarget::metal_for_test(dir.path());
+        for response in [crate::slang_forward::SurfaceResponse::default(), crate::slang_forward::SurfaceResponse::Base] {
+            let mut scene = crate::slang_forward::SlangScene::queued_mesh();
+            scene.surface_response = response;
+            let code = scene.path_stage_units(&metal, &crate::programs::Programs::default(),
+                crate::slang_forward::SURFACE_STAGE, false, None, false)?;
+            let source = std::str::from_utf8(&code[0].bytes)?;
+            assert_eq!(Unset::default().fold(source), None);
+            let folded = Unset([MEDIA, PHOTONS, CATCHERS, CAMERA]).fold(source).context("nothing folded")?;
+            assert_eq!(folded.lines().count(), source.lines().count());
+            for &(name, word, bit, _) in UNSET_TESTS {
+                ensure!(source.contains(&format!("\nbool {name}_0(")), "{name} is not emitted");
+                let body = |text: &str| {
+                    let start = text.find(&format!("\nbool {name}_0(")).unwrap();
+                    text[start..].lines().nth(3).unwrap().to_owned()
+                };
+                assert_ne!(body(source), "    return false;", "{name}");
+                assert_eq!(body(&folded), "    return false;", "{name}");
+                // One bit folds only its own test.
+                let mut one = [0; 4];
+                one[word] = bit;
+                let one = Unset(one).fold(source).with_context(|| name.to_owned())?;
+                assert_eq!(one.lines().zip(source.lines()).filter(|(a, b)| a != b).count(), 1, "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_programs_need_every_folded_setting_unset() {
+        let unset = Unset([MEDIA, PHOTONS, CATCHERS, CAMERA]);
+        let holds = |words: [u32; 4]| {
+            let mut settings: super::super::PathUniform = bytemuck::Zeroable::zeroed();
+            [settings.propagation[0], settings.sampling[2], settings.sampling[3]] = [words[0], words[1], words[2]];
+            unset.holds(&settings, words[3])
+        };
+        assert!(holds([0; 4]));
+        // Settings no test reads may change freely.
+        assert!(holds([!MEDIA, !PHOTONS, !CATCHERS, !CAMERA]));
+        for &(name, word, bit, _) in UNSET_TESTS {
+            let mut words = [0; 4];
+            words[word] = bit;
+            assert!(!holds(words), "{name}");
+        }
+        assert!(Unset::default().0.iter().all(|&bits| bits == 0));
+    }
+
+    /// Diffuse, metal and glass panels over a floor, lit by a sun and the world.
+    #[cfg(target_os = "macos")]
+    fn panels(catcher: bool) -> Result<vork_scene::v2::Scene> {
+        let panel = |material: &str, x: f32| serde_json::json!({"type":"mesh","geometry":"quad","materials":[material],
+            "translation":[x,1,0],"rotation":[0.5,0.1,0,0.86],"scale":[0.7,0.7,0.7]});
+        Ok(vork_scene::v2::from_test_value(serde_json::json!({
+            "version":2,
+            "render":{"resolution":[96,64],"background":[0.3,0.4,0.6],"settings":{"integrator":"path","samples":16,"denoiser":null}},
+            "geometry":{"quad":{"topology":"triangles","attributes":{"POSITION":{"type":"vec3",
+                "data":[[-1,0,1],[1,0,1],[1,0,-1],[-1,0,1],[1,0,-1],[-1,0,-1]]}}}},
+            "materials":{"floor":{"inputs":{"base_color":[0.5,0.45,0.4]}},
+                "paint":{"inputs":{"base_color":[0.8,0.1,0.05],"specular_roughness":0.3,"coat_weight":1}},
+                "metal":{"inputs":{"base_color":[0.9,0.8,0.5],"base_metalness":1,"specular_roughness":0.2}},
+                "glass":{"inputs":{"base_weight":0,"transmission_weight":1}}},
+            "nodes":[{"type":"camera","name":"camera","translation":[0,2.2,6],"rotation":[-0.0998,0,0,0.995]},
+                {"type":"light","shape":"sun","energy":3,"rotation":[-0.5,0.2,0,0.84]},
+                {"type":"mesh","geometry":"quad","materials":["floor"],"scale":[4,4,4],"is_shadow_catcher":catcher},
+                panel("paint",-1.6), panel("metal",0.), panel("glass",1.6)]
+        }))?)
+    }
+
+    // The folded program computes the same light, but Apple's fast math may
+    // round it differently. Anything beyond rounding is a wrong picture.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a Metal ray-query GPU, pinned Slang and VORK_GPU_TESTS=1"]
+    fn metal_contract_folded_surfaces_keep_the_picture() -> Result<()> {
+        use std::sync::Arc;
+        fn install(r: &Arc<crate::Renderer>, scene: vork_scene::v2::Scene) -> Result<crate::InstalledScene> {
+            r.install_with_options(scene, std::path::Path::new("."), crate::InstallOptions {
+                variants: crate::pipelines::VariantCompile::Background, renderer_arc: Some(r.clone()), ..Default::default() })
+        }
+        fn draw(r: &crate::Renderer, installed: &crate::InstalledScene, slot: &mut crate::FrameSlot) -> Result<Vec<[f32; 4]>> {
+            let folded = installed.path.as_ref().unwrap().trace.folded.surface.as_ref();
+            let waiting = folded.is_some_and(|stage| stage.pending_after_submit());
+            slot.submit_outputs(installed, r, 0., crate::ReadbackOutputs {
+                float: crate::FloatOutputs { color: true, ..Default::default() }, ..Default::default() })?;
+            assert_eq!(waiting, folded.is_some_and(|stage| stage.pending_after_submit()), "nothing is built while a picture is drawn");
+            slot.collect(r)?.linear_rgba.context("linear pixels")
+        }
+        fn folded(installed: &crate::InstalledScene) -> bool {
+            let folded = &installed.path.as_ref().unwrap().trace.folded;
+            folded.surface.as_ref().is_some_and(|stage| stage.ready() && stage.current(true).is_some())
+        }
+        // The two programs may round differently, because Metal's fast math
+        // sees different code. The accepted limit is one part in a million (of 1
+        // for darker values). One step of a 16-bit output is 15 times that.
+        // The programs change only between frames or sample batches, never
+        // within one, so no edge can show inside a picture.
+        fn same_light(a: &[[f32; 4]], b: &[[f32; 4]], what: &str) {
+            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                for (a, b) in a.iter().zip(b) {
+                    assert!((a - b).abs() <= 1e-6 * a.abs().max(1.), "{what}, pixel {index}: {a} and {b}");
+                }
+            }
+        }
+
+        let r = Arc::new(crate::test_renderer()?);
+        let mut installed = install(&r, panels(false)?)?;
+        let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        assert!(!folded(&installed), "the first picture must not wait for the folded program");
+        // A newer request replaces this picture after its submission.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        slot.stop_still = Some(stop.clone());
+        slot.submit_outputs(&installed, &r, 0., crate::ReadbackOutputs {
+            float: crate::FloatOutputs { color: true, ..Default::default() }, ..Default::default() })?;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        slot.collect(&r)?;
+        assert!(installed.path.as_ref().unwrap().trace.folded.surface.as_ref().unwrap().pending_after_submit(),
+            "a dropped picture must not start a build");
+        drop(slot);
+        let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        let ordinary = draw(&r, &installed, &mut slot)?;
+        r.compiler.settle()?;
+        assert!(folded(&installed), "the folded program must be ready");
+        same_light(&ordinary, &draw(&r, &installed, &mut slot)?, "after the swap");
+
+        // Back on the ordinary program nothing of the folded one remains.
+        drop(slot);
+        installed.path.as_mut().unwrap().trace.folded = Default::default();
+        let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        assert!(ordinary == draw(&r, &installed, &mut slot)?, "the ordinary program must draw its first picture again");
+        drop((slot, installed));
+
+        // An edit that sets a folded bit draws as in a session that never folded it.
+        let mut pictures = Vec::new();
+        for r in [r, Arc::new(crate::test_renderer()?)] {
+            let installed = install(&r, panels(true)?)?;
+            assert_eq!(installed.path.as_ref().unwrap().trace.folded.unset.0[2], 0, "catcher tests must stay");
+            let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            let first = draw(&r, &installed, &mut slot)?;
+            r.compiler.settle()?;
+            same_light(&first, &draw(&r, &installed, &mut slot)?, "catcher after the swap");
+            pictures.push(first);
+        }
+        assert!(pictures[0] == pictures[1], "a kept renderer and a fresh one must draw the same catcher");
+        assert!(pictures[0] != ordinary, "the catcher must change the picture");
         Ok(())
     }
 

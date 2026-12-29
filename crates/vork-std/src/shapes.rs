@@ -839,7 +839,7 @@ pub(crate) fn evaluate(function: &str, argument: &str) -> Result<String> {
         "revolve" => eval_revolve,
         _ => bail!("unknown standard-library function {function}; see vork help std"),
     };
-    let parsed: Value = serde_json::from_str(argument)?;
+    let parsed = vork_scene::diagnostics::read_options(argument.as_bytes())?;
     let map = parsed
         .as_object()
         .context("options must be an object")?;

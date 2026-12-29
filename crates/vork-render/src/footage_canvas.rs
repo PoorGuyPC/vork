@@ -52,6 +52,7 @@ struct Session {
     ready: Option<mpsc::Receiver<Result<Arc<PreparedImage>>>>,
     worker: Option<thread::JoinHandle<()>>,
     next: usize,
+    force_hd: bool,
 }
 
 impl Drop for Session {
@@ -72,6 +73,7 @@ impl Session {
         straight: bool,
         opaque: bool,
         next: usize,
+        force_hd: bool,
     ) -> Result<Self> {
         let (sender, ready) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -124,6 +126,7 @@ impl Session {
                 ready: Some(ready),
                 worker: Some(worker),
                 next,
+                force_hd,
             }),
             Err(error) => Err(error.into()),
         }
@@ -297,7 +300,11 @@ impl CanvasDecoder {
         let preceding = previous
             .filter(|&p| p > index)
             .map(|p| index.saturating_sub(p - index));
+        let force_hd = video.force_hd_default(index)?;
         let session = &mut self.session;
+        if session.as_ref().is_some_and(|s| s.force_hd != force_hd) {
+            *session = None;
+        }
         let anchor = if from_start { None } else { video.pixel_anchor(index, session.as_ref().map_or(0, |s| s.next))? };
         let start = anchor.map_or(0, |(i, _)| i);
         if session
@@ -306,8 +313,8 @@ impl CanvasDecoder {
         {
             *session = None;
             let filter = *self.filter.get_or_insert_with(|| canvas_filter(video.opaque));
-            let (child, input, next) = video.start_pixels(anchor, Some(filter), hardware)?;
-            *session = Some(Session::start(child, input, video.size, straight, video.opaque, next)?);
+            let (child, input, next) = video.start_pixels(anchor, Some(filter), hardware, force_hd)?;
+            *session = Some(Session::start(child, input, video.size, straight, video.opaque, next, force_hd)?);
         }
         let mut live = session.take().unwrap();
         loop {
@@ -320,7 +327,7 @@ impl CanvasDecoder {
                 .with_context(|| {
                     format!("decode video {} frame {}", video.path.display(), live.next)
                 })?;
-            if preceding == Some(live.next) && live.next != index {
+            if preceding == Some(live.next) && live.next != index && video.force_hd_default(live.next)? == force_hd {
                 self.predicted = Some((live.next, frame.clone()));
             }
             live.next += 1;

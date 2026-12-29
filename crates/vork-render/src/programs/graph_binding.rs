@@ -88,7 +88,14 @@ mod tests {
         let scene = v2::Scene::from_json(
             br#"{
             "version":2, "nodes":[{"type":"camera"}],
+            "images":{"wall":{"file":"wall.png"}},
             "materials":{
+                "even":{"graph":{"nodes":{"brick":{"op":"image","image":"wall"},"red":{"op":"extract","in":{"node":"brick"},"index":0},
+                    "bg":{"op":"open_pbr_surface","geometry_opacity":0.5},"fg":{"op":"open_pbr_surface","geometry_opacity":0.5}},
+                    "surface":{"op":"mix_surfaces","bg":{"node":"bg"},"fg":{"node":"fg"},"mix":{"node":"red"}}}},
+                "uneven":{"graph":{"nodes":{"brick":{"op":"image","image":"wall"},"red":{"op":"extract","in":{"node":"brick"},"index":0},
+                    "bg":{"op":"open_pbr_surface","geometry_opacity":0.25},"fg":{"op":"open_pbr_surface","geometry_opacity":0.5}},
+                    "surface":{"op":"mix_surfaces","bg":{"node":"bg"},"fg":{"node":"fg"},"mix":{"node":"red"}}}},
                 "solid":{"graph":{"surface":{"op":"open_pbr_surface","geometry_opacity":1}}},
                 "partial":{"graph":{"surface":{"op":"open_pbr_surface","geometry_opacity":0.5}}},
                 "glass":{"graph":{"surface":{"op":"open_pbr_surface","transmission_weight":1}}},
@@ -111,9 +118,38 @@ mod tests {
             ))
         };
         let solid = facts("solid")?;
-        assert!(solid.same_transport(facts("paint")?));
-        assert!(!solid.same_transport(facts("partial")?));
-        assert!(!solid.same_transport(facts("glass")?));
+        assert!(solid.same_transport(&facts("paint")?));
+        assert!(!solid.same_transport(&facts("partial")?));
+        assert!(!solid.same_transport(&facts("glass")?));
+        // The mixing picture reaches the opacity of only one of them, which its installed handle says.
+        assert!(!facts("even")?.same_transport(&facts("uneven")?));
+        Ok(())
+    }
+
+    #[test]
+    fn another_opacity_image_is_another_binding_however_many_there_are() -> Result<()> {
+        let facts = |mask: usize, weight: f32| -> Result<_> {
+            let mut images = serde_json::Map::new();
+            let mut nodes = serde_json::Map::new();
+            for i in 0..70 {
+                images.insert(format!("i{i:02}"), serde_json::json!({"file":format!("{i}.png")}));
+                nodes.insert(format!("p{i:02}"), serde_json::json!({"op":"image","image":format!("i{i:02}")}));
+                let sum = if i == 0 { serde_json::json!([0, 0, 0]) } else { serde_json::json!({"node":format!("s{:02}", i - 1)}) };
+                nodes.insert(format!("s{i:02}"), serde_json::json!({"op":"add","in1":sum,"in2":{"node":format!("p{i:02}")}}));
+            }
+            nodes.insert("mask".into(), serde_json::json!({"op":"extract","in":{"node":format!("p{mask:02}")},"index":0}));
+            let scene = v2::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
+                "version":2,"nodes":[{"type":"camera"}],"images":images,"materials":{"leaf":{"graph":{"nodes":nodes,
+                    "surface":{"op":"open_pbr_surface","base_color":{"node":"s69"},"base_weight":weight,"geometry_opacity":{"node":"mask"}}}}}
+            }))?)?;
+            let graph = super::super::instance(&scene, "leaf")?.unwrap().graph.unwrap();
+            Ok(super::super::ProgramFacts::from_graph(&graph, vork_slang::ProgramCapabilities { opacity: true, ..Default::default() }))
+        };
+        let installed = facts(66, 1.)?;
+        assert!(installed.same_transport(&facts(66, 0.5)?));
+        for mask in [2, 65, 68] {
+            assert!(!installed.same_transport(&facts(mask, 1.)?), "opacity from image {mask}");
+        }
         Ok(())
     }
 

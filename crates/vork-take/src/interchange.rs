@@ -15,6 +15,9 @@ struct Entry {
     arrays: Vec<Array>,
     file: u64,
 }
+/// 2: meshes follow Alembic's corner order, with normals and UVs where other programs read them.
+pub(crate) const VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -102,7 +105,7 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
     let temporary = tempfile::tempdir_in(parent)?;
     let mut manifest = Manifest {
         clocks: reader.clocks().clone(),
-        version: 1,
+        version: VERSION,
         generation: reader.generation().into(),
         outputs: Default::default(),
     };
@@ -156,9 +159,11 @@ impl Interchange {
         let index: Manifest =
             serde_json::from_reader(std::io::BufReader::new(File::open(base.join("index.json"))?))?;
         ensure!(
-            index.version == 1 && !generation.is_empty() && index.generation == generation,
-            "invalid take version or generation"
+            index.version == VERSION,
+            "{} holds files of export version {} and this vork reads version {VERSION}; export the .vtake again with vork take export",
+            base.display(), index.version
         );
+        ensure!(!generation.is_empty() && index.generation == generation, "invalid take generation");
         check_clocks(&index.clocks, &index.outputs)?;
         for samples in index.outputs.values() {
             ensure!(
@@ -265,6 +270,32 @@ mod tests {
             assert_eq!(snapshot.time, held);
             values[52..56].copy_from_slice(&distance.to_le_bytes());
             assert_eq!(snapshot.arrays[0].1, values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the host vork-take-io helper"]
+    fn an_exported_mesh_plays_back_as_recorded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (take, export_dir) = (dir.path().join("cloth.vtake"), dir.path().join("export"));
+        let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let array = |semantic: &str, scalar, components, count| Array { scalar, components, count, semantic: semantic.into() };
+        let columns = [
+            (array("POSITION", Scalar::F32, 3, 4), floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.])),
+            (array("indices", Scalar::U32, 1, 6), [0u32, 1, 2, 1, 3, 2].iter().flat_map(|i| i.to_le_bytes()).collect()),
+            (array("NORMAL", Scalar::F32, 3, 4), floats(&[0., 0.6, 0.8].repeat(4))),
+            (array("TEXCOORD_0", Scalar::F32, 2, 4), floats(&[0., 0., 1., 0.25, 0., 0.75, 1., 1.])),
+            (array("COLOR_0", Scalar::F32, 4, 4), floats(&[1., 0.5, 0., 1.].repeat(4))),
+        ];
+        let mut writer = Writer::new(dir.path(), "g".into())?;
+        writer.append("cloth", Time::ZERO, Topology::Triangles,
+            &columns.iter().map(|(array, bytes)| (array.clone(), bytes.as_slice())).collect::<Vec<_>>())?;
+        writer.publish(&take)?;
+        export(&take, &export_dir)?;
+        let snapshot = Playback::open(&export_dir, "g")?.read("cloth", &Germ::point(Time::ZERO.exact()))?;
+        for ((array, bytes), (_, played)) in columns.iter().zip(&snapshot.arrays) {
+            assert_eq!(bytes, played, "{}", array.semantic);
         }
         Ok(())
     }

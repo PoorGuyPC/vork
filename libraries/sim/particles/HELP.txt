@@ -54,7 +54,8 @@ collider selects a static triangle object by pass_index, e.g.
 {"object":10,"response":"bounce","restitution":0.5}. Other responses are
 stick and die. Multiple static meshes can share one pass_index, including hidden
 collider proxies (visible:false). Collision traces the particle centre along its
-tick displacement.
+tick displacement. After 64 bounces in one tick, a further obstruction
+stops travel at the last resolved bounce. Reduce dt for such tight gaps.
 Particles render as spheres by default. Set geometry to an existing triangle
 geometry name to instance it at each particle. Spheres publish point takes.
 Meshes publish counted instance takes with the live IDs (vork help take).

@@ -7,6 +7,15 @@ use parking_lot::Mutex;
 
 use super::{Device, PipelineCache};
 
+/// Lookup rank and lifetime of an imported driver cache.
+#[derive(Clone, Copy)]
+pub enum PipelineCacheImport {
+    /// Startup and setup archives can also serve probes without a recipe.
+    Initial(usize),
+    /// Loaded for a particular recipe and released when that program leaves use.
+    Deferred(usize),
+}
+
 std::thread_local! {
     static RECIPE: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
 }
@@ -27,6 +36,7 @@ pub fn with_pipeline_cache_recipe<T>(key: Option<[u8; 32]>, create: impl FnOnce(
 pub(super) struct IncrementalCache {
     completed: Mutex<Vec<CompletedPipelineCache>>,
     unkeyed_segments: Option<vk::PipelineCache>,
+    /// Removing segments remaps the surviving indices in `segment_recipes`.
     keyed_segments: Vec<vk::PipelineCache>,
     prepared_recipes: HashSet<[u8; 32]>,
     segment_recipes: HashMap<[u8; 32], Vec<(bool, usize, usize)>>,
@@ -67,6 +77,33 @@ impl IncrementalCache {
                 handles.insert(end, (batch, rank, index));
             }
         }
+    }
+
+    /// Take out the segments of which every recipe is `saved`.
+    fn forget_segments(&mut self, saved: impl Fn(&[u8; 32]) -> bool) -> Vec<vk::PipelineCache> {
+        let needed: HashSet<usize> = self.segment_recipes.iter()
+            .filter(|(recipe, _)| !saved(recipe))
+            .flat_map(|(_, entries)| entries.iter().map(|&(_, _, index)| index))
+            .collect();
+        let mut forgotten = Vec::new();
+        // Compact the handle table and remap every surviving recipe.
+        let mut remap = Vec::with_capacity(self.keyed_segments.len());
+        let mut next = 0;
+        self.keyed_segments.retain(|&segment| {
+            let keep = needed.contains(&remap.len());
+            remap.push(next);
+            if keep { next += 1; } else { forgotten.push(segment); }
+            keep
+        });
+        self.segment_recipes.retain(|_, entries| {
+            entries.retain_mut(|(_, _, index)| {
+                if !needed.contains(index) { return false; }
+                *index = remap[*index];
+                true
+            });
+            !entries.is_empty()
+        });
+        forgotten
     }
 
     fn probe_sources(
@@ -246,7 +283,7 @@ impl Device {
         }
         // Setup exports one portable driver archive. Leave all lookup caches intact.
         let mut sources = Vec::with_capacity(state.keyed_segments.len() + 2);
-        sources.extend_from_slice(&state.keyed_segments);
+        sources.extend(state.keyed_segments.iter());
         if let Some(unkeyed) = state.unkeyed_segments {
             sources.push(unkeyed);
         }
@@ -274,7 +311,7 @@ impl Device {
         cache: &PipelineCache,
         data: &[u8],
         recipes: &[[u8; 32]],
-        rank: usize,
+        source: PipelineCacheImport,
     ) -> bool {
         let device = self.raw_device();
         let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
@@ -284,10 +321,12 @@ impl Device {
         let mut state = cache.incremental.write();
         if !recipes.is_empty() {
             if let Some(state) = state.as_mut() {
-                // On an unseeded cache, also merge into `cache.raw` so unkeyed
-                // probes (recipe == None) still hit entries saved during interrupted
-                // setup; `segment` itself stays untouched as a read-only merge source.
-                if !cache.seeded
+                // Only the bounded startup set serves unkeyed probes after interrupted
+                // setup. A deferred segment must be releasable without a copy in raw.
+                let rank = match source {
+                    PipelineCacheImport::Initial(rank) | PipelineCacheImport::Deferred(rank) => rank,
+                };
+                if matches!(source, PipelineCacheImport::Initial(_)) && !cache.seeded
                     && unsafe { device.merge_pipeline_caches(cache.raw, &[segment.raw()]) }.is_err()
                 {
                     return false;
@@ -297,6 +336,16 @@ impl Device {
             }
         }
         self.merge_unkeyed_locked(cache, &mut state, &[segment.raw()]).is_ok()
+    }
+
+    /// Destroy the keyed segments of which every recipe is `saved` in the renderer's store. The renderer
+    /// imports one again before it next creates a pipeline of that recipe.
+    pub fn release_pipeline_cache_segments(&self, cache: &PipelineCache, saved: impl Fn(&[u8; 32]) -> bool) {
+        // The write lock waits for every creation that probes a segment.
+        let released = cache.incremental.write().as_mut().map(|state| state.forget_segments(saved));
+        for segment in released.into_iter().flatten() {
+            unsafe { self.raw_device().destroy_pipeline_cache(segment, None) };
+        }
     }
 
     /// Probe prepared entries or go directly to an independently owned cache.
@@ -350,13 +399,13 @@ impl Device {
         cache.incremental.read().as_ref().is_some_and(|state| !state.completed.lock().is_empty())
     }
 
-    /// Drain finished work into the live cache. If capture is requested, use an
+    /// Drain finished work into the live cache. Use an
     /// isolated batch so the size/read pair cannot race growth on NVIDIA.
     ///
     /// # Safety
     /// The cache was created on this device.
     pub unsafe fn take_pipeline_cache_segment(
-        &self, cache: &PipelineCache, capture: bool,
+        &self, cache: &PipelineCache,
     ) -> Result<Vec<PipelineCacheSegment>, vk::Result> {
         let finished = {
             let state = cache.incremental.read();
@@ -368,40 +417,6 @@ impl Device {
             return Ok(Vec::new());
         }
         let device = self.raw_device();
-        if !capture {
-            let mut keyed = Vec::new();
-            let mut unkeyed = Vec::new();
-            for (source, key) in finished {
-                if let Some(key) = key {
-                    keyed.push((source, key));
-                } else {
-                    unkeyed.push(source);
-                }
-            }
-            let mut result = Ok(Vec::new());
-            if !keyed.is_empty() {
-                let mut state = cache.incremental.write();
-                let state = state.as_mut().expect("segment publication requires an incremental cache");
-                if !cache.seeded {
-                    let sources: Vec<_> = keyed.iter().map(|(source, _)| *source).collect();
-                    if let Err(err) = unsafe { device.merge_pipeline_caches(cache.raw, &sources) } {
-                        result = Err(err);
-                    }
-                }
-                for (source, key) in keyed {
-                    state.record_keyed_segment(source, &[key]);
-                }
-            }
-            if !unkeyed.is_empty() {
-                if let Err(err) = self.merge_unkeyed_segments(cache, &unkeyed) {
-                    result = result.and(Err(err));
-                }
-                for source in unkeyed {
-                    unsafe { device.destroy_pipeline_cache(source, None) };
-                }
-            }
-            return result;
-        }
         let retained = core::cell::RefCell::new(HashSet::new());
         finish_batch(finished, |finished| {
             let batch = TempPipelineCache::create(device, &vk::PipelineCacheCreateInfo::default())?;
@@ -415,9 +430,6 @@ impl Device {
             // handle for every keyed creation, including simultaneous finishes.
             for (source, key, data) in non_empty {
                 if let Some(key) = key {
-                    if !cache.seeded {
-                        self.merge_unkeyed_segments(cache, &[source])?;
-                    }
                     let mut state = cache.incremental.write();
                     let state = state.as_mut().expect("segment publication requires an incremental cache");
                     state.record_keyed_segment(source, &[key]);
@@ -548,6 +560,30 @@ mod tests {
         assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::ProbeRecorded), [seg_link_newer, seg_link]);
         assert_eq!(probe(&state, Some(in_link), PipelineCacheLookup::Probe), [seg_link_newer, seg_link, prepared, unkeyed]);
         assert_eq!(state.keyed_segments, [seg_material, seg_link, seg_link_newer]);
+    }
+
+    #[test]
+    fn saved_segments_leave_and_the_others_keep_their_place() {
+        let [prepared, first, batch, unsaved, again] = [1, 2, 3, 4, 5].map(vk::PipelineCache::from_raw);
+        let [a, b, c] = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let mut state = IncrementalCache::default();
+        state.record_keyed_segment(first, &[a]);
+        state.record_keyed_segment(batch, &[a, b]);
+        state.record_keyed_segment(unsaved, &[c]);
+        let probe = |state: &IncrementalCache, recipe| {
+            state.probe_sources(prepared, Some(recipe), PipelineCacheLookup::ProbeRecorded).collect::<Vec<_>>()
+        };
+        // The batch still holds the only copy of `b`.
+        assert_eq!(state.forget_segments(|recipe| *recipe == a), [first]);
+        assert_eq!(probe(&state, a), [batch]);
+        assert_eq!(probe(&state, c), [unsaved]);
+        assert_eq!(state.forget_segments(|recipe| *recipe != c), [batch]);
+        assert!(state.forget_segments(|recipe| *recipe != c).is_empty());
+        assert_eq!(probe(&state, a), []);
+        assert_eq!(probe(&state, c), [unsaved]);
+        state.record_keyed_segment(again, &[a]);
+        assert_eq!(probe(&state, a), [again]);
+        assert_eq!(state.keyed_segments, [unsaved, again]);
     }
 
     #[test]
@@ -746,8 +782,8 @@ mod tests {
         }
         .expect("create ordinary cache");
         assert!(ordinary.incremental.read().is_none());
-        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[], 1) });
-        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[[7u8; 32]], 1) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[], PipelineCacheImport::Initial(1)) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&ordinary, &segment, &[[7u8; 32]], PipelineCacheImport::Initial(1)) });
         assert!(ordinary.incremental.read().is_none());
         let exported = unsafe { device.pipeline_cache_get_data(&ordinary) }
             .expect("export ordinary cache");
@@ -761,8 +797,8 @@ mod tests {
             })
         }
         .expect("reopen exported ordinary cache");
-        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[], 1) });
-        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[[8u8; 32]], 1) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[], PipelineCacheImport::Initial(1)) });
+        assert!(unsafe { device.import_pipeline_cache_segment(&reopened, &segment, &[[8u8; 32]], PipelineCacheImport::Initial(1)) });
         let reopened_exported = unsafe { device.pipeline_cache_get_data(&reopened) }
             .expect("export seeded ordinary cache");
         assert!(!reopened_exported.is_empty());
@@ -777,10 +813,10 @@ mod tests {
             }
             .expect("create seeded incremental cache");
             device.enable_pipeline_cache_segments(&seeded_inc, core::iter::empty());
-            assert!(unsafe { device.import_pipeline_cache_segment(&seeded_inc, &segment, &[], 1) });
+            assert!(unsafe { device.import_pipeline_cache_segment(&seeded_inc, &segment, &[], PipelineCacheImport::Initial(1)) });
             assert!(seeded_inc.incremental.read().as_ref().unwrap().unkeyed_segments.is_some());
             assert!(unsafe {
-                device.import_pipeline_cache_segment(&seeded_inc, &segment, &[[9u8; 32]], 1)
+                device.import_pipeline_cache_segment(&seeded_inc, &segment, &[[9u8; 32]], PipelineCacheImport::Initial(1))
             });
             assert_eq!(seeded_inc.incremental.read().as_ref().unwrap().keyed_segments.len(), 1);
             let inc_exported = unsafe { device.pipeline_cache_get_data(&seeded_inc) }

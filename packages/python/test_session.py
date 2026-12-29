@@ -236,6 +236,77 @@ class SessionProtocol(unittest.TestCase):
                     with self.assertRaisesRegex(SessionError, 'restart the session'):
                         queued.result(timeout=10)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX terminal process groups')
+    def test_terminal_interrupt_leaves_worker_alive(self):
+        # Signal only the isolated caller's foreground group, never the test runner.
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory, 'vork')
+            write_executable(executable, WORKER)
+            script = dedent("""
+                import os, signal, threading
+                from vork import Session
+                # A background shell may pass SIG_IGN through exec. Model a
+                # foreground Python caller before it launches the worker.
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                with Session() as session:
+                    session.open('before.json')
+                    try:
+                        os.killpg(os.getpgrp(), signal.SIGINT)
+                        # Delivery can follow the return from killpg.
+                        threading.Event().wait(5)
+                    except KeyboardInterrupt:
+                        pass
+                    else:
+                        raise AssertionError('caller missed interrupt')
+                    assert session.open('after.json')['revision'] == 2
+            """)
+            subprocess.run([sys.executable, '-c', script], check=True, timeout=15,
+                           start_new_session=True, env={**os.environ, 'VORK_BIN': str(executable),
+                           'VORK_ARGS_CAPTURE': str(Path(directory, 'requests.json'))})
+
+    def test_a_call_cut_short_leaves_the_session_usable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker = Path(folder, 'worker')
+            write_executable(worker, dedent('''\
+                #!/usr/bin/env python3
+                import json, sys
+                for line in sys.stdin:
+                    r = json.loads(line)
+                    answer = 'x' * 2_000_000 if r['id'] == 1 else r['id']
+                    print(json.dumps({'id': r['id'], 'ok': True, 'answers': [answer]}), flush=True)
+                '''))
+            process = subprocess.Popen([sys.executable, str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            session = Session._from_process(process)
+
+            # Interrupt the caller while the pipe reader holds only a prefix.
+            # The two messages are each larger than a pipe on either side.
+            prefix = threading.Event()
+            resume = threading.Event()
+            readline = process.stdout.readline
+            def split_reply():
+                first = process.stdout.read(32)
+                prefix.set()
+                resume.wait(timeout=5)
+                return first + readline()
+
+            def interrupt_wait():
+                self.assertTrue(prefix.wait(timeout=5))
+                raise KeyboardInterrupt
+
+            watchdog = threading.Timer(15, process.kill)
+            watchdog.start()
+            try:
+                with patch.object(process.stdout, 'readline', split_reply), \
+                     patch('concurrent.futures.Future.result', side_effect=interrupt_wait):
+                    with self.assertRaises(KeyboardInterrupt):
+                        session.ask([{}])
+                resume.set()
+                self.assertEqual(session.ask([{'payload': 'y' * 2_000_000}]), [2])
+            finally:
+                resume.set()
+                session.close()
+                watchdog.cancel()
+
     def test_dead_worker_is_an_error_not_a_hang(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = os.path.join(directory, 'vork')

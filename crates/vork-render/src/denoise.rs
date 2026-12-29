@@ -9,6 +9,21 @@ use std::{
 use vork_scene::v2::Denoiser;
 type Handle = *mut c_void;
 const OIDN_QUALITY_HIGH: i32 = 6;
+const OIDN_QUALITY_BALANCED: i32 = 5;
+/// On macOS a second network quality adds driver compilation to the first
+/// picture. Use the beauty quality for guides there, including host staging.
+const OIDN_QUALITY_GUIDES: i32 = guide_quality(cfg!(target_os = "macos"));
+
+const fn guide_quality(macos: bool) -> i32 {
+    if macos { OIDN_QUALITY_HIGH } else { OIDN_QUALITY_BALANCED }
+}
+
+#[test]
+fn mac_stills_only_prepare_one_network_quality() {
+    assert_eq!(guide_quality(true), OIDN_QUALITY_HIGH);
+    assert_eq!(guide_quality(false), OIDN_QUALITY_BALANCED);
+}
+
 pub(crate) mod gpu;
 pub(crate) mod sequence;
 pub(crate) mod spatial;
@@ -299,14 +314,13 @@ impl Engine {
             if prepare_normals {buffer.write(normals)?;}
             guides.push((c"normal", buffer));
         }
-        let quality = OIDN_QUALITY_HIGH;
         {
             for (name, buffer) in &guides {
                 if *name==c"normal" && !prepare_normals {continue;}
                 let filter = self.device.filter()?;
                 filter.image(name, buffer, size);
                 filter.image(c"output", buffer, size);
-                unsafe { (self.device.api.integer)(filter.handle, c"quality".as_ptr(), quality); }
+                unsafe { (self.device.api.integer)(filter.handle, c"quality".as_ptr(), OIDN_QUALITY_GUIDES); }
                 filter.run()?;
             }
         }
@@ -320,7 +334,7 @@ impl Engine {
             // autoexposure would couple pixels to unrelated sampling roundoff.
             (self.device.api.float)(filter.handle, c"inputScale".as_ptr(), 1.);
             (self.device.api.boolean)(filter.handle, c"cleanAux".as_ptr(), true);
-            (self.device.api.integer)(filter.handle, c"quality".as_ptr(), quality);
+            (self.device.api.integer)(filter.handle, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
         }
         filter.run()?;
         unsafe { (self.device.api.read)(output.handle as Handle, 0, bytes, color.as_mut_ptr().cast()); }
@@ -816,6 +830,11 @@ impl Stage {
         encoder.copy_buffer_to_buffer(&self.accumulation, 0, &saved, 0, saved.size());
         (saved, self.accumulation.clone())
     }
+    /// Whether the next run allocates GPU memory outside wgpu.
+    pub(crate) fn needs_workspace(&self, r: &Renderer) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| gpu.needs_workspace(self, r))
+    }
+
     pub(crate) fn run(
         &self,
         r: &Renderer,

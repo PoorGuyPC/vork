@@ -1129,7 +1129,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::WriteScene { argument, output, base_dir } = &command {
         let (mut scene, argument_file) =
             std_command::evaluate_argument_with_path("write-scene", "", argument, |input| {
-                Ok(serde_json::from_str(input)?)
+                Ok(vork_scene::diagnostics::read_options(input.as_bytes())?)
             })
             .map_err(vork_render::failure::scene)?;
         let base = if let Some(base_dir) = base_dir.as_deref() {

@@ -111,8 +111,7 @@ fn install_from_with(
         );
         Ok(())
     })?;
-    let mut extracted_files = vec![format!("{VERSION}.setup-lock")];
-    extracted_files.extend(extracted.files.into_iter().map(|rel| format!("{VERSION}/{rel}")));
+    let extracted_files: Vec<_> = extracted.files.into_iter().map(|rel| format!("{VERSION}/{rel}")).collect();
     let mut extracted_dirs = vec![VERSION.to_string()];
     extracted_dirs.extend(extracted.dirs.into_iter().map(|rel| format!("{VERSION}/{rel}")));
     is_complete_usd_install(staging.path(), library, &validate)
@@ -120,7 +119,7 @@ fn install_from_with(
     // An earlier reader for this version can predate the native ABI in the
     // executable. Move it aside only after the replacement validates.
     replace_directory_atomically(staging.path(), destination, "USD reader", |_| Ok(()))?;
-    if let Err(error) = record_component_manifest(parent, &extracted_files, &extracted_dirs) {
+    if let Err(error) = record_component_manifest(parent, &format!("{VERSION}.setup-lock"), &extracted_files, &extracted_dirs) {
         let _ = writeln!(
             std::io::stderr(),
             "warning: OpenUSD reader ownership manifest unchanged: {error:#}"

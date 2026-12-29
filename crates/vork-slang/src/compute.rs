@@ -13,6 +13,17 @@ pub struct ComputeProgram {
     pub reads_rest_positions: bool,
     #[serde(default)]
     pub reads_surface_area: bool,
+    /// Whether the program loads the context's `time`, `frame` and `dt`. A cached
+    /// record without these fields does not decode, so its program compiles again.
+    pub reads_time: bool,
+    pub reads_frame: bool,
+    pub reads_dt: bool,
+    /// Input rows read before a guaranteed write, by binding name.
+    pub loads: BTreeSet<(String, Option<u32>)>,
+    /// Buffers it stores elements to, by binding name.
+    pub stores: BTreeSet<(String, Option<u32>)>,
+    /// Literal rows written on every invocation.
+    pub overwrites: BTreeSet<(String, u32)>,
 }
 // The diagnostic module name is stable. Relative includes still resolve
 // against the authored origin passed to the compiler, including on a cache miss.
@@ -264,8 +275,15 @@ impl Compiler {
             ["vork_trace_field", "vork_decode_rest_position", "vork_decode_surface_area"])?;
         let queries = if traces { effects::compute_query_filters(&output.wgsl, &abi)? } else { Vec::new() };
         output.dependencies.retain(|p| !p.starts_with(&work.0));
+        let reads = effects::compute_reads(&module)?;
         Ok(ComputeProgram {
             previous_columns: effects::previous_columns(&module)?,
+            reads_time: reads.time,
+            reads_frame: reads.frame,
+            reads_dt: reads.dt,
+            loads: reads.loads,
+            stores: reads.stores,
+            overwrites: reads.overwrites,
             queries,
             reads_rest_positions,
             reads_surface_area,
@@ -281,6 +299,46 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn compute_reads_report_the_clock_and_loaded_buffers() -> Result<()> {
+        let compiler = Compiler::discover();
+        let header = "struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick;
+            struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;
+            [[vk::binding(2,0)]] RWStructuredBuffer<float> page;
+            float pos_load(uint i) {return page[i];} void pos_store(uint i,float v) {page[i]=v;}";
+        for (body, time, frame, dt, loads) in [
+            ("pos_store_color(0); pos_store(0, pos_load(0) + c.dt);", false, false, true, true),
+            ("pos_store(0, reset_anchor(0) + c.dt);", false, false, true, false),
+            ("pos_store(0, reset_anchor(1) + c.dt);", false, false, true, true),
+            ("reset_row(0); pos_store(0, anchor() + c.dt);", false, false, true, false),
+            ("reset_row(1); pos_store(0, anchor() + c.dt);", false, false, true, true),
+            ("reset(); pos_store(0, anchor() + c.dt);", false, false, true, false),
+            ("pos_store(0, anchor() + c.dt);", false, false, true, true),
+            ("pos_store(0, 0.); pos_store(0, pos_load(0) + c.dt);", false, false, true, false),
+            ("pos_store(1, pos_load(0) + c.dt); pos_store(2, c.dt);", false, false, true, true),
+            ("pos_store(c.id.x, c.time);", true, false, false, false),
+            ("pos_store(c.id.x, clock(c));", true, false, false, false),
+            ("pos_store(c.id.x, pos_load(c.id.x) + c.dt);", false, false, true, true),
+            ("pos_store(c.id.x, float(c.frame));", false, true, false, false),
+            ("ComputeContext copy = c; copy.time = 0.; pos_store(copy.id.x, 1.);", false, false, false, false),
+        ] {
+            let program = compiler.compile_compute(&format!("struct Inputs {{}}; float clock(ComputeContext c) {{return c.time;}}
+                [noinline] float reset_anchor(uint i) {{pos_store(i, 0.); return pos_load(0);}}
+                [noinline] void reset_row(uint i) {{pos_store(i, 0.);}}
+                [noinline] void pos_store_color(uint i) {{pos_store(i+1, 0.);}}
+                [noinline] float anchor() {{return pos_load(0);}} [noinline] void reset() {{pos_store(0, 0.);}}
+                void compute(ComputeContext c, Inputs i) {{ {body} }}"), Path::new("reads.slang"), header, 64)?;
+            assert_eq!((program.reads_time, program.reads_frame, program.reads_dt, program.loads.iter().any(|(name, _)| name == "pos")), (time, frame, dt, loads), "{body}");
+            if body.starts_with("pos_store(1,") {
+                assert_eq!(program.loads, BTreeSet::from([("pos".into(), Some(0))]));
+                assert_eq!(program.overwrites, BTreeSet::from([("pos".into(), 1), ("pos".into(), 2)]), "{}", program.wgsl);
+                assert_eq!(program.stores, BTreeSet::from([("pos".into(), Some(1)), ("pos".into(), Some(2))]));
+            }
+            assert!(program.stores.iter().any(|(name, _)| name == "pos"), "{body}");
+        }
+        Ok(())
+    }
     #[test]
     fn cached_compute_warning_follows_each_authored_origin() {
         let cached = "warning: unused value\n --> compute.slang:2:4\n --> lib/compute.slang:7:2\n";

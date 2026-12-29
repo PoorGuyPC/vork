@@ -6,8 +6,8 @@ or put it on PATH. Build with cargo +1.96 build --release --workspace --locked.
 Run target/release/vork help (or use $CARGO_TARGET_DIR/release/vork).
 For Windows commands and optional runtime dependencies, use vork help build --all.
 <!-- all -->
-Windows x64 needs Visual Studio Build Tools (Desktop development with C++), LLVM
-(libclang), Python 3.12+, Rust 1.96 and Developer PowerShell. Choose an unused Slang destination.
+Windows x64 needs Visual Studio Build Tools (Desktop development with C++),
+Python 3.12+, Rust 1.96 and Developer PowerShell. Choose an unused Slang destination.
     python scripts/install-slang "$env:LOCALAPPDATA/vork/slang-2026.21"
     $env:VORK_SLANGC = "$env:LOCALAPPDATA/vork/slang-2026.21/bin/slangc.exe"
     cargo +1.96 build --release --workspace --locked

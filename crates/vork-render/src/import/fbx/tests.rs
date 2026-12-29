@@ -320,7 +320,7 @@ fn audit158_unused_bad_image_does_not_block_dependency_admission() -> Result<()>
         assert!(dependencies.optional_images.contains(&texture));
         assert_eq!(open(unused.as_bytes(), &path)?.images().len(), 0);
         assert!(warnings.snapshot().iter().any(|warning| {
-            warning.code == "fbx_import" && warning.dropped.contains("paint.png")
+            warning.code == "asset_import" && warning.dropped.contains("paint.png")
         }));
     }
     let error = open(file.as_bytes(), &path)
@@ -873,6 +873,11 @@ fn animating_only_morph_weights_keeps_a_sheared_mesh_node_exact() -> Result<()> 
  C: "OP",112,102,"DeformPercent"
  C: "OP",113,112,"d|DeformPercent""#,
         );
+    let hidden = file.replace(r#" P: "InheritType""#, " P: \"Visibility\",\"Visibility\",\"\",\"A\",0\n P: \"InheritType\"");
+    let path = Path::new("smile.fbx");
+    assert!(open(hidden.as_bytes(), path)?.nodes().all(|n| n.mesh().is_none()));
+    let clip = crate::import::open_clip_with(path, || Ok(hidden.as_bytes()))?;
+    assert!(clip.animations().flat_map(|a| a.channels()).any(|c| c.target().property() == gltf::animation::Property::MorphTargetWeights));
     let asset = open(file.as_bytes(), Path::new("smile.fbx"))?;
     let doc = &asset.document;
     let part = doc.nodes().find(|n| n.mesh().is_some()).context("mesh node")?;
@@ -949,7 +954,7 @@ fn oversized_subdivision_falls_back_to_control_cage_with_warning() -> Result<()>
         );
         assert!(
             warnings.snapshot().iter().any(|warning| {
-                warning.code == "fbx_import"
+                warning.code == "asset_import"
                     && warning.requested["field"] == "subdivision"
                     && warning.dropped.contains("control cage")
             }),
@@ -1123,7 +1128,7 @@ Connections: {
         );
         let snapshot = warnings.snapshot();
         assert!(
-            snapshot.iter().any(|w| w.code == "fbx_import" && w.requested["field"] == "mesh faces"),
+            snapshot.iter().any(|w| w.code == "asset_import" && w.requested["field"] == "mesh faces"),
             "{name} should warn about omitting point/line faces"
         );
         assert!(
@@ -1182,10 +1187,187 @@ Connections: {{
         );
         assert!(
             warnings.snapshot().iter().any(|w| {
-                w.code == "fbx_import" && w.requested["field"] == "mesh faces"
+                w.code == "asset_import" && w.requested["field"] == "mesh faces"
             }),
             "{name} should warn about omitting point/line faces"
         );
     }
+    Ok(())
+}
+
+/// A texture turned a quarter in the FBX file reads the same texels as KHR_texture_transform
+/// defines them: with FBX's V up, turning the image by +90 degrees about the
+/// origin shows, at (u, v), the texel the unturned image has at (v, -u).
+#[test]
+fn rotated_fbx_textures_lower_to_the_khronos_angle() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    image::RgbaImage::new(1, 1).save(directory.path().join("map.png"))?;
+    let file = triangle(1, 2, 1, "0,0,0,100,0,0,0,100,0", "0,1,-3")
+        .replace("Objects: {", r#"Objects: {
+ Material: 975,"Material::Finish","" {
+  ShadingModel: "lambert"
+ }
+ Texture: 976,"Texture::Map","" {
+  Type: "TextureVideoClip"
+  FileName: "map.png"
+  RelativeFilename: "map.png"
+  Properties70: {
+   P: "Rotation","Vector3D","Vector","",0,0,90
+  }
+ }"#)
+        .replace(" PolygonVertexIndex", r#" LayerElementUV: 0 {
+  Name: ""
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  UV: *6 { a: 0,0,1,0,0,1 }
+ }
+ PolygonVertexIndex"#)
+        .replace("Connections: {", "Connections: {\n C: \"OO\",975,73\n C: \"OP\",976,975,\"DiffuseColor\"");
+    let document = open(file.as_bytes(), &directory.path().join("map.fbx"))?.document;
+    let material = document.materials().next().unwrap();
+    let info = material.pbr_metallic_roughness().base_color_texture().context("base colour map")?;
+    let transform = info.texture_transform().context("texture transform")?;
+    let ([ox, oy], [sx, sy], (sin, cos)) = (transform.offset(), transform.scale(), transform.rotation().sin_cos());
+    for [u, v] in [[0., 0.], [0.25, 0.], [0., 0.25], [0.75, 0.5]] {
+        // glTF stores V downwards.
+        let (x, y) = (sx * u, sy * (1. - v));
+        let read = [cos * x + sin * y + ox, 1. - (cos * y - sin * x + oy)];
+        assert!((read[0] - v).abs() < 1e-5 && (read[1] + u).abs() < 1e-5, "({u}, {v}) reads {read:?}");
+    }
+    Ok(())
+}
+
+/// `tests/fixtures/blender-fbx`, exported by Blender 5.2: a map replaces the
+/// socket's constant (metalness 0, colour 0.8, roughness 0.5), and constants
+/// come back as the Principled values they were.
+#[test]
+fn blender_materials_keep_their_principled_look() -> Result<()> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blender-fbx/materials.fbx");
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let document = open(&std::fs::read(&file)?, &file)?.document;
+    let material = |name: &str| document.materials().find(|m| m.name() == Some(name)).unwrap();
+    let extras = |m: &gltf::Material| -> Result<Value> {
+        Ok(serde_json::from_str(m.extras().as_ref().context("extras")?.get())?)
+    };
+
+    let mapped = material("/Materials/Mapped");
+    let pbr = mapped.pbr_metallic_roughness();
+    assert!(pbr.base_color_texture().is_some());
+    assert_eq!(pbr.base_color_factor(), [1.; 4]);
+    let mapped = extras(&mapped)?;
+    for socket in ["base_metalness", "specular_roughness"] {
+        assert!(mapped["maps"][socket]["info"]["index"].is_u64(), "{socket}: {mapped}");
+        assert_eq!(mapped["values"][socket], json!([1.]), "{socket}");
+        assert_eq!(mapped["maps"][socket]["inverted"], false, "{socket}");
+    }
+
+    let steel = material("/Materials/Steel");
+    let pbr = steel.pbr_metallic_roughness();
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    assert!(near(pbr.metallic_factor(), 1.) && near(pbr.roughness_factor(), 0.3));
+    assert!(pbr.base_color_factor().into_iter().zip([0.5, 0.6, 0.7, 1.]).all(|(a, b)| near(a, b)));
+    let specular = steel.extension_value("KHR_materials_specular").context("specular")?;
+    assert_eq!(specular["specularFactor"], json!(1.));
+    assert_eq!(specular["specularColorFactor"], json!([1., 1., 1.]));
+    // The last material in this binary FBX is Steel. Change the exported
+    // factor from 0.25 to 0.375 (Principled specular level 0.75).
+    let mut bytes = std::fs::read(&file)?;
+    let key = b"SpecularFactor";
+    let pos = bytes.windows(key.len()).rposition(|v| v == key).context("specular")?;
+    let at = pos + bytes[pos..].windows(8).position(|v| v == 0.25f64.to_le_bytes()).context("neutral")?;
+    bytes[at..at + 8].copy_from_slice(&0.375f64.to_le_bytes());
+    let changed = open(&bytes, &file)?;
+    let steel = changed.materials().find(|m| m.name() == Some("/Materials/Steel")).context("steel")?;
+    assert_eq!(extras(&steel)?["values"]["specular_weight"], json!([1.5]));
+    assert!(warnings.snapshot().is_empty(), "{:?}", warnings.snapshot());
+    Ok(())
+}
+
+/// FBX's own Phong stores shininess: a brighter map is a smoother surface.
+/// A bump map is named, since no socket reads it.
+#[test]
+fn phong_shininess_maps_invert_and_bump_maps_are_reported() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    image::RgbaImage::new(1, 1).save(directory.path().join("map.png"))?;
+    let texture = |id: u32| format!(
+        " Texture: {id},\"Texture::Map{id}\",\"\" {{\n  Type: \"TextureVideoClip\"\n  FileName: \"map.png\"\n  RelativeFilename: \"map.png\"\n }}\n"
+    );
+    let file = triangle(1, 2, 1, "0,0,0,100,0,0,0,100,0", "0,1,-3")
+        .replace("Objects: {", &format!(
+            "Objects: {{\n Material: 975,\"Material::Finish\",\"\" {{\n  ShadingModel: \"phong\"\n  Properties70: {{\n   P: \"DiffuseColor\",\"Color\",\"\",\"A\",0.2,0.4,0.6\n   P: \"DiffuseFactor\",\"Number\",\"\",\"A\",0.5\n   P: \"ShininessExponent\",\"Number\",\"\",\"A\",30\n  }}\n }}\n{}{}{}",
+            texture(976), texture(977), texture(978)
+        ))
+        .replace(" PolygonVertexIndex", r#" LayerElementUV: 0 {
+  Name: ""
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  UV: *6 { a: 0,0,1,0,0,1 }
+ }
+ PolygonVertexIndex"#)
+        .replace("Connections: {", "Connections: {\n C: \"OO\",975,73\n C: \"OP\",976,975,\"DiffuseColor\"\n C: \"OP\",977,975,\"ShininessExponent\"\n C: \"OP\",976,975,\"Bump\"");
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let document = open(file.as_bytes(), &directory.path().join("map.fbx"))?.document;
+    let material = document.materials().next().context("material")?;
+    let factor = material.pbr_metallic_roughness().base_color_factor();
+    assert_eq!(factor, [0.5, 0.5, 0.5, 1.], "the map replaces the colour, not its weight");
+    let extras: Value = serde_json::from_str(material.extras().as_ref().context("extras")?.get())?;
+    assert_eq!(extras["values"]["specular_roughness"], json!([1.]));
+    assert_eq!(extras["maps"]["specular_roughness"]["inverted"], true);
+    assert!(warnings.snapshot().iter().any(|w| {
+        w.requested["field"] == "Bump" && w.requested["path"] == "/Materials/Finish"
+    }));
+    let fields: Vec<_> = warnings.snapshot().into_iter().map(|w| w.requested["field"].clone()).collect();
+    assert_eq!(fields.iter().filter(|field| **field == "Bump").count(), 1, "{fields:?}");
+    assert!(!fields.iter().any(|field| *field == "DiffuseColor" || *field == "ShininessExponent"), "{fields:?}");
+    Ok(())
+}
+
+/// Hidden nodes and coarser levels of detail keep their transforms without a
+/// mesh, a part without a material is a plain dielectric, and each lost camera or
+/// light is named.
+#[test]
+fn hidden_nodes_and_coarse_levels_are_not_drawn() -> Result<()> {
+    let model = |id: u32, name: &str, properties: &str| format!(
+        " Model: {id},\"Model::{name}\",\"Mesh\" {{\n  Properties70: {{\n{properties}  }}\n }}\n"
+    );
+    let hidden = "   P: \"Visibility\",\"Visibility\",\"\",\"A\",0\n";
+    let own = "   P: \"Visibility Inheritance\",\"Visibility Inheritance\",\"\",\"\",0\n";
+    let objects = [
+        model(201, "Hidden", hidden),
+        model(202, "Below", ""),
+        model(203, "Own", own),
+        model(204, "Fine", ""),
+        model(205, "Coarse", ""),
+        " Model: 200,\"Model::Levels\",\"LodGroup\" { }\n NodeAttribute: 210,\"NodeAttribute::Levels\",\"LodGroup\" {\n  TypeFlags: \"LodGroup\"\n }\n".into(),
+        " Model: 206,\"Model::Eye\",\"Camera\" { }\n NodeAttribute: 211,\"NodeAttribute::Eye\",\"Camera\" {\n  TypeFlags: \"Camera\"\n }\n".into(),
+        " Model: 207,\"Model::Lamp\",\"Light\" { }\n NodeAttribute: 212,\"NodeAttribute::Lamp\",\"Light\" {\n  TypeFlags: \"Light\"\n }\n".into(),
+    ].concat();
+    let links: String = [
+        (201, 0), (202, 201), (203, 201), (200, 0), (204, 200), (205, 200), (206, 0), (207, 0),
+        (210, 200), (211, 206), (212, 207), (42, 201), (42, 202), (42, 203), (42, 204), (42, 205),
+    ].iter().map(|(child, parent)| format!("\n C: \"OO\",{child},{parent}")).collect();
+    let file = triangle(1, 2, 1, "0,0,0,100,0,0,0,100,0", "0,1,-3")
+        .replace("Objects: {", &format!("Objects: {{\n{objects}"))
+        .replace("Connections: {", &format!("Connections: {{{links}"));
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let document = open(file.as_bytes(), Path::new("levels.fbx"))?.document;
+    let drawn = |path: &str| document.nodes().find(|n| n.name() == Some(path)).unwrap().mesh().is_some();
+    for (path, expected) in [
+        ("/A%2F%25%23/Part#73", true), ("/Hidden", false), ("/Hidden/Below", false), ("/Hidden/Own", true),
+        ("/Levels/Fine", true), ("/Levels/Coarse", false),
+    ] {
+        assert_eq!(drawn(path), expected, "{path}");
+    }
+    for primitive in document.meshes().flat_map(|mesh| mesh.primitives()) {
+        let material = primitive.material();
+        assert!(material.index().is_some());
+        assert_eq!(material.pbr_metallic_roughness().metallic_factor(), 0.);
+    }
+    assert!(crate::import::identity::materials(&document, true).is_ok());
+    let places: Vec<_> = warnings.snapshot().into_iter().map(|w| w.requested["path"].clone()).collect();
+    assert!(places.contains(&json!("/Eye")) && places.contains(&json!("/Lamp")), "{places:?}");
     Ok(())
 }

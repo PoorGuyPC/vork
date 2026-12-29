@@ -881,6 +881,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn reset_queries(&mut self, set: &super::QuerySet, range: Range<u32>) {
+        // Only occlusion results live in `raw_buffer`. A counter sample is simply
+        // overwritten, so a timed pass needs no blit before it.
+        if matches!(set.ty, wgt::QueryType::Timestamp) {
+            return;
+        }
         let encoder = self.enter_blit();
         let raw_range = NSRange {
             location: range.start as usize * crate::QUERY_SIZE as usize,

@@ -815,10 +815,10 @@ Response weighted(Response r, float weight) {var o=r;o.color*=weight;o.reflected
 // Only the output closure can supply a receiver for scene reflections.
 #ifdef VORK_LIT_DIRECTION
 Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true>(Varying v, Surface s, Coordinates k, LightSite site, Response r,float3 direct_direction) {
-    let lit=surface_response<V>(P.apply_lit(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct,direct_direction)));
+    let lit=surface_response<V>(apply_lit_stage<P>(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct,direct_direction)));
 #else
 Response lit_terms<V:IVariant, S:IShadows, P:IProgram,let decode_table:bool=true>(Varying v, Surface s, Coordinates k, LightSite site, Response r) {
-    let lit=surface_response<V>(P.apply_lit(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct)));
+    let lit=surface_response<V>(apply_lit_stage<P>(v,s,k,SurfaceLighting(r.color,s.closure.geometry_opacity,r.direct)));
 #endif
     var o=r;
     if (P.lit_reflects) {
@@ -965,7 +965,7 @@ SurfaceLighting lit_input<V:IVariant,S:IShadows, P:IProgram,let first_is_indexed
 Surface lit_surface<V:IVariant,S:IShadows, P:IProgram>(Varying v, bool entering, Coordinates k, Surface picked, LightSite site) {
     Surface first;
     let input=lit_input<V,S,P>(v,entering,k,picked,site,first);
-    return surface_response<V>(P.apply_lit(v,first,k,input));
+    return surface_response<V>(apply_lit_stage<P>(v,first,k,input));
 }
 // A lighting site: its own footprint, its sample (~0: the exposure sample), whether it lights a
 // secondary (ray) hit, and optional conservative camera clusters for reconstructed camera slots.

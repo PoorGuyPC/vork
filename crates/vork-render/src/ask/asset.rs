@@ -300,6 +300,7 @@ fn gltf(path: &Path, authored: &Path, files: &SourceFiles) -> Result<Value> {
             let weights = animation::rest_weights(&node);
             for primitive in primitives {
                 let (points, indices) = primitive.points(
+                    authored,
                     &buffers,
                     &weights,
                     palette.as_deref(),

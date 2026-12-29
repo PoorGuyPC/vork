@@ -78,9 +78,15 @@ impl TextureSource {
     pub(crate) fn changes_between_frames(&self) -> bool { matches!(self, Self::Render(_) | Self::Media {..} | Self::Canvas(_)) }
     /// These file decoders produce integer channels. Texture preparation normalizes
     /// their alpha, and the sampling and colour conversion paths preserve its range.
-    pub(crate) fn has_unit_alpha(&self) -> bool {
-        matches!(self, Self::File(path)
-            if matches!(file_format(path), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)))
+    pub(crate) fn has_unit_alpha(&self, base: &std::path::Path) -> bool {
+        use std::io::Read;
+        let Self::File(path) = self else { return false; };
+        // A floating-point image can be named .png. Only a recognized signature
+        // proves this bound. Installation reports missing and unreadable files.
+        let Ok(mut file) = vork_inputs::open_regular_file(&base.join(path)) else { return false; };
+        let mut prefix = [0; 16];
+        file.read_exact(&mut prefix).is_ok()
+            && matches!(vork_std::hdr::guess_format(&prefix), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg))
     }
     pub(crate) fn scene(name: &str, image: &vork_scene::v2::Image) -> Self {
         if image.picture_of.is_some() { return Self::Canvas(name.into()); }
@@ -95,10 +101,6 @@ impl TextureSource {
     }
 }
 
-fn file_format(path: &std::path::Path) -> image::ImageResult<image::ImageFormat> {
-    image::ImageFormat::from_path(path)
-}
-
 /// Decode an image file at its native precision: 8/16-bit integer or 32-bit float
 /// channels (PNG, JPEG, TIFF, Radiance HDR, OpenEXR), or IES photometry. Material,
 /// program and environment images share this one decoder.
@@ -110,7 +112,7 @@ pub(crate) fn decode(
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
         return crate::ies::decode(bytes);
     }
-    decode_format(file_format(path)?, bytes, max_side)
+    decode_format(vork_std::hdr::file_format(path, bytes)?, bytes, max_side)
 }
 
 /// Decode colour into `destination`, the encoding the caller uploads: any of the working spaces. Explicit
@@ -373,7 +375,7 @@ fn usable_png_chromaticities(points: [(png::ScaledFloat, png::ScaledFloat); 4]) 
 /// it stands where the dimensions-only decoder of `bounded` stands for other callers.
 fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, color: RasterColor) -> anyhow::Result<(image::DynamicImage, Description)> {
     let paint = color == RasterColor::CanvasPaint;
-    let format = if color.canvas() { vork_std::hdr::guess_format(bytes) } else { file_format(path) };
+    let format = if color.canvas() { vork_std::hdr::guess_format(bytes) } else { vork_std::hdr::file_format(path, bytes) };
     if !paint && format.is_err() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
         return Ok((crate::ies::decode(bytes)?, Description::default()));
     }
@@ -1263,6 +1265,18 @@ pub(crate) fn decode_srgb(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alpha_bounds_follow_the_file_bytes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image.png");
+        let source = super::TextureSource::File("image.png".into());
+        std::fs::write(&path, b"\x76\x2f\x31\x01\x02\x00\x00\x00channels")?;
+        assert!(!source.has_unit_alpha(dir.path()));
+        std::fs::write(&path, tagged_png(1, 13))?;
+        assert!(source.has_unit_alpha(dir.path()));
+        Ok(())
+    }
+
     fn tagged_png(primaries: u8, transfer: u8) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
@@ -1273,6 +1287,22 @@ mod tests {
             writer.write_image_data(&[255,0,0,128]).unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn a_misnamed_file_reads_by_its_bytes() {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(5, 3, image::Rgb([200, 100, 50])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let bytes = jpeg.into_inner();
+        for name in ["downloaded.png", "downloaded.exr", "downloaded"] {
+            let path = std::path::Path::new(name);
+            assert_eq!(super::decode_color(path, &bytes, 16, None, super::upload(true)).unwrap().width(), 5, "{name}");
+            assert!(super::decode_material(path, &bytes, 16, None, super::upload(true)).is_ok(), "{name}");
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join(name);
+            std::fs::write(&file, &bytes).unwrap();
+            assert_eq!(crate::asset_revision::SourceFiles::default().source(&file).dimensions(true).unwrap(), (5, 3), "{name}");
+        }
     }
 
     #[test]

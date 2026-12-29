@@ -18,6 +18,7 @@ pub(super) struct Record {
     pub raw_pts: Option<i64>,
     pub position: i64,
     pub matrix: ProbedMatrix,
+    pub untagged: bool,
     pub anchor: usize,
     pub rejected: bool,
 }
@@ -51,6 +52,7 @@ impl Records {
         raw_pts: Option<i64>,
         position: i64,
         matrix: ProbedMatrix,
+        untagged: bool,
         anchor: usize,
     ) -> Result<()> {
         if self.tail.len() == BYTES {
@@ -66,8 +68,9 @@ impl Records {
         // Ordinal zero is the unseeked start. The index file's byte offset
         // reaches the u64 file-size limit well before this flag word fills up.
         let flags = u64::try_from(anchor)?
-            .checked_mul(8)
+            .checked_mul(16)
             .context("movie index too long")?
+            | (u64::from(untagged) << 3)
             | matrix_bits(matrix);
         self.tail.extend_from_slice(&pts.to_le_bytes());
         self.tail.extend_from_slice(&flags.to_le_bytes());
@@ -86,7 +89,7 @@ impl Records {
             return Ok(());
         }
         let flags =
-            ((record.anchor as u64) << 3 | 4 | matrix_bits(record.matrix)).to_le_bytes();
+            ((record.anchor as u64) << 4 | (u64::from(record.untagged) << 3) | 4 | matrix_bits(record.matrix)).to_le_bytes();
         let at = index % PAGE * RECORD + 8;
         if index / PAGE == (self.len - 1) / PAGE {
             self.tail[at..at + 8].copy_from_slice(&flags);
@@ -132,7 +135,8 @@ impl Records {
                 3 => Err(MissingCropOffsets),
                 _ => Ok(None),
             },
-            anchor: (flags >> 3).try_into()?,
+            untagged: flags & 8 != 0,
+            anchor: (flags >> 4).try_into()?,
             rejected: flags & 4 != 0,
         })
     }
@@ -152,6 +156,7 @@ mod tests {
                 Some(i as i64),
                 i as i64 * 42,
                 matrices[i % matrices.len()],
+                i % 3 != 0,
                 i / 20 * 20,
             )?;
         }
@@ -164,6 +169,7 @@ mod tests {
                     position: i as i64 * 42,
                     matrix: matrices[i % matrices.len()],
                     anchor: i / 20 * 20,
+                    untagged: i % 3 != 0,
                     rejected: false
                 }
             );
@@ -172,6 +178,7 @@ mod tests {
         records.disable_anchor(17 * PAGE - (17 * PAGE % 20) - 20)?;
         let _ = records.get(PAGE * 2)?;
         assert!(records.get(20)?.rejected);
+        assert!(records.get(20)?.untagged);
         assert_eq!(records.get(20)?.anchor, 20);
         assert_eq!(
             records.tail.capacity() + records.cache.capacity(),

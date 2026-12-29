@@ -712,7 +712,7 @@ fn int_to_float(value: Value, default: Option<(i64, i64)>, lanes: Option<usize>)
         }
     }
 }
-fn canonical_operand(
+pub(super) fn canonical_operand(
     function: &naga::Function, places: &dyn Fn() -> std::rc::Rc<Places>, mut handle: naga::Handle<E>,
 ) -> naga::Handle<E> {
     let mut cached = None;
@@ -956,9 +956,9 @@ fn partition_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&
         Value::ShellPosition {axes:position,squared:[lo.max(0.),hi]}
     } else {coordinates(position)};
     let guide = matches!(coefficient, MediumBound::EmissionGuide).then_some(Live {
-        volume_guide:true, emission_guide:false, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true,
+        volume_guide:true, emission_guide:false, image_alpha:None, texels:false, wavelength:true, query_bounds:true,
     });
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None, partition, sampling: RefCell::default() };
     let (value,state)=evaluate_function(&evaluation,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     let mut varying_pair=false;

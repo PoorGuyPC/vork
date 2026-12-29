@@ -3,11 +3,13 @@ pub(crate) mod bindings;
 pub(crate) use bindings::NodeMaterialSlots;
 pub(crate) mod fbx;
 pub(crate) mod identity;
+pub(crate) mod memory;
 mod geometry;
 mod images;
 pub(crate) use images::{ImageIndices, ImageUse};
 pub(crate) mod usd;
 use anyhow::{Context, Result, bail, ensure};
+use crate::warnings::import_loss;
 
 use std::path::Path;
 
@@ -74,6 +76,16 @@ pub(crate) fn open_with_simulated_visuals(
 }
 
 pub(crate) fn open_with<R: std::io::Read>(path: &Path, open: impl FnOnce() -> std::io::Result<R>) -> Result<gltf::Gltf> {
+    read_with(path, open, false).map(hide_invisible)
+}
+
+// An external clip binds its channels to another asset. The source's
+// visibility must not remove weights from the destination.
+pub(crate) fn open_clip_with<R: std::io::Read>(path: &Path, open: impl FnOnce() -> std::io::Result<R>) -> Result<gltf::Gltf> {
+    read_with(path, open, true)
+}
+
+fn read_with<R: std::io::Read>(path: &Path, open: impl FnOnce() -> std::io::Result<R>, clip: bool) -> Result<gltf::Gltf> {
     check_extension(path)?;
     let bytes = (|| -> Result<std::sync::Arc<[u8]>> {
         if let Some(files) = vork_inputs::ExportBytes::current() { return Ok(files.read_regular(path)?); }
@@ -83,8 +95,8 @@ pub(crate) fn open_with<R: std::io::Read>(path: &Path, open: impl FnOnce() -> st
         Ok(bytes.into())
     })().with_context(|| format!("read {}", path.display()))?;
     if usd::is_file(path) { return usd::open(path, &bytes, None, true, None); }
-    if fbx::is_file(path) { return fbx::open(&bytes, path); }
-    let gltf = crate::failure::contain("the glTF parser", || from_slice(&bytes))?;
+    if fbx::is_file(path) { return fbx::convert(&bytes, path, None, true, clip); }
+    let gltf = crate::failure::contain("the glTF parser", || clip_from_slice(&bytes))?;
     warn_source_features(&gltf.document,path);
     Ok(gltf)
 }
@@ -143,34 +155,34 @@ fn warn_source_features_for(usage: ImageUse, document: &gltf::Document, path: &P
         *skipped.entry(mode).or_default() += 1;
     }
     if !skipped.is_empty() {
-        let modes = skipped.keys().copied().collect::<Vec<_>>().join(", ");
-        crate::warnings::dropped(
-            "gltf_primitive_mode",
-            serde_json::json!({"file": crate::warnings::source_name(path), "skipped": skipped}),
-            format!("skipped unsupported glTF primitives ({modes}); export them as triangle meshes to render them."),
-        );
+        let modes = skipped.into_iter().map(|(mode, count)| format!("{count} {mode}")).collect::<Vec<_>>().join(", ");
+        import_loss(path, "/", "primitives", format!("Skipped {modes}. Export them as triangle meshes to render them."));
     }
 
     for extension in document.extensions_used().filter(|name| usage.ignores_alternate(name)) {
-        crate::warnings::dropped(
-            "gltf_alternate_texture",
-            serde_json::json!({"file": crate::warnings::source_name(path), "extension": extension}),
-            format!("skipped {extension} texture alternatives; using their core glTF image sources."),
-        );
+        import_loss(path, "/", extension, "Using the core glTF image sources instead of these texture alternatives.");
     }
     if document.extensions_used().any(|name| name == "KHR_animation_pointer") {
-        crate::warnings::dropped(
-            "gltf_animation_pointer",
-            serde_json::json!({"file": crate::warnings::source_name(path), "extension": "KHR_animation_pointer"}),
-            "skipped KHR_animation_pointer channels; ordinary node animation is supported.".into(),
-        );
+        import_loss(path, "/", "KHR_animation_pointer", "Skipped the pointer channels. Ordinary node animation is supported.");
     }
     for node in document.nodes() {
         if node.extension_value("EXT_mesh_gpu_instancing").is_some() {
-            crate::warnings::dropped("gltf_instancing", serde_json::json!({"file":crate::warnings::source_name(path),"node":node.index(),"name":node.name(),"extension":"EXT_mesh_gpu_instancing"}),
-                "instance placements are ignored; using the node's mesh once. Export separate mesh nodes instead of EXT_mesh_gpu_instancing.".into());
+            import_loss(path, &source_path("nodes", node.index(), node.name()), "EXT_mesh_gpu_instancing",
+                "Showing the node's mesh once, without its instance placements. Export separate mesh nodes.");
         }
     }
+}
+
+/// The surface of an FBX or USD part that names no material: a dielectric, as
+/// DCC tools show it. A glTF primitive without one is fully metallic and rough by
+/// that format's rules, so importers name this surface in the document they lower.
+pub(crate) fn unauthored_surface(color: [f32; 4]) -> serde_json::Value {
+    serde_json::json!({"baseColorFactor": color, "metallicFactor": 0., "roughnessFactor": 0.5})
+}
+
+/// Where a glTF element stands in its file, for [`import_loss`].
+pub(crate) fn source_path(list: &str, index: usize, name: Option<&str>) -> String {
+    name.map_or_else(|| format!("/{list}/#{index}"), |name| format!("/{list}/#{index}/{name}"))
 }
 
 #[derive(Default)]
@@ -496,6 +508,10 @@ fn check_glb(bytes: &[u8]) -> Result<()> {
 /// Parse the core document, with a fallback for extensions that gltf-json
 /// cannot represent. Blender's unset texCoord uses the glTF default.
 pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
+    clip_from_slice(bytes).map(hide_invisible)
+}
+
+fn clip_from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
     let text = vork_scene::diagnostics::without_bom(bytes);
     ensure!(!bytes.starts_with(b"Kaydara FBX Binary")
         && !text.trim_ascii_start().starts_with(b"; FBX"),
@@ -524,7 +540,7 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
     // gltf-json 1.4 decodes volume through its typed feature but omits it
     // from ENABLED_EXTENSIONS. Vork also handles several OpenPBR extensions itself.
     fn handled_by_vork(name: &str) -> bool {
-        name == "KHR_materials_volume" || crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(&name)
+        matches!(name, "KHR_materials_volume" | "KHR_node_visibility") || crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(&name)
     }
     if let Some(required) = json.get("extensionsRequired").and_then(serde_json::Value::as_array) {
         let unsupported = required.iter().filter_map(serde_json::Value::as_str)
@@ -707,6 +723,34 @@ fn check_document(gltf: gltf::Gltf) -> Result<gltf::Gltf> {
     Ok(gltf)
 }
 
+pub(crate) fn hidden_nodes(doc: &gltf::Document) -> std::collections::BTreeSet<usize> {
+    let mut pending: Vec<_> = doc.nodes()
+        .filter(|node| node.extension_value("KHR_node_visibility").is_some_and(|value| value["visible"] == false))
+        .collect();
+    let mut hidden = std::collections::BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        if hidden.insert(node.index()) { pending.extend(node.children()); }
+    }
+    hidden
+}
+
+/// KHR_node_visibility: a node with `visible: false` and everything below it keep
+/// their transforms but draw and light nothing.
+fn hide_invisible(mut gltf: gltf::Gltf) -> gltf::Gltf {
+    let meshless = hidden_nodes(&gltf.document);
+    if meshless.is_empty() { return gltf; }
+    let mut root = gltf.document.into_json();
+    for &index in &meshless {
+        let node = &mut root.nodes[index];
+        (node.mesh, node.skin, node.weights) = (None, None, None);
+        if let Some(extensions) = &mut node.extensions { extensions.khr_lights_punctual = None; }
+    }
+    // Weight channels still determine the clip duration even when their mesh
+    // is hidden. The animation plan registers their span without a binding.
+    gltf.document = gltf::Document::from_json_without_validation(root);
+    gltf
+}
+
 /// The accessor types glTF 2.0 allows for each use; gltf's readers assume them.
 fn check_accessor_types(document: &gltf::Document) -> Result<()> {
     use gltf::accessor::{DataType::*, Dimensions::*};
@@ -837,6 +881,104 @@ pub(crate) fn triangle_corners(mode: gltf::mesh::Mode, triangle: usize) -> [usiz
     }
 }
 
+/// Turn every triangle around, keeping its first corner.
+pub(crate) fn reverse_triangles(indices: &mut [u32]) {
+    for triangle in indices.chunks_exact_mut(3) {
+        triangle.swap(1, 2);
+    }
+}
+
+/// Per skin and joint: whether it mirrors (-1), keeps (1) or flattens (0) what it
+/// moves at rest. A skinned mesh ignores its own node's transform.
+fn joint_sides(doc: &gltf::Document, buffers: &[gltf::buffer::Data]) -> Vec<Vec<f32>> {
+    if doc.skins().len() == 0 {
+        return Vec::new();
+    }
+    // The sign of a product of matrices is the product of their signs.
+    let sign = |matrix: [[f32; 4]; 4]| match Mat4::from_cols_array_2d(&matrix).determinant() {
+        0. => 0.,
+        determinant => determinant.signum(),
+    };
+    let mut child = vec![false; doc.nodes().len()];
+    for node in doc.nodes().flat_map(|node| node.children()) {
+        child[node.index()] = true;
+    }
+    let mut world = vec![0f32; child.len()];
+    let mut stack: Vec<_> = doc.nodes().filter(|node| !child[node.index()]).map(|node| (node, 1.)).collect();
+    while let Some((node, parent)) = stack.pop() {
+        world[node.index()] = parent * sign(node.transform().matrix());
+        stack.extend(node.children().map(|child| (child, world[node.index()])));
+    }
+    doc.skins().map(|skin| {
+        let mut binds = skin.reader(|b| Some(&buffers[b.index()])).read_inverse_bind_matrices();
+        skin.joints().map(|joint| {
+            let bind = binds.as_mut().and_then(Iterator::next).map_or(1., sign);
+            world[joint.index()] * bind
+        }).collect()
+    }).collect()
+}
+
+/// A primitive's influence sets, and the joints that move any of its vertices.
+pub(crate) struct SkinRows {
+    pub(crate) sets: Vec<(Vec<[u32; 4]>, Vec<[f32; 4]>)>,
+    joints: std::sync::Arc<[u32]>,
+}
+
+impl SkinRows {
+    pub(crate) fn read(file: &Path, primitive: &gltf::Primitive<'_>, buffers: &[gltf::buffer::Data], vertices: usize, indices: &[u32], joint_count: usize) -> Result<Self> {
+        ensure!(joint_count > 0, "skin has no joints");
+        let count = influence_sets(primitive.attributes().map(|(semantic, _)| semantic))?;
+        ensure!(count > 0, "skinned mesh requires joint influences");
+        memory::admit(format_args!("Primitive {} skin", primitive.index()), &[(vertices.saturating_mul(count), 32), (vertices, 1), (joint_count, 1)])?;
+        let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+        let mut sets = Vec::new();
+        for set in 0..count as u32 {
+            let joints: Vec<_> = reader.read_joints(set).context("missing JOINTS set")?.into_u16().map(|v| v.map(u32::from)).collect();
+            let weights: Vec<_> = reader.read_weights(set).context("missing WEIGHTS set")?.into_f32().collect();
+            ensure!(joints.len() == vertices && weights.len() == vertices, "skin count differs from positions");
+            sets.push((joints, weights));
+        }
+        // Indexed primitives may share all attributes. Validate the entire
+        // accessor but derive winding only from the triangles we draw.
+        let mut referenced = vec![false; vertices];
+        for &index in indices { referenced[index as usize] = true; }
+        let mut unweighted = None;
+        let mut moves = vec![false; joint_count];
+        for (vertex, used) in referenced.into_iter().enumerate() {
+            let mut weighted = false;
+            for (joints, weights) in &sets {
+                for (&joint, &weight) in joints[vertex].iter().zip(&weights[vertex]) {
+                    ensure!((joint as usize) < joint_count && weight.is_finite() && weight >= 0., "invalid skin influence");
+                    if used && weight > 0. {
+                        moves[joint as usize] = true;
+                        weighted = true;
+                    }
+                }
+            }
+            // As deformation::normalize places it.
+            if used && !weighted {
+                moves[sets[0].0[vertex][0] as usize] = true;
+                unweighted.get_or_insert(vertex);
+            }
+        }
+        if let Some(vertex) = unweighted {
+            let accessor = primitive.get(&gltf::Semantic::Weights(0)).context("missing WEIGHTS_0")?.index();
+            crate::warnings::dropped("skin_weights", serde_json::json!({"file": file, "accessor": accessor, "vertex": vertex}),
+                "Moving vertices without skin weights with their first joint. Weight every vertex in the source tool.".into());
+        }
+        Ok(Self { sets, joints: (0..joint_count as u32).filter(|&joint| moves[joint as usize]).collect() })
+    }
+
+    /// Whether the joints that move this part mirror it at rest; None if they disagree.
+    fn mirrored(&self, sides: &[f32]) -> Option<bool> {
+        let any = |side: f32| self.joints.iter().any(|&joint| sides[joint as usize] == side);
+        match (any(-1.), any(1.)) {
+            (true, true) => None,
+            (mirrored, _) => Some(mirrored),
+        }
+    }
+}
+
 pub(crate) struct TrianglePositions {
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
@@ -847,6 +989,12 @@ impl TrianglePositions {
         use gltf::mesh::Mode::*;
         let mode = primitive.mode();
         ensure!(is_triangle_primitive(primitive), "unsupported glTF primitive mode {mode:?}");
+        let source = primitive.get(&gltf::Semantic::Positions).context("mesh missing POSITION")?.count();
+        let elements = primitive.indices().map_or(source, |indices| indices.count());
+        let triangles = triangle_count(mode, elements)?;
+        memory::admit(format_args!("Primitive {}", primitive.index()), &[
+            (source, 12), (elements, 4), (if mode == Triangles { 0 } else { triangles }, 12),
+        ])?;
         let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
         let positions: Vec<_> = reader
             .read_positions()
@@ -856,7 +1004,6 @@ impl TrianglePositions {
             .read_indices()
             .map(|indices| indices.into_u32().collect())
             .unwrap_or_else(|| (0..positions.len() as u32).collect());
-        let count = triangle_count(mode, indices.len())?;
         ensure!(
             indices.iter().all(|&index| (index as usize) < positions.len()),
             "invalid glTF {mode:?} indices"
@@ -864,7 +1011,7 @@ impl TrianglePositions {
         let indices = if mode == Triangles {
             indices
         } else {
-            (0..count).flat_map(|i| triangle_corners(mode, i).map(|corner| indices[corner])).collect()
+            (0..triangles).flat_map(|i| triangle_corners(mode, i).map(|corner| indices[corner])).collect()
         };
         Ok(Self { positions, indices })
     }
@@ -903,6 +1050,8 @@ impl SelectedNodes {
 }
 
 pub(crate) struct GeometryUpload<'a> {
+    /// The imported file, for its warnings.
+    pub(crate) file: &'a Path,
     pub(crate) node_name: &'a str,
     pub(crate) simulated_visuals: Option<&'a SimulatedVisuals>,
     pub(crate) attribute_names: &'a [String],
@@ -1323,19 +1472,20 @@ impl GeometryUpload<'_> {
 
     pub(crate) fn upload_selected(&mut self, doc: &gltf::Document, selected: &SelectedNodes) -> Result<()> {
         let mut stack: Vec<(NodePath, Mat4)> = Vec::new();
+        let joint_sides = joint_sides(doc, self.buffers);
         for (node, depth) in selected.nodes(doc) {
             stack.truncate(depth);
             let (path, parent) = stack.last().cloned().unwrap_or((NodePath::default(), Mat4::IDENTITY));
             let world = transform(parent, Mat4::from_cols_array_2d(&node.transform().matrix()));
             self.path = path.child(node.index(), node.name().unwrap_or("").to_owned());
             stack.push((self.path.clone(), world));
-            self.upload_node(node, world)?;
+            self.upload_node(node, world, &joint_sides)?;
         }
         self.path = NodePath::default();
         Ok(())
     }
 
-    fn upload_node(&mut self, node: gltf::Node<'_>, transform: Mat4) -> Result<()> {
+    fn upload_node(&mut self, node: gltf::Node<'_>, transform: Mat4, joint_sides: &[Vec<f32>]) -> Result<()> {
         if let Some(mesh) = node.mesh() {
             // Every rigid mesh retains its source object frame, including a
             // single-use mesh. Baking its node transform into vertices changes
@@ -1371,10 +1521,31 @@ impl GeometryUpload<'_> {
                     self.draws.push(draw);
                     continue;
                 }
-                let TrianglePositions { positions, indices } = TrianglePositions::read(&prim, self.buffers)?;
+                let TrianglePositions { positions, mut indices } = TrianglePositions::read(&prim, self.buffers)?;
+                let skin = node.skin().map(|skin| SkinRows::read(self.file, &prim, self.buffers, positions.len(), &indices, skin.joints().len())).transpose()?;
+                // Vertices posed into the asset's frame leave no mirrored object matrix
+                // to tell which side is out, so their triangles carry the mirror.
+                let mirrored = !shared && match (&skin, node.skin()) {
+                    (Some(rows), Some(skin)) => rows.mirrored(&joint_sides[skin.index()]).unwrap_or_else(|| {
+                        if !prim.material().double_sided() {
+                            import_loss(self.file, &source_path("nodes", node.index(), node.name()), "skin",
+                                format!("Showing the inside of the triangles in primitive {} that a mirroring joint moves: other joints of \
+                                    the same primitive do not mirror. Apply the negative scale in the source tool, or split the mesh there.", prim.index()));
+                        }
+                        false
+                    }),
+                    _ => transform.determinant() < 0.,
+                };
+                if mirrored { reverse_triangles(&mut indices); }
                 let reader = prim.reader(|b| Some(&self.buffers[b.index()]));
                 let supplied_normals = reader.read_normals();
                 let generate_flat = supplied_normals.is_none();
+                let what = format_args!("Mesh {} primitive {}", mesh.index(), prim.index());
+                // Normals, UVs, colours, tangents and bound attributes of every source
+                // position, the vertices packed from them, and the source indices.
+                let source = positions.len();
+                memory::admit(what, &[(source, 12 + 16 + 16 + 16), (source, 16 * self.attribute_names.len()),
+                    (source, std::mem::size_of::<Vertex>()), (if generate_flat { indices.len() } else { 0 }, 4)])?;
                 let normals = supplied_normals.map(|values|values.collect::<Vec<_>>())
                     .unwrap_or_else(||vec![[0.;3];positions.len()]);
                 let mut uv = vec![[[0.; 2]; 2]; positions.len()];
@@ -1427,21 +1598,25 @@ impl GeometryUpload<'_> {
                 let (local_vertices,indices,bound_attributes) = if generate_flat {
                     let mut local=crate::geometry::Geometry::new(vertices,indices,uv_sets);
                     local.attributes=bound_attributes;
+                    // Every corner becomes a vertex with an ID and an index.
+                    memory::admit(what, &[(local.indices.len(), std::mem::size_of::<Vertex>() + 8 + 4),
+                        (local.indices.len(), 16 * local.attributes.len())])?;
                     local.flat_normals()?;
+                    if mirrored {
+                        // Reversed corners face inwards until the mirror is applied.
+                        for vertex in &mut local.vertices { vertex.NORMAL = vertex.NORMAL.map(|n| -n); }
+                    }
                     (local.vertices,local.indices,local.attributes)
                 } else {(vertices,indices,bound_attributes)};
+                // The upload numbers vertices and triangles, and packs a copy of the streams.
+                memory::admit(what, &[(local_vertices.len(), std::mem::size_of::<Vertex>() + 8),
+                    (local_vertices.len(), 16 * bound_attributes.len()), (indices.len(), 4), (indices.len() / 3, 4)])?;
                 let mut deform = if self.animated
                     || node.skin().is_some()
                     || prim.morph_targets().len() > 0
                 {
                     let joint_count = node.skin().map_or(1, |s| s.joints().len());
-                    ensure!(joint_count > 0, "skin has no joints");
-                    let sets = if node.skin().is_some() {
-                        influence_sets(prim.attributes().map(|(semantic, _)| semantic))?
-                    } else {
-                        1
-                    };
-                    ensure!(sets > 0, "skinned mesh requires joint influences");
+                    let sets = skin.as_ref().map_or(1, |skin| skin.sets.len());
                     let influence_bytes = (local_vertices.len() as u64)
                         .checked_mul(sets as u64)
                         .and_then(|n| n.checked_mul(std::mem::size_of::<Influence>() as u64))
@@ -1449,6 +1624,14 @@ impl GeometryUpload<'_> {
                     crate::gpu_memory::storage_binding(&self.r.device.limits(), "joint influences", influence_bytes,
                         "reduce the joint influence sets or split the skinned mesh")
                         .with_context(|| format!("node {:?}, skin", self.node_name))?;
+                    // Influences; the morph deltas, and one target's streams while it is read.
+                    let targets = prim.morph_targets().len();
+                    let deltas = local_vertices.len().saturating_mul(targets);
+                    memory::admit(what, &[
+                        (local_vertices.len().saturating_mul(sets), std::mem::size_of::<Influence>()),
+                        (deltas, constants::MORPH_FLOATS * 4),
+                        (if targets > 0 { source } else { 0 }, 36),
+                    ])?;
                     let mut influences = vec![
                         Influence {
                             JOINTS_0: [0; 4],
@@ -1456,36 +1639,19 @@ impl GeometryUpload<'_> {
                         };
                         local_vertices.len() * sets
                     ];
-                    for set in 0..sets {
-                        if node.skin().is_none() {
-                            for inf in &mut influences {
-                                inf.WEIGHTS_0 = [1., 0., 0., 0.];
+                    if let Some(skin) = &skin {
+                        for (set, (joints, weights)) in skin.sets.iter().enumerate() {
+                            for i in 0..local_vertices.len() {
+                                let index=source_index(i);
+                                influences[i * sets + set] = Influence { JOINTS_0: joints[index], WEIGHTS_0: weights[index] };
                             }
-                            break;
                         }
-                        let joints: Vec<_> = reader
-                            .read_joints(set as u32)
-                            .context("missing JOINTS set")?
-                            .into_u16()
-                            .map(|v| v.map(u32::from))
-                            .collect();
-                        let weights: Vec<_> = reader
-                            .read_weights(set as u32)
-                            .context("missing WEIGHTS set")?
-                            .into_f32()
-                            .collect();
-                        for i in 0..local_vertices.len() {
-                            let index=source_index(i);
-                            let joints=joints[index];let weights=weights[index];
-                            ensure!(
-                                joints.iter().all(|j| (*j as usize) < joint_count)
-                                    && weights.iter().all(|w| w.is_finite() && *w >= 0.),
-                                "invalid skin influence"
-                            );
-                            influences[i * sets + set] = Influence { JOINTS_0: joints, WEIGHTS_0: weights };
+                    } else {
+                        for inf in &mut influences {
+                            inf.WEIGHTS_0 = [1., 0., 0., 0.];
                         }
                     }
-                    let mut morphs = Vec::<f32>::new();
+                    let mut morphs = Vec::<f32>::with_capacity(deltas * constants::MORPH_FLOATS);
                     for (p, n, tangent) in reader.read_morph_targets() {
                         let p: Vec<_> = p
                             .map(|v| v.collect())
@@ -1523,9 +1689,15 @@ impl GeometryUpload<'_> {
                     None
                 };
                 let vertex_transform = if shared { Mat4::IDENTITY } else { transform };
-                if vertex_transform != Mat4::IDENTITY && simulated_visual.is_none()
-                    && let Some(binding) = &mut deform {
-                    binding.diagnostic_primitive = Some(prim.index());
+                if let Some(binding) = &mut deform {
+                    binding.side = crate::animation::Side {
+                        mirrored, joints: skin.as_ref().map(|skin| std::sync::Arc::clone(&skin.joints)),
+                        single_sided: (skin.is_some() && !prim.material().double_sided()).then(|| std::sync::Arc::new(
+                            (self.file.to_path_buf(), source_path("nodes", node.index(), node.name()), prim.index()))),
+                    };
+                    if (mirrored || vertex_transform != Mat4::IDENTITY) && simulated_visual.is_none() {
+                        binding.diagnostic_primitive = Some(prim.index());
+                    }
                 }
                 let normal = crate::inverse_or_identity(vertex_transform).transpose();
                 let mut bounds = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));

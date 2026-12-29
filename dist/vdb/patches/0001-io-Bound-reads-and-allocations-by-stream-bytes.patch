@@ -879,7 +879,7 @@ diff --git a/openvdb/openvdb/tree/RootNode.h b/openvdb/openvdb/tree/RootNode.h
 index cf73184..4f596c8 100644
 --- a/openvdb/openvdb/tree/RootNode.h
 +++ b/openvdb/openvdb/tree/RootNode.h
-@@ -2390,34 +2390,43 @@ RootNode<ChildT>::readTopology(std::istream& is, bool fromHalf)
+@@ -2390,34 +2390,47 @@ RootNode<ChildT>::readTopology(std::istream& is, bool fromHalf)
  
      // Read a RootNode that was stored in the current format.
  
@@ -921,13 +921,16 @@ index cf73184..4f596c8 100644
 -        is.read(reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
 +        io::readExact(is, reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
          Coord origin(vec);
--        ChildT* child = new ChildT(PartialCreate(), origin, mBackground);
-+        std::unique_ptr<ChildT> child(new ChildT(PartialCreate(), origin, mBackground));
+         ChildT* child = new ChildT(PartialCreate(), origin, mBackground);
          child->readTopology(is, fromHalf);
 -        mTable.emplace(Coord(vec), *child);
++        // Own the child only once it is complete. The child mask is read before the children, so
++        // destroying a half-read node would free values as if they were children. As upstream, an
++        // exception above leaks it.
++        std::unique_ptr<ChildT> owned(child);
 +        auto [it, inserted] = mTable.emplace(Coord(vec), *child);
 +        if (inserted) {
-+            child.release();
++            owned.release();
 +        }
      }
  

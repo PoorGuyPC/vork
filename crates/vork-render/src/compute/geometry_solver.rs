@@ -22,10 +22,148 @@ pub(crate) fn geometry_solver_dependencies(
     solver_slice(scene, names, |_, _| true)
 }
 
-fn sampled_position_programs(scene: &v2::Scene, positions: BTreeSet<String>) -> BTreeSet<String> {
+/// How the frame programs of a scene behave between output frames.
+#[derive(Default)]
+struct FramePoses {
+    /// Those that run again at a requested time.
+    poses: BTreeMap<String, Pose>,
+    /// Those that continue from what an earlier frame stored, or read a program
+    /// that does. Under an open shutter their `dt` reaches up to the sample.
+    stepped: BTreeSet<String>,
+    blur: BlurGaps,
+}
+/// Nodes whose frame programs cannot give them the motion blur of an open shutter.
+#[derive(Default)]
+pub(crate) struct BlurGaps {
+    /// Nothing they are placed by follows the shutter: one sharp pose a frame.
+    pub(crate) held: Vec<String>,
+    /// They follow it, except for steps added to stored state without `dt`.
+    pub(crate) partial: Vec<String>,
+}
+
+fn frame_poses(scene: &v2::Scene, prepared: &Prepared, sources: &[Option<&v2::Node>]) -> Result<FramePoses> {
     // A frame reader of simulation state shares storage with its producer.
     // Only writers of needed columns and their dependencies affect the sample pose.
-    solver_slice(scene, positions, |program, buffer| scene.compute_binding_writable(program, buffer)).0
+    let writers = |names: BTreeSet<String>| solver_slice(scene, names,
+        |program, buffer| scene.compute_binding_writable(program, buffer)).0;
+    let surfaces = scene.geometry.values()
+        .filter(|g| matches!(g.topology, v2::Topology::Triangles | v2::Topology::Curves))
+        .filter_map(|g| g.attributes.get("POSITION").cloned()).collect();
+    let mut result = FramePoses {
+        poses: writers(surfaces).into_iter().map(|name| (name, Pose::Surface)).collect(),
+        ..Default::default()
+    };
+    let opens = scene.render.motion_blur.as_ref().is_some_and(|blur| blur.shutter > 0.)
+        || scene.track_targets()?.into_iter().flatten()
+            .any(|target| matches!(target, v2::TrackTarget::Render(v2::RenderProperty::MotionBlurShutter)));
+    if !opens { return Ok(result); }
+
+    let animated = crate::materials::animated_inputs(scene)?;
+    let frame_programs: BTreeMap<_, _> = scene.compute_materials()
+        .filter(|(_, _, program)| program.schedule == Some(ComputeSchedule::Frame))
+        .map(|(name, material, _)| (name, material)).collect();
+    let units = |name: &String| prepared.iter().filter(|((unit, _), _)| unit == name).map(|(_, unit)| unit).collect::<Vec<_>>();
+    let recorded = scene.take_destinations();
+
+    // The frame programs that read, directly or through others, what each one stores.
+    // Literal indices can prove that a source row never changes. For
+    // data-dependent addresses retain the conservative whole-buffer edge.
+    let accessed = |name: &String, stores: bool| {
+        let mut rows = BTreeSet::new();
+        for unit in units(name) {
+            let accesses = if stores { &unit.artifact.stores } else { &unit.artifact.loads };
+            for (alias, buffer) in frame_programs[name].buffer_inputs() {
+                for (key, row) in accesses {
+                    if key == alias { rows.insert((buffer, *row, false)); }
+                    if !stores && key.strip_prefix("previous_") == Some(alias) {
+                        rows.insert((buffer, *row, true));
+                    }
+                }
+            }
+        }
+        rows
+    };
+    let loads: BTreeMap<_, _> = frame_programs.keys().map(|&name| (name, accessed(name, false))).collect();
+    let writes: BTreeMap<_, _> = frame_programs.keys().map(|&name| (name, accessed(name, true))).collect();
+    let mut resets = BTreeMap::<_, Vec<_>>::new();
+    for (&name, material) in &frame_programs {
+        let compiled = units(name);
+        if compiled.is_empty() { continue; }
+        for (alias, buffer) in material.buffer_inputs() {
+            for (key, row) in &compiled[0].artifact.overwrites {
+                if key == alias && compiled.iter().all(|u| u.artifact.overwrites.contains(&(key.clone(), *row))) {
+                    resets.entry((buffer, *row)).or_default().push(name);
+                }
+            }
+        }
+    }
+    let readers: BTreeMap<&String, BTreeSet<&String>> = frame_programs.keys().map(|&name| {
+        let (mut readers, mut pending) = (BTreeSet::new(), vec![name]);
+        while let Some(source) = pending.pop() {
+            let stores = &writes[source];
+            for (&reader, loads) in &loads {
+                let depends = loads.iter().any(|(buffer, row, previous)| stores.iter().any(|(other, index, _)| {
+                    if buffer != other || (row.is_some() && index.is_some() && row != index) { return false; }
+                    // Dispatch wraps from the last material to the first at a frame boundary.
+                    // An intervening unconditional write kills this definition before the load.
+                    let Some(r) = row.or(*index) else { return true };
+                    !resets.get(&(*buffer, r)).is_some_and(|names| names.iter().any(|&reset| {
+                        // Previous loads read the snapshot at the frame boundary.
+                        if *previous { source < reset }
+                        else if source < reader { source < reset && reset < reader }
+                        else { source < reset || reset < reader }
+                    }))
+                }));
+                if depends && readers.insert(reader) { pending.push(reader); }
+            }
+        }
+        (name, readers)
+    }).collect();
+    // A program that reads its own output a frame later carries state.
+    let carries = |name: &String| readers[name].contains(name);
+    let stepped: BTreeSet<String> = frame_programs.keys().filter(|name| carries(name))
+        .flat_map(|&name| readers[name].iter().copied().chain([name])).cloned().collect();
+    let reads_step = |name: &String| stepped.contains(name) && units(name).iter().any(|unit| unit.artifact.reads_dt);
+
+    // The clock, a step from stored state, animated inputs, posed geometry and
+    // the solver move within a frame.
+    let follows_time = |name: &String| animated.contains_key(name) || reads_step(name)
+        || frame_programs[name].buffer_inputs().any(|(_, buffer)| scene.is_simulation_state(buffer) || recorded.contains(buffer))
+        || units(name).iter().any(|unit| unit.artifact.reads_time || !unit.artifact.queries.is_empty()
+            || unit.implicit.iter().any(|input| matches!(input.input, GeometryInput::Reference(_))));
+    let counts = |name: &String| units(name).iter().any(|unit| unit.artifact.reads_frame);
+    for node in sources.iter().flatten() {
+        let v2::NodeKind::Mesh { geometry, instances, .. } = &node.kind else { continue };
+        let (mut columns, mut placement) = (BTreeSet::new(), BTreeSet::new());
+        if let Some(instances) = instances {
+            columns.extend(instances.attributes.values().chain(&instances.count).chain(&instances.ids).cloned());
+            placement.extend(["TRANSLATION", "ROTATION", "SCALE", "velocity"].into_iter()
+                .filter_map(|key| instances.attributes.get(key)).chain(&instances.count).cloned());
+        }
+        if let Some(geometry) = scene.geometry.get(geometry) {
+            placement.extend(geometry.attributes.get("POSITION").cloned());
+            if matches!(geometry.topology, v2::Topology::Points) {
+                columns.extend(geometry.attributes.values().chain(&geometry.widths)
+                    .chain(&geometry.count).chain(&geometry.ids).cloned());
+                placement.extend(geometry.widths.iter().chain(&geometry.count).cloned());
+            }
+        }
+        // Every column of a row follows, so a reused row never pairs one
+        // object's place with another's colour.
+        let frames = |columns| writers(columns).into_iter().filter(|name| frame_programs.contains_key(name)).collect::<Vec<_>>();
+        let (programs, placement) = (frames(columns), frames(placement));
+        if programs.iter().any(&follows_time) {
+            for name in programs { result.poses.entry(name).or_insert(Pose::Shutter); }
+        }
+        if !placement.iter().any(&follows_time) {
+            if placement.iter().any(|name| counts(name) || carries(name)) { result.blur.held.push(node.name.clone()); }
+        } else if placement.iter().any(|name| carries(name) && !reads_step(name)
+            && !placement.iter().any(|reader| readers[name].contains(reader) && reads_step(reader))) {
+            result.blur.partial.push(node.name.clone());
+        }
+    }
+    result.stepped = stepped;
+    Ok(result)
 }
 
 fn solver_slice(

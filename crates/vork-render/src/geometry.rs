@@ -756,7 +756,12 @@ pub(crate) fn deformation(
     sets: usize,
     targets: usize,
 ) -> Result<Deform> {
-    crate::deformation::normalize(&mut influences, source.len(), sets, joint_count)?;
+    if let Some(vertex) = crate::deformation::normalize(&mut influences, source.len(), sets, joint_count)?
+        // Imported skins already reported the source vertex before flat shading expanded the corners.
+        && skin.is_none() {
+        crate::warnings::dropped("skin_weights", serde_json::json!({"node": node, "vertex": vertex}),
+            "Moving vertices without skin weights with their first joint. Weight every vertex in the source tool.".into());
+    }
     ensure!(
         targets == 0 || morphs.len() == targets * source.len() * constants::MORPH_FLOATS,
         "morph delta count differs from geometry"
@@ -764,6 +769,8 @@ pub(crate) fn deformation(
     if morphs.is_empty() {
         morphs.push(0.);
     }
+    crate::import::memory::admit(format_args!("Node {node} deformation bounds"),
+        &[(joint_count.saturating_mul(1 + targets), std::mem::size_of::<(Vec3, Vec3)>())])?;
     let mut bounds =
         vec![
             vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); 1 + targets];
@@ -789,6 +796,7 @@ pub(crate) fn deformation(
         }
     }
     Ok(Deform {
+        side: Default::default(),
         diagnostic_primitive: None,
         diagnostic_positions: None,
         cpu: None,

@@ -30,18 +30,14 @@ On Ubuntu 24.04 x86-64 (the Linux baseline), install:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libclang-dev nasm curl git python3 ca-certificates
+sudo apt-get install -y build-essential pkg-config nasm curl git python3 ca-certificates
 PYTHON=python3
 ```
 
 On x86-64, put NASM on PATH when compiling to enable SIMD JPEG encoding.
 Apple silicon builds use NEON.
 
-Basis texture bindings require libclang (`libclang-dev` on Ubuntu; supplied
-by Apple's command line tools on macOS). If bindgen cannot find it, set
-`LIBCLANG_PATH` to the directory containing libclang.
-
-Other Linux distributions need equivalent C/C++ build tools, libclang and Python 3.12+
+Other Linux distributions need equivalent C/C++ build tools and Python 3.12+
 (or a Python release with backported `tarfile.data_filter`). Rendering also
 needs a working Vulkan driver; building and GPU-free commands do not need a GPU.
 For your own NVIDIA Linux machine, a [Docker runtime](REMOTE-GPU.md) is available.

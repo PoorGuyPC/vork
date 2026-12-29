@@ -558,20 +558,20 @@ impl NativeWriter {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn publish_segment(&self, data: &[u8], recipes: &[[u8; 32]]) -> io::Result<bool> {
+    pub(crate) fn publish_segment(&self, data: &[u8], recipes: &[[u8; 32]]) -> io::Result<Option<PathBuf>> {
         let keys = recipes.as_flattened();
         let header = encode_segment_header(recipes.len(), current_segment_header_tag())
             .expect("segment recipe count fits in u32");
         let id = blake3::Hasher::new().update(&header).update(keys).update(data).finalize();
         let path = self.blob.with_file_name(format!("{}{id}.entry", self.segment_prefix()));
-        // A failed segment publication must leave all prior cache data available.
+        // The archive this segment adds to is worth more than the segment.
         let written = super::read_mapped(&path).is_some()
-            || super::publish_entry(&path, &[&header, keys, data], false)?;
+            || super::publish_entry(&path, &[&header, keys, data], &[&self.blob, &self.ledger])?;
         // Only unkeyed captures have no independent recipe lookup to preserve.
         if written && recipes.is_empty() {
-            self.generation.lock().unwrap().absorbed_segments.insert(path);
+            self.generation.lock().unwrap().absorbed_segments.insert(path.clone());
         }
-        Ok(written)
+        Ok(written.then_some(path))
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -798,11 +798,11 @@ impl Store {
         };
         let file = directory().and_then(|dir| {
             let source = dir.join(blob.file_name()?).with_extension("vorkseed");
-            fs::File::open(source).ok()
+            Some((self.open_seed(&source)?, source))
         });
         let donor_missing = file.is_none();
         let mut covers_donor = false;
-        let donor = file.and_then(|mut file| {
+        let donor = file.and_then(|(mut file, source)| {
             let mut checksum = [0; 32];
             file.read_exact(&mut checksum).ok()?;
             let matching = record.as_ref().filter(|record| record.checksum() == &checksum);
@@ -813,7 +813,11 @@ impl Store {
                     return None;
                 }
             }
-            let donor = PipelineInput::Donor(Seed::open(&file, blob, ledger, rejected)?);
+            let Some(seed) = Seed::open(&file, blob, ledger, rejected) else {
+                self.discard_damaged_download(&source);
+                return None;
+            };
+            let donor = PipelineInput::Donor(seed);
             if !usable(&donor.digest()) {
                 return None;
             }
@@ -835,6 +839,35 @@ impl Store {
             }
             Some(PipelineInput::Local { pair, covers_donor })
         })
+    }
+
+    fn is_download(&self, source: &Path) -> bool {
+        source.parent().and_then(Path::parent) == Some(&self.root.join("pipeline-seeds"))
+    }
+
+    /// Reading a downloaded pair marks it as used, like every entry of the store: eviction goes by that time.
+    fn open_seed(&self, source: &Path) -> Option<fs::File> {
+        if !self.is_download(source) { return fs::File::open(source).ok(); }
+        // Windows sets a file's time only through a handle that may write.
+        let file = fs::OpenOptions::new().read(true).write(cfg!(windows)).open(source)
+            .or_else(|_| fs::File::open(source)).ok()?;
+        let _ = file.set_modified(SystemTime::now());
+        Some(file)
+    }
+
+    /// Setup counts a downloaded pair as present by its size, so one whose bytes changed on disk would stay
+    /// refused for ever. Without it the next setup fetches the pair again. Files of an installed package stay,
+    /// and so does a pair that arrived this way: fetching it again would bring the same bytes.
+    fn discard_damaged_download(&self, source: &Path) {
+        let Some(pair) = source.parent().filter(|_| self.is_download(source)) else { return };
+        // Under the lock: another setup may just have replaced the pair.
+        let Ok(_lock) = lock_store(&self.root) else { return };
+        let damaged = fs::read(source).is_ok_and(|data| {
+            data.split_at_checked(32).is_none_or(|(digest, body)| Sha256::digest(body).as_slice() != digest)
+        });
+        if damaged {
+            let _ = fs::remove_dir_all(pair);
+        }
     }
 
     pub(crate) fn accepted_pipeline(&self, input: &PipelineInput) {
@@ -970,7 +1003,7 @@ impl Store {
             return Some(pair);
         }
         let (keys, encoded) = record[8..].split_at(count);
-        if !self.make_room((record.len() + 64) as u64).ok()? {
+        if !self.make_room_for((record.len() + 64) as u64, &[blob, ledger], &[]).ok()? {
             return None;
         }
         let digest = super::publish_locked(blob, &[&encoded[32..]]).ok()?;
@@ -1668,7 +1701,7 @@ mod tests {
         let (current, previous) = ([1; 8], [2; 8]);
         for (dictionary, keyed, unkeyed) in [(Some(current), 0xA0, b"current"), (None, 0xB0, b"without"), (Some(previous), 0xC0, b"another")] {
             for (program, keys) in [(&unkeyed[..], &[][..]), (b"keyed", &[[keyed; 32]][..])] {
-                assert!(writer.publish_segment(&nvidia_cache(program, dictionary), keys)?);
+                assert!(writer.publish_segment(&nvidia_cache(program, dictionary), keys)?.is_some());
             }
         }
         // Loading a file marks it as used now, so later is the most recent use.
@@ -1725,7 +1758,7 @@ mod tests {
         let (archive, newest) = ([3; 8], [4; 8]);
         assert_eq!(general.process_dictionary(None), None, "nothing is stored yet");
         super::super::publish_locked(&queued, &[&nvidia_cache(b"archive", Some(archive))])?;
-        assert!(path.publish_segment(&nvidia_cache(b"scene", Some(newest)), &[[0xD0; 32]])?);
+        assert!(path.publish_segment(&nvidia_cache(b"scene", Some(newest)), &[[0xD0; 32]])?.is_some());
         assert_eq!(general.process_dictionary(None), Some(archive));
         super::super::publish_locked(&queued, &[&nvidia_cache(b"donor", None)])?;
         assert_eq!(path.stored_dictionary(), Some(newest));
@@ -1744,17 +1777,17 @@ mod tests {
         let shared_key = [0xBB; 32];
         let stale_key = [0xCC; 32];
 
-        assert!(writer.publish_segment(b"already-in-prepared", &[prepared_key])?);
-        assert!(writer.publish_segment(b"older-shared", &[shared_key, stale_key])?);
+        assert!(writer.publish_segment(b"already-in-prepared", &[prepared_key])?.is_some());
+        assert!(writer.publish_segment(b"older-shared", &[shared_key, stale_key])?.is_some());
         let old_path = writer.list_segment_paths().into_iter()
             .find(|p| peek_segment(p).is_some_and(|(keys, _)| keys == [shared_key, stale_key]))
             .unwrap();
         let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         fs::OpenOptions::new().write(true).open(&old_path)?
             .set_times(fs::FileTimes::new().set_modified(old_time))?;
-        assert!(writer.publish_segment(b"newer-shared", &[shared_key])?);
+        assert!(writer.publish_segment(b"newer-shared", &[shared_key])?.is_some());
 
-        assert!(writer.publish_segment(b"unkeyed-pipeline", &[])?);
+        assert!(writer.publish_segment(b"unkeyed-pipeline", &[])?.is_some());
 
         let reader = NativeWriter::new(blob, ledger);
         let mut eager = Vec::new();
@@ -1808,8 +1841,8 @@ mod tests {
                 first.publish_segment(b"first", &[[1; 32]])
             });
             barrier.wait();
-            assert!(second.publish_segment(b"second", &[[2; 32]])?);
-            assert!(a.join().unwrap()?);
+            assert!(second.publish_segment(b"second", &[[2; 32]])?.is_some());
+            assert!(a.join().unwrap()?.is_some());
             Ok(())
         })?;
         // An interrupted publication may leave an unfinished staging file.
@@ -1836,17 +1869,17 @@ mod tests {
         let store = Store::for_test(dir.path().to_owned());
         let (blob, ledger) = fixture_paths(&store, b"consolidated segment driver");
         let prior = NativeWriter::new(blob.clone(), ledger.clone());
-        assert!(prior.publish_segment(b"imported-ok", &[[1; 32]])?);
-        assert!(prior.publish_segment(b"imported-rejected", &[[2; 32]])?);
+        assert!(prior.publish_segment(b"imported-ok", &[[1; 32]])?.is_some());
+        assert!(prior.publish_segment(b"imported-rejected", &[[2; 32]])?.is_some());
 
         let active = NativeWriter::new(blob.clone(), ledger.clone());
         active.read_segments(|bytes, _| bytes == b"imported-ok");
-        assert!(active.publish_segment(b"self-published", &[[3; 32]])?);
-        assert!(active.publish_segment(b"unkeyed", &[])?);
+        assert!(active.publish_segment(b"self-published", &[[3; 32]])?.is_some());
+        assert!(active.publish_segment(b"unkeyed", &[])?.is_some());
 
         // Another writer publishes a new segment that `active` has not absorbed.
         let concurrent = NativeWriter::new(blob.clone(), ledger.clone());
-        assert!(concurrent.publish_segment(b"concurrent-unabsorbed", &[[4; 32]])?);
+        assert!(concurrent.publish_segment(b"concurrent-unabsorbed", &[[4; 32]])?.is_some());
 
         assert!(active.has_absorbed_segments());
         let mut keys = Vec::new();
@@ -2357,6 +2390,104 @@ mod tests {
         assert_eq!(keys, [[1; 32], [2; 32]].concat());
     }
 
+    #[test]
+    fn a_damaged_download_is_removed_and_fetched_again() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().join("store"));
+        let (blob, ledger) = fixture_paths(&store, b"driver");
+        let key = blob.file_name().unwrap().to_str().unwrap().split('.').next().unwrap().to_owned();
+        let digest = entry_hasher(&blob).update(b"donor").finalize();
+        let bound = [digest.as_bytes().as_slice(), &[1; 32]].concat();
+        let good = snapshot(&[
+            (ledger.file_name().unwrap().to_str().unwrap(), &bound),
+            (blob.file_name().unwrap().to_str().unwrap(), b"donor"),
+        ]);
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let downloaded = store.root.join("pipeline-seeds").join(&key);
+        let packaged = root.path().join("package");
+        let install = |dir: &Path, data: &[u8]| {
+            fs::create_dir_all(dir).unwrap();
+            for file in downloaded_seed_files(dir, &key) { fs::write(file, data).unwrap(); }
+        };
+        let open = |dir: &Path| store.select_pipeline(&blob, &ledger, || Some(dir.to_owned()), None).map(|input| input.to_vec());
+
+        install(&downloaded, &bad);
+        assert!(has_complete_seed_pair(&downloaded, &key), "its size alone cannot tell");
+        assert_eq!(open(&downloaded), None);
+        assert!(!has_complete_seed_pair(&downloaded, &key));
+        let fetched = publish_downloaded_seed_pair(&downloaded, &key, 2 * good.len() as u64, |stage| {
+            downloaded_seed_files(stage, &key).iter().try_for_each(|file| fs::write(file, &good))
+        });
+        assert!(fetched.unwrap());
+        assert_eq!(open(&downloaded).as_deref(), Some(&b"donor"[..]));
+        assert!(downloaded.is_dir());
+
+        install(&packaged, &bad);
+        assert_eq!(open(&packaged), None);
+        assert!(has_complete_seed_pair(&packaged, &key), "an installed package is not ours to change");
+    }
+
+    #[test]
+    fn a_download_read_today_outlasts_newer_textures() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"driver");
+        let key = blob.file_name().unwrap().to_str().unwrap().split('.').next().unwrap().to_owned();
+        let digest = entry_hasher(&blob).update(b"donor").finalize();
+        let bound = [digest.as_bytes().as_slice(), &[1; 32]].concat();
+        let seed = snapshot(&[
+            (ledger.file_name().unwrap().to_str().unwrap(), &bound),
+            (blob.file_name().unwrap().to_str().unwrap(), b"donor"),
+        ]);
+        let downloads = root.path().join("pipeline-seeds");
+        let pair = downloads.join(&key);
+        fs::create_dir_all(&pair).unwrap();
+        let month_ago = SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        for file in downloaded_seed_files(&pair, &key) {
+            fs::write(&file, &seed).unwrap();
+            fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(month_ago).unwrap();
+        }
+        let texture = store.path("decoded-texture", 1, blake3::hash(b"texture"));
+        fs::write(&texture, b"texture").unwrap();
+        assert!(store.select_pipeline(&blob, &ledger, || Some(pair.clone()), None).is_some());
+        let (used, size, path) = downloaded_seed_directories(&downloads).next().unwrap();
+        let newer = used + std::time::Duration::from_secs(1);
+        super::super::trim_to_budget(vec![(used, size, path), (newer, 2 * size, texture.clone())], 3 * size, 2 * size, 0, false);
+        assert!(!texture.exists());
+        assert!(has_complete_seed_pair(&pair, &key));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn new_programs_replace_textures_in_a_full_store() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"driver");
+        let writer = NativeWriter::new(blob.clone(), ledger.clone());
+        assert!(writer.publish_blob(&[1; 2048]).unwrap());
+        assert!(writer.publish_keys(&[5; 32]).unwrap());
+        let texture = store.path("decoded-texture", 1, blake3::hash(b"texture"));
+        assert!(super::super::write_entry(&texture, &[2; 4096]).unwrap());
+        // The texture is the newest entry and the store has room for 100 bytes more.
+        let budget = 100 + [&blob, &ledger, &texture].into_iter().map(|path| fs::metadata(path).unwrap().len()).sum::<u64>();
+        let root = root.path().to_owned();
+        super::super::TEST_AVAILABLE_SPACE.with(|free| {
+            *free.borrow_mut() = Some(Box::new(move |_| {
+                let used: u64 = fs::read_dir(&root).unwrap().flatten()
+                    .filter(|entry| entry.path().extension().is_some_and(|e| e == "entry"))
+                    .map(|entry| entry.metadata().unwrap().len()).sum();
+                budget * super::super::DISK_CACHE_HEADROOM_DIVISOR - used
+            }));
+        });
+        let segment = writer.publish_segment(&[3; 1024], &[[6; 32]]).unwrap();
+        super::super::TEST_AVAILABLE_SPACE.with(|free| *free.borrow_mut() = None);
+        assert!(segment.is_some(), "a new program must be saved");
+        assert!(!texture.exists());
+        assert!(read_pair(&blob, &ledger).is_some(), "its archive stays");
+        assert_eq!(segment_paths(&blob).len(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn complete_seed_pair_requires_both_valid_snapshots() {
@@ -2636,7 +2767,7 @@ mod tests {
         let legacy_data = b"legacy-segment-bytes";
         let legacy_id = blake3::Hasher::new().update(&legacy_header).update(&legacy_key).update(legacy_data).finalize();
         let legacy_path = blob.with_file_name(format!("{}{legacy_id}.entry", writer.segment_prefix()));
-        super::super::publish_entry(&legacy_path, &[&legacy_header, &legacy_key, legacy_data], false).unwrap();
+        super::super::publish_entry(&legacy_path, &[&legacy_header, &legacy_key, legacy_data], &[]).unwrap();
 
         // Opposite implicit-cache mode v2 segment.
         let opposite_tag = if current_segment_header_tag() == SEGMENT_HEADER_V2_IMPLICIT_OFF {
@@ -2648,10 +2779,10 @@ mod tests {
         let opposite_data = b"opposite-mode-bytes";
         let opposite_id = blake3::Hasher::new().update(&opposite_header).update(&opposite_key).update(opposite_data).finalize();
         let opposite_path = blob.with_file_name(format!("{}{opposite_id}.entry", writer.segment_prefix()));
-        super::super::publish_entry(&opposite_path, &[&opposite_header, &opposite_key, opposite_data], false).unwrap();
+        super::super::publish_entry(&opposite_path, &[&opposite_header, &opposite_key, opposite_data], &[]).unwrap();
 
         // Current mode v2 segment.
-        assert!(writer.publish_segment(b"current-mode-bytes", &[current_key]).unwrap());
+        assert!(writer.publish_segment(b"current-mode-bytes", &[current_key]).unwrap().is_some());
 
         let indexed = writer.index_segments(false, None, |_, _| {
             panic!("keyed segments must not be eagerly imported when prepared is seeded")

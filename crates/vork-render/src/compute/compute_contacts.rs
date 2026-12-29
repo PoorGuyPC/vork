@@ -1395,7 +1395,7 @@ impl DispatchBindings {
             columns,
             fixed,
             entries: Vec::new(),
-            limit: storage_budget(r, prepared.uniform_layout) as usize,
+            limit: storage_budget(r, prepared.physical.uniform) as usize,
         }))
     }
     pub(super) fn retain_tile(&mut self, entries: &[wgpu::BindGroupEntry<'_>]) {
@@ -1492,8 +1492,8 @@ impl DispatchBindings {
             pages: Vec::new(),
             error_binding: program.input_binding + 1,
             float_pages: BTreeSet::new(),
-            uniform: program.uniform_layout,
-            contiguous: program.contiguous,
+            uniform: program.physical.uniform,
+            contiguous: program.physical.contiguous,
         };
         // Integration reads animated pin targets through the
         // predecessor provider even when a different column triggers growth.
@@ -1558,47 +1558,50 @@ impl DispatchBindings {
                 }
             }
         }
-        let linked = physical.link_wgsl(&program.portable_wgsl, &records[..program.binding_records]);
-        let pipeline = if program.artifact.wgsl == linked {
-            dispatch.pipeline.clone()
-        } else if dispatch.queries {
-            #[cfg(test)]
-            GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
-            let trace = compute.trace.as_ref().unwrap();
-            let header = program.native_template.replacen(
-                vork_slang::COMPUTE_PAGE_INTERFACE,
-                &physical.slang(!trace.metal),
-                1,
-            );
-            trace.pipeline(
-                &compute.device,
-                &compute.compiler,
-                &compute.checkpoint_store,
-                program,
-                &header,
-                &types,
-                None, // Rebinding physical pages preserves the installed simulation lineage.
-            )?
-        } else {
-            #[cfg(test)]
-            GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
-            let mut shader = linked;
-            program.add_input_binding(&mut shader)?;
-            dispatch_pipeline(
-                &compute.device,
-                &compute.compiler,
-                &shader,
-                &dispatch.name,
-                &types,
-                "vork_entry",
-            )
+        let linked = physical.needs_link(program, &records)
+            .then(|| physical.link_wgsl(&program.portable_wgsl, &records[..program.binding_records]))
+            .filter(|source| *source != program.artifact.wgsl);
+        let pipeline = match linked {
+            None => dispatch.pipeline.clone(),
+            Some(_) if dispatch.queries => {
+                #[cfg(test)]
+                GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
+                let trace = compute.trace.as_ref().unwrap();
+                let header = program.native_template.replacen(
+                    vork_slang::COMPUTE_PAGE_INTERFACE,
+                    &physical.slang(!trace.metal),
+                    1,
+                );
+                trace.pipeline(
+                    &compute.device,
+                    &compute.compiler,
+                    &compute.checkpoint_store,
+                    program,
+                    &header,
+                    &types,
+                    None, // Rebinding physical pages preserves the installed simulation lineage.
+                )?
+            }
+            Some(mut shader) => {
+                #[cfg(test)]
+                GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
+                program.add_input_binding(&mut shader)?;
+                dispatch_pipeline(
+                    &compute.device,
+                    &compute.compiler,
+                    &shader,
+                    &dispatch.name,
+                    &types,
+                    "vork_entry",
+                )
+            }
         };
         let bytes = bytemuck::cast_slice(&records);
         let layout = upload(
             &compute.device,
             "resized contact binding layout",
             bytes,
-            if program.uniform_layout {
+            if program.physical.uniform {
                 wgpu::BufferUsages::UNIFORM
             } else {
                 wgpu::BufferUsages::STORAGE

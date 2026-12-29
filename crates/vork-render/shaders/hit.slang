@@ -158,9 +158,9 @@ public HitSurface triangle_point<let need_shadow_offset:bool=true, let load_attr
     return h;
 }
 // The surface of an already loaded triangle `t` (primitive `primitive`) at `barycentrics`.
-public HitSurface triangle_surface<V:IVariant, P:IProgram,let decode_table:bool=true>(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe, float3 filter=float3(0.)) {
+public HitSurface triangle_surface<V:IVariant, P:IProgram,let decode_table:bool=true>(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe, float3 filter=float3(0.), uint opacity_use=MATERIAL_AT_POINT) {
     var h=triangle_point(t,primitive,barycentrics,direction,pixel,P.gradient_material(t.object));
-    h.k.material_filter=filter;
+    h.k.material_filter=filter;h.k.opacity_use=opacity_use;
     h.s=surface_at<V,P,decode_table>(h.v,h.entering,-direction,h.k,lobe);
     if (!h.entering) {h.face=-h.face;}
     return h;

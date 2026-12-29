@@ -174,9 +174,11 @@ Malformed envelopes and data Metal cannot open are
 a validation error, never device loss. Apple's shared shader cache evicts large
 pipelines, so it is not a dependable warm path. Regression:
 `metal::device::binary_archive_tests`. Remove when upstream persists Metal
-pipelines through `PipelineCache`. `metal::release_archive_files_for_exit` removes
-live caches' backing files for a process exit that skips destructors (vork's
-one-shot `_exit`) and stops new ones; regression `exit_release_removes_backing_files_and_stops_new_ones`
+pipelines through `PipelineCache`. An archive's file is deleted as soon as Metal has
+opened or written it; both sides keep a mapping (`memmap2`). A process killed during that
+hand-over leaves its file in `VORK_METAL_ARCHIVE_DIR`, which vork's supervisor cleans up. `metal::finish_archive_files_for_exit` waits for a file being handed over
+before an exit that skips destructors (vork's one-shot `_exit`) and stops new ones;
+regression `open_archives_keep_no_file_and_exit_stops_new_ones`
 and vork-cli `tests/metal_archive.rs`. `metal::Device::archive_additions` counts the archive misses a device
 recorded, so the renderer serializes its archive only when it gained a pipeline. Creating a
 pipeline never waits for a serialization, which holds the archive's lock for 0.02 to 0.1 s per

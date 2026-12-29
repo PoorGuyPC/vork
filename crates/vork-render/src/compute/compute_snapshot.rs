@@ -550,7 +550,7 @@ impl Compute {
         let mut segments = Vec::new();
         for range in &self.frame_ranges {
             segments.push((&self.pages[range.page], range.offset, range.bytes));
-            if let Some(before) = &range.before_pose {
+            if let Some(before) = &range.before {
                 segments.push((before, 0, range.bytes));
             }
         }

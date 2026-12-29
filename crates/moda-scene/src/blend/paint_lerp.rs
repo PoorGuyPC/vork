@@ -198,6 +198,7 @@ pub fn lerp_paint(a: &Paint, b: &Paint, t: f64) -> Paint {
 
 fn lerp_radial(x: &RadialGradientPaint, y: &RadialGradientPaint, t: f64) -> RadialGradientPaint {
     RadialGradientPaint {
+        ellipse: if t < 0.5 { x.ellipse } else { y.ellipse },
         center: lerp_point(x.center, y.center, t),
         radius_x: lerp(x.radius_x, y.radius_x, t),
         radius_y: lerp(x.radius_y, y.radius_y, t),

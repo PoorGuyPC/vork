@@ -34,6 +34,57 @@ pub(crate) struct Registry {
     pub(crate) photon_bounds: OnceLock<crate::photon_bounds::Pipelines>,
 }
 
+impl Registry {
+    /// Release the pipelines that no pipeline set holds any more. A slot that is being compiled is held by
+    /// its worker.
+    pub(crate) fn release_unheld(&self) {
+        // Collected first, so that the driver destroys them without the locks.
+        let compute: Vec<_> = self.compute_by_content.lock().unwrap()
+            .extract_if(|_, slot| std::sync::Arc::strong_count(slot) == 1).collect();
+        let geometry: Vec<_> = self.geometry_by_content.lock().unwrap()
+            .extract_if(|_, slot| std::sync::Arc::strong_count(slot) == 1).collect();
+        drop((compute, geometry));
+    }
+}
+
+/// Values shared by their identity, the last used one at the end.
+pub(crate) struct Recent<T>(Vec<(blake3::Hash, std::sync::Arc<T>)>);
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Recent<T> {
+    /// The value of this identity, `new` if there is none yet, and the values that leave for it: all that
+    /// nobody else holds, except the last `kept` of them.
+    pub(crate) fn share(&mut self, key: blake3::Hash, new: std::sync::Arc<T>, kept: usize)
+        -> (std::sync::Arc<T>, Vec<std::sync::Arc<T>>) {
+        let value = match self.0.iter().position(|(known, _)| *known == key) {
+            Some(at) => self.0.remove(at).1,
+            None => new,
+        };
+        let unheld = |value: &std::sync::Arc<T>| std::sync::Arc::strong_count(value) == 1;
+        let mut leaving = self.0.iter().filter(|(_, value)| unheld(value)).count().saturating_sub(kept);
+        let mut left = Vec::new();
+        self.0.retain(|(_, value)| {
+            let leaves = leaving > 0 && unheld(value);
+            if leaves {
+                leaving -= 1;
+                left.push(value.clone());
+            }
+            !leaves
+        });
+        self.0.push((key, value.clone()));
+        (value, left)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// Prewarm only a registry this scene can use. Media, denoising and ray
 /// refraction own scene-specific layouts even without a material program.
 /// The final registry is selected after material and medium installation.
@@ -174,7 +225,30 @@ pub(crate) struct CompilerState {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Default)]
 struct DeferredSegments {
+    /// Setup still needs unpublished handles for consolidation. A session
+    /// can retire them with the saved handles, without trying to reopen them.
+    unpublished: std::collections::HashSet<[u8; 32]>,
     by_recipe: std::collections::HashMap<[u8; 32], Vec<Arc<DeferredSegment>>>,
+    /// Segments that are on disk and open in the driver cache, with their recipes.
+    open: Vec<(usize, PathBuf, Vec<[u8; 32]>)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl DeferredSegments {
+    /// Defer saved segments and return all recipes eligible for driver eviction.
+    fn close(&mut self) -> std::collections::HashSet<[u8; 32]> {
+        let mut closed = std::mem::take(&mut self.unpublished);
+        for (rank, path, recipes) in self.open.drain(..) {
+            let segment = Arc::new(DeferredSegment { rank, path, loaded: OnceLock::new() });
+            for recipe in recipes {
+                let segments = self.by_recipe.entry(recipe).or_default();
+                segments.retain(|other| other.path != segment.path);
+                segments.push(segment.clone());
+                closed.insert(recipe);
+            }
+        }
+        closed
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -194,6 +268,9 @@ struct CacheState {
     has_deferred_segments: std::sync::atomic::AtomicBool,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     deferred_segments: Mutex<DeferredSegments>,
+    /// Read from the import of a segment until its pipeline is created.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    segments_in_use: std::sync::RwLock<()>,
     known: Mutex<Known>,
     persistence: std::sync::Arc<Persistence>,
     report: CacheReport,
@@ -476,7 +553,7 @@ impl NativeCache {
                     hal.enable_pipeline_cache_segments(cache, std::iter::empty());
                     for path in paths {
                         if writer.load_segment(&path, |data, recipes| unsafe {
-                            hal.import_pipeline_cache_segment(cache, data, recipes, 1)
+                            hal.import_pipeline_cache_segment(cache, data, recipes, wgpu::hal::vulkan::PipelineCacheImport::Initial(1))
                         }).is_some() {
                             imported = true;
                             break;
@@ -523,7 +600,7 @@ impl NativeCache {
                     let indexed = writer.index_segments(prepared_empty, writer.process_dictionary(self.dictionary), |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
                         rank += 1;
-                        if unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, rank) } {
+                        if unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, wgpu::hal::vulkan::PipelineCacheImport::Initial(rank)) } {
                             bytes += data.len();
                             known.keys.extend(recipes);
                             true
@@ -591,6 +668,11 @@ struct Saved {
     #[cfg(target_os = "macos")]
     first_archive_error: Option<String>,
 }
+
+/// The process-wide budget and the HAL's own limit charge the same service.
+#[cfg(target_os = "macos")]
+const _: () = assert!(wgpu::hal::metal::SERVICE_BYTES_PER_SOURCE_BYTE
+    == vork_limits::compiler::METAL_COMPILER_BYTES_PER_SOURCE_BYTE);
 
 #[cfg(target_os = "macos")]
 struct SavedArchive {
@@ -836,6 +918,8 @@ impl CacheState {
             has_deferred_segments: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             deferred_segments: Mutex::default(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            segments_in_use: Default::default(),
             cache: cache.cloned(), known: Mutex::new(known), persistence, report, _store: None,
         }
     }
@@ -982,15 +1066,36 @@ impl Compiler {
                 cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
                     writer.load_segment(&segment.path, |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
-                        let loaded = unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, segment.rank) };
+                        let loaded = unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, wgpu::hal::vulkan::PipelineCacheImport::Deferred(segment.rank)) };
                         if loaded {
                             state.known.lock().unwrap().keys.extend(recipes);
+                            state.deferred_segments.lock().unwrap().open.push((segment.rank, segment.path.clone(), recipes.to_vec()));
                         }
                         loaded
                     });
                 });
             }
         });
+    }
+
+    /// Close the driver's copies of all programs that are on disk. One that is created again is read from
+    /// there. While a pipeline is being created this does nothing; the next call closes them.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn close_saved_segments(&self) {
+        let state = self.cache.get();
+        if !state.segmented { return; }
+        let Ok(_unused) = state.segments_in_use.try_write() else { return; };
+        let closed = {
+            let mut deferred = state.deferred_segments.lock().unwrap();
+            let closed = deferred.close();
+            state.has_deferred_segments.store(!deferred.by_recipe.is_empty(), std::sync::atomic::Ordering::Release);
+            closed
+        };
+        if closed.is_empty() { return; }
+        if let (Some(cache), Some(hal)) = (state.cache.as_ref(), unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) {
+            cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache|
+                hal.release_pipeline_cache_segments(cache, |recipe| closed.contains(recipe)));
+        }
     }
 
     /// Record each raw Vulkan creation in this compiler's save generation.
@@ -1001,6 +1106,8 @@ impl Compiler {
         create: impl FnOnce(Option<&wgpu::PipelineCache>) -> Result<T>,
     ) -> Result<T> {
         let _permit = self.permit(false);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _segments = self.cache.get().segments_in_use.read().unwrap();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.ensure_segment_loaded(recipe);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1115,42 +1222,53 @@ impl Compiler {
         else { unreachable!("segmented cache without a writer"); };
         let Some(writer) = writer.upgrade() else { return Ok(true); };
         let created = self.created();
+        let unpublished = |segments: &[wgpu::hal::vulkan::PipelineCacheSegment]| {
+            self.cache.get().deferred_segments.lock().unwrap().unpublished.extend(
+                segments.iter().flat_map(|s| s.recipes.iter().copied()));
+        };
         let publish = |saved: &mut Saved| -> Result<bool> {
             while let Some(segment) = saved.segments.last() {
                 let written = self.publish("pipeline-segment", segment.data.len(), ||
-                    writer.publish_segment(&segment.data, &segment.recipes))?;
-                saved.segments.pop();
+                {
+                    let path = writer.publish_segment(&segment.data, &segment.recipes)?;
+                    let written = path.is_some();
+                    if let Some(path) = path && !segment.recipes.is_empty() {
+                        self.cache.get().deferred_segments.lock().unwrap().open.push((0, path, segment.recipes.clone()));
+                    }
+                    Ok(written)
+                })?;
                 if !written {
+                    unpublished(&saved.segments);
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| diagnostic!(
-                        "WARNING: Pipeline cache store budget refused a Vulkan cache segment. New entries remain available in this process."
+                        "WARNING: Pipeline cache store budget refused a Vulkan cache segment. Unsaved programs may need to compile again."
                     ));
                     saved.segments.clear();
                     return Ok(false);
                 }
+                saved.segments.pop();
             }
             Ok(true)
         };
-        // Retain one serialized batch for an I/O retry. Even if the retry
-        // fails, merge newly completed work and release its driver handles.
+        // Keep only one serialized batch for retry. Always drain later
+        // completions into the live cache for the next setup checkpoint.
         let retry = publish(saved);
-        let capture = matches!(retry, Ok(true));
         let segment = cache.with_hal_cache::<Vulkan, _>(|cache| {
             if !hal.pipeline_cache_segment_pending(cache) {
                 return Ok(Vec::new());
             }
-            let step = capture.then(|| crate::timing::begin_cache_save(&self.device, "serialize", "pipeline-segment"));
+            let step = crate::timing::begin_cache_save(&self.device, "serialize", "pipeline-segment");
             // The HAL device and cache both belong to this compiler.
-            let segment = unsafe { hal.take_pipeline_cache_segment(cache, capture) };
-            if let Some(step) = step {
-                step.finish(segment.as_ref().map_or(0, |items| items.iter().map(|s| s.data.len()).sum()), segment.is_ok());
-            }
+            let segment = unsafe { hal.take_pipeline_cache_segment(cache) };
+            step.finish(segment.as_ref().map_or(0, |items| items.iter().map(|s| s.data.len()).sum()), segment.is_ok());
             segment
         }).transpose()?;
-        if !retry? {
-            return Ok(false);
+        let segment = segment.unwrap_or_default();
+        if !matches!(retry, Ok(true)) {
+            unpublished(&segment);
+            return retry;
         }
-        saved.segments = segment.unwrap_or_default();
+        saved.segments = segment;
         let written = publish(saved)?;
         if written {
             saved.created = created;
@@ -1330,7 +1448,7 @@ impl Compiler {
         let hal = unsafe { self.device.as_hal::<Vulkan>() }.context("merging caches needs Vulkan")?;
         // SAFETY: the name binds the archive to this driver and device, and its checksum matched.
         let imported = cache.with_hal_cache::<Vulkan, _>(|cache| unsafe {
-            hal.import_pipeline_cache_segment(cache, &data, &recipes, 0)
+            hal.import_pipeline_cache_segment(cache, &data, &recipes, wgpu::hal::vulkan::PipelineCacheImport::Initial(0))
         });
         anyhow::ensure!(imported == Some(true), "the driver refused {}", path.display());
         state.known.lock().unwrap().keys.extend(recipes);
@@ -1462,16 +1580,24 @@ impl Compiler {
     }
     /// Block until every background variant has finished; a failed worker is an error.
     pub(crate) fn settle(&self) -> Result<()> {
+        match &self.finish_background()?.failure {
+            Some(failure) => Err(anyhow::anyhow!("pipeline variant: {failure}")),
+            None => Ok(()),
+        }
+    }
+    /// Wait like `settle`, then drop a failure: the scene that asked for the variant was told, and drew without it.
+    pub(crate) fn forget_background_failure(&self) -> Result<()> {
+        self.finish_background()?.failure = None;
+        Ok(())
+    }
+    fn finish_background(&self) -> Result<std::sync::MutexGuard<'_, Pending>> {
         let (pending, done) = &*self.pending;
         let mut pending = pending.lock().unwrap();
         while pending.active() {
             self.loss.check()?;
             pending = done.wait_timeout(pending, std::time::Duration::from_millis(100)).unwrap().0;
         }
-        match &pending.failure {
-            Some(failure) => Err(anyhow::anyhow!("pipeline variant: {failure}")),
-            None => Ok(()),
-        }
+        Ok(pending)
     }
     /// Wait until `still_pending()` is false (or no workers remain) without
     /// waiting on unrelated background workers once the caller's condition clears.
@@ -1720,6 +1846,8 @@ impl Compiler {
             return Ok(result);
         }
 
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _segments = self.cache.get().segments_in_use.read().unwrap();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.ensure_segment_loaded(recipe);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -2531,6 +2659,55 @@ mod known_persistence_tests {
         Ok(())
     }
 
+    /// The water example has 44 programs of its own. Of saved programs without a key a
+    /// process reads only the 16 newest, and it compiled the others every time (#7110).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
+    fn a_scenes_own_programs_are_all_found_again() -> Result<()> {
+        // NVIDIA's own disk cache would hide what ours misses.
+        if std::env::var_os("__GL_SHADER_DISK_CACHE").as_deref() != Some(std::ffi::OsStr::new("0")) {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap(), "--ignored", "--nocapture"])
+                .env("__GL_SHADER_DISK_CACHE", "0")
+                .status()?;
+            anyhow::ensure!(status.success(), "isolated Vulkan persistence test failed with {status}");
+            return Ok(());
+        }
+        type Vulkan = wgpu::hal::api::Vulkan;
+        const PROGRAMS: u32 = 40;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        for process in 0..2 {
+            let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::PIPELINE_CACHE,
+                ..Default::default()
+            }))?;
+            let compiler = Compiler::general(&device, &store, &adapter.get_info(), Mode::Native);
+            // A background save would take a compiled program away before the check below.
+            compiler.save_batch_at_finish();
+            let mut compiled = Vec::new();
+            for program in 0..PROGRAMS {
+                let source = format!("@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+                    @compute @workgroup_size(1) fn main() {{ out[0] = out[1] * {}u + {program}u; }}", 2 * program + 3);
+                crate::compute::dispatch_pipeline(&device, &compiler, &source, "scene program", &[(0, Some(false))], "main");
+                let hal = unsafe { device.as_hal::<Vulkan>() }.unwrap();
+                if compiler.cache().unwrap().with_hal_cache::<Vulkan, _>(|cache| hal.pipeline_cache_segment_pending(cache)).unwrap() {
+                    compiled.push(program);
+                }
+                // One file each, as in a scene that takes its time to compile them.
+                compiler.save()?;
+            }
+            disk_cache::wait_persistence()?;
+            if process == 1 { assert!(compiled.is_empty(), "programs compiled again: {compiled:?}"); }
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
@@ -2668,8 +2845,18 @@ mod known_persistence_tests {
             if staging.is_dir() { std::fs::remove_dir(&staging)?; }
             std::fs::write(&staging, b"blocked")?;
             compiler.checkpoint_setup_cache()?;
-            std::fs::remove_file(staging)?;
             assert_eq!(compiler.saved().0, before + 1);
+            let later_recipe = blake3::hash(b"second failed standalone checkpoint");
+            let later_tag = racing_tag.wrapping_add(20);
+            if use_path_pipeline {
+                compiler.path_pipeline(Some(later_recipe), |cache| Ok(compile_raw(&device, cache, later_tag)))?;
+            } else {
+                compiler.record_creation(Some(later_recipe), || Ok(compile_raw(&device, compiler.cache(), later_tag)))?;
+            }
+            assert!(pending(&device, &compiler));
+            compiler.checkpoint_setup_cache()?;
+            std::fs::remove_file(staging)?;
+            assert_eq!(compiler.saved().0, before + 2);
             assert!(!pending(&device, &compiler));
             compiler.verify_saved(&compiler.cache_report().path)?;
 
@@ -2678,13 +2865,73 @@ mod known_persistence_tests {
 
             let (reopened_device, _queue) = open_device()?;
             let reopened = open_compiler(&reopened_device);
-            for (recipe, tag) in [(first_recipe, first_tag), (racing_recipe, racing_tag)] {
+            for (recipe, tag) in [(first_recipe, first_tag), (racing_recipe, racing_tag), (later_recipe, later_tag)] {
                 assert!(reopened.is_known(&recipe), "final checkpoint must persist every recipe");
                 let _ = compile_raw(&reopened_device, reopened.cache(), tag);
                 assert!(!pending(&reopened_device, &reopened),
                     "every persisted recipe must reconstruct from the final checkpoint bytes");
             }
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan device that persists pipeline cache entries"]
+    fn a_saved_program_leaves_the_driver_cache_and_is_found_again() -> Result<()> {
+        type Vulkan = wgpu::hal::api::Vulkan;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }))?;
+        let root = tempfile::tempdir()?;
+        let store = disk_cache::Store::for_test(root.path().to_owned());
+        let compiler = Compiler::general(&device, &store, &adapter.get_info(), Mode::Native);
+        compiler.save_batch_at_finish();
+        let compile = |size: u32| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(format!("@compute @workgroup_size({size}) fn main() {{}}").into()),
+            });
+            compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
+                label: None, layout: None, module: &module, entry_point: Some("main"),
+                compilation_options: Default::default(), cache: compiler.cache(),
+            }, false, Some(blake3::hash(&size.to_le_bytes())));
+            let hal = unsafe { device.as_hal::<Vulkan>() }.unwrap();
+            compiler.cache().unwrap().with_hal_cache::<Vulkan, _>(|cache| hal.pipeline_cache_segment_pending(cache)).unwrap()
+        };
+        let state = compiler.cache.get();
+        let exported_size = || compiler.cache().unwrap().get_data().unwrap().len();
+        let empty_size = exported_size();
+        let open = || state.deferred_segments.lock().unwrap().open.len();
+        for size in 1..=4 { assert!(compile(size), "a new program is compiled"); }
+        compiler.save()?;
+        assert_eq!(open(), 4);
+        {
+            let _creating = state.segments_in_use.read().unwrap();
+            compiler.close_saved_segments();
+            assert_eq!(open(), 4, "a pipeline in creation keeps its segment");
+        }
+        for _ in 0..2 {
+            compiler.close_saved_segments();
+            assert_eq!(open(), 0);
+            assert!(!compile(3), "a saved program is read from disk");
+            assert_eq!(open(), 1, "and only that one");
+        }
+        // Vulkan may satisfy a creation from its own internal caches even
+        // after every application handle and file is gone. Check what our
+        // cache actually retains, including any copy merged into the raw one.
+        let path = state.deferred_segments.lock().unwrap().open[0].1.clone();
+        assert!(exported_size() > empty_size, "the reopened program is exportable");
+        compiler.close_saved_segments();
+        assert_eq!(exported_size(), empty_size, "no driver archive copy remains");
+        std::fs::remove_file(path)?;
+        let _ = compile(3);
+        assert_eq!(open(), 0, "a removed file cannot be reopened");
         Ok(())
     }
 
@@ -2706,17 +2953,17 @@ mod known_persistence_tests {
         let compiler = Compiler::general(&device, &store, &adapter.get_info(), Mode::Native);
         compiler.save_batch_at_finish();
         assert!(compiler.cache.get().segmented);
-        let compile_and_dispatch = |size| -> Result<()> {
+        let compile_and_dispatch = |size: u32| -> Result<()> {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(format!(
                     "@compute @workgroup_size({size}) fn main() {{}}"
                 ).into()),
             });
-            let pipeline = compiler.compute_cached(&wgpu::ComputePipelineDescriptor {
+            let pipeline = compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
                 label: None, layout: None, module: &module, entry_point: Some("main"),
-                compilation_options: Default::default(), cache: None,
-            });
+                compilation_options: Default::default(), cache: compiler.cache(),
+            }, false, Some(blake3::hash(&size.to_le_bytes())));
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -2735,19 +2982,34 @@ mod known_persistence_tests {
 
         compile_and_dispatch(1)?;
         compiler.checkpoint_setup_cache()?;
+        // Close the checkpoint's published handle before measuring refusals.
+        // Otherwise the first eviction also removes the prepared program.
+        compiler.close_saved_segments();
         let path = &compiler.cache_report().path;
         let prepared = std::fs::read(path)?;
+        let exported = || compiler.cache().unwrap().get_data().unwrap().len();
         disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = Some(Box::new(|_| 0)));
         let result = (|| -> Result<()> {
-            for size in 2..=33 {
+            // Other tests can warm the driver's private cache, even on
+            // a fresh device. Count only actual captures against the quota.
+            let mut refused = 0;
+            for size in 2..=128 {
                 compile_and_dispatch(size)?;
-                assert!(pending(), "workgroup size {size} must miss");
+                if !pending() { continue; }
+                // Earlier hits may extend the prepared archive. A pending
+                // capture is still separate until save drains the queue.
+                let baseline = exported();
                 let mut saved = compiler.cache.get().persistence.saved.lock().unwrap();
                 let saved = saved.as_mut().unwrap();
                 assert!(!compiler.save_segments(saved)?, "publication must hit the quota");
                 assert!(saved.segments.is_empty());
-                assert!(!pending(), "save must release completed Vulkan cache handles");
+                assert!(!pending(), "save must drain completed work");
+                compiler.close_saved_segments();
+                assert_eq!(exported(), baseline, "a refused keyed program must leave the driver cache");
+                refused += 1;
+                if refused == 32 { break; }
             }
+            assert_eq!(refused, 32, "requires a cold driver cache to exercise 32 publication refusals");
             Ok(())
         })();
         disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = None);
@@ -5308,6 +5570,49 @@ pub(crate) fn ray_globals<'a>(s: &'a InstalledScene, uniform: &'a wgpu::Buffer, 
 }
 
 #[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn edits_release_what_no_scene_uses_except_the_last_versions() {
+        let mut recent = Recent::default();
+        let key = |version: usize| blake3::hash(&version.to_le_bytes());
+        // An installed scene keeps version 0 through every edit of another one.
+        let (installed, left) = recent.share(key(0), Arc::new(0), 2);
+        assert!(left.is_empty());
+        let mut current = recent.share(key(1), Arc::new(1), 2).0;
+        for version in 2..100 {
+            drop(current);
+            current = recent.share(key(version), Arc::new(version), 2).0;
+        }
+        // Versions 0 and 99 are in use, 97 and 98 are the last two that are not.
+        assert_eq!(recent.len(), 4);
+        // Going back finds the same value, and it is the newest again.
+        drop(current);
+        let current = recent.share(key(98), Arc::new(1000), 2).0;
+        assert_eq!(*current, 98);
+        drop(current);
+        let (_, left) = recent.share(key(100), Arc::new(100), 2);
+        assert_eq!(left.iter().map(|version| **version).collect::<Vec<_>>(), [97]);
+        assert_eq!(*recent.share(key(98), Arc::new(1000), 2).0, 98);
+        assert_eq!(*recent.share(key(0), Arc::new(1000), 2).0, 0);
+        assert_eq!(*installed, 0);
+    }
+
+    #[test]
+    fn only_pipelines_of_no_set_are_released() {
+        let registry = Registry::default();
+        let slot = |name: &[u8]| registry.compute_by_content.lock().unwrap().entry(blake3::hash(name)).or_default().clone();
+        let held = slot(b"held");
+        drop(slot(b"unheld"));
+        registry.release_unheld();
+        assert_eq!(registry.compute_by_content.lock().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(&held, &slot(b"held")));
+    }
+}
+
+#[cfg(test)]
 mod variant_worker_tests {
     use super::*;
 
@@ -5444,7 +5749,7 @@ pub(crate) fn warm_common_stages(r: &Renderer) -> Result<()> {
     materials::mip_resources(r);
     materials::warm_high_precision_mips(r);
     crate::instance_poses::pipeline(r);
-    if crate::gpu_bc7::supported(r, 4, 4, 64) {
+    if crate::gpu_bc7::largest(r) > 0 {
         crate::gpu_bc7::Context::new(r)?;
     }
     environment::Environment::pipeline(r);
@@ -5787,7 +6092,7 @@ mod registry_identity_tests {
             "ray-traced diffuse indirect");
         registry.install_hit(&r, recipe, &VariantCompile::Setup)?;
         r.compiler.settle()?;
-        assert!(r.program_pipelines.lock().unwrap().is_empty(),"checks do not retain executable registries");
+        assert_eq!(r.program_pipelines.lock().unwrap().len(),0,"checks do not retain executable registries");
         assert!(identity_store_entries(&root).is_empty(),"check captured native inputs or compiled an artifact");
         r.errors.check()?;
         drop(r);

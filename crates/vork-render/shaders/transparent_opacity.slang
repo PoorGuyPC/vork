@@ -43,5 +43,5 @@ float transparent_sample_opacity(Varying v, uint primitive, uint2 size, out bool
     let barycentrics=triangle_barycentrics(origin,direction,st.p0,st.p1,st.p2);
     let point=triangle_point(st.t,primitive,barycentrics,direction,float2(2.)/float2(size));
     let k=point.k;
-    return material_opacity<Unspecialized>(point.v,material_uv(point.v,k.uv_dx,k.uv_dy,k.uv1_dx,k.uv1_dy));
+    return sample_opacity(point.v,material_uv(point.v,k.uv_dx,k.uv_dy,k.uv1_dx,k.uv1_dy));
 }

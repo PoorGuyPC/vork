@@ -254,6 +254,14 @@ mod tests {
     }
 
     #[test]
+    fn optional_storage_follows_the_largest_local_heap() {
+        // A Tesla T4 under Windows: graphics memory, system memory and a small host-visible window.
+        let heaps = [(true, 15 << 30, 3 << 30), (false, 32 << 30, 30 << 30), (true, 214 << 20, 200 << 20)];
+        assert_eq!(super::largest_local_free(heaps), Some(3 << 30));
+        assert_eq!(super::largest_local_free([(false, 32 << 30, 30 << 30)]), None);
+    }
+
+    #[test]
     fn unrelated_heaps_never_supply_an_admission_budget() {
         assert_eq!(common_headroom::<u64>([]), None);
         assert_eq!(common_headroom::<u64>([4096]), Some(4096));
@@ -404,6 +412,40 @@ fn local_headroom<T>(heaps: impl IntoIterator<Item = (bool, T)>) -> Option<T> {
 
 pub(crate) fn gpu_headroom(device: &wgpu::Device) -> Option<u64> {
     gpu_usage_headroom(device).map(|(_, free)| free)
+}
+
+/// Free bytes that optional storage may count on. Large device buffers live in
+/// the largest local heap, so a small host-visible one beside it does not make
+/// the answer unknown. Unified memory is also shared with other programs.
+pub(crate) fn optional_headroom(device: &wgpu::Device) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+        use ash::{ext, vk};
+        if !hal.enabled_device_extensions().contains(&ext::memory_budget::NAME) { return None; }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            hal.shared_instance().raw_instance().get_physical_device_memory_properties2(
+                hal.raw_physical_device(), &mut properties);
+        }
+        let heaps = properties.memory_properties;
+        let free = largest_local_free(heaps.memory_heaps_as_slice().iter().enumerate().map(|(i, heap)| (
+            heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), heap.size,
+            budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
+        )))?;
+        if wgpu::hal::worker_memory::limit().is_none() { return Some(free); }
+        return Some(free.min(gpu_headroom(device)?));
+    }
+    let free = gpu_headroom(device)?;
+    #[cfg(target_os = "macos")]
+    let free = free.min(vork_slang::host_memory::Monitor::new()?.sample()?.available);
+    Some(free)
+}
+
+/// Free bytes of the largest device-local heap, from (local, size, free).
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn largest_local_free(heaps: impl IntoIterator<Item = (bool, u64, u64)>) -> Option<u64> {
+    heaps.into_iter().filter(|heap| heap.0).max_by_key(|heap| heap.1).map(|heap| heap.2)
 }
 
 /// Separate pages can occupy different heaps. Metal's recommended working

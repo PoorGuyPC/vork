@@ -30,6 +30,22 @@ fn reflection_batch(ms_per_group_sample: f64, dispatch_groups: u32) -> u32 {
         .clamp(1, constants::REFLECTION_BATCH_SAMPLES)
 }
 
+/// Samples per reflection batch while a `FixedBatch` lives. The batch otherwise
+/// follows measured speed, and with it the order in which samples are added, so
+/// two renders of one picture can differ in the last bit of their floats.
+#[cfg(test)]
+static FIXED_BATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+pub(crate) struct FixedBatch;
+#[cfg(test)]
+impl FixedBatch {
+    pub(crate) fn new(samples: u32) -> Self { FIXED_BATCH.store(samples, std::sync::atomic::Ordering::Relaxed); Self }
+}
+#[cfg(test)]
+impl Drop for FixedBatch {
+    fn drop(&mut self) { FIXED_BATCH.store(0, std::sync::atomic::Ordering::Relaxed); }
+}
+
 #[test]
 fn reflection_batches_follow_measured_dispatch_cost() {
     assert_eq!(reflection_batch(0., 1024), 1);
@@ -37,6 +53,12 @@ fn reflection_batches_follow_measured_dispatch_cost() {
     assert_eq!(reflection_batch(rate, 2048), 1);
     assert_eq!(reflection_batch(rate, 128), 8);
     assert_eq!(reflection_batch(rate, 1), constants::REFLECTION_BATCH_SAMPLES);
+}
+
+/// Samples that one dispatch traces per pixel and that its measured rate covers.
+/// Metal paces single samples and weighs a dispatch by their number.
+pub(crate) fn group_samples(r: &crate::Renderer, samples: u32) -> f64 {
+    if r.adapter_info.backend == wgpu::Backend::Metal { 1. } else { f64::from(samples.clamp(1, constants::REFLECTION_BATCH_SAMPLES)) }
 }
 
 pub(crate) struct Resources {
@@ -77,7 +99,8 @@ impl Resources {
         let v=decoupled.context("reflections need decoupled receiver guides")?;
         let (slots,reflection_records,reflection_guides)=(&v.slots,&v.reflection_records,&v.reflection_guides);
         let record_fields=record_fields(reflection_records,v.reflection_field_bytes,v.reflection_fields_per_buffer);
-        let wavefront_max_hits = s.reflections_wavefront.as_ref().map(|_| crate::rt::secondary_wavefront_max_hits(d));
+        let tile = s.reflections_wavefront.as_ref().map(|_| s.secondary_tile()).transpose()?;
+        let wavefront_max_hits = tile.as_ref().map(|tile| tile.hits);
         let classes = constants::REFLECTION_CLASSES;
         let samples=v.samples();
         let packet_pixels=v.packet_storage_pixels;
@@ -189,17 +212,20 @@ impl Resources {
         });
         // Allocate pixel slots for the widest dispatch. Hit storage is shared
         // across samples, so only the actual batch narrows a wavefront tile.
-        let cap = if v.is_metal { constants::REFLECTION_DISPATCH_PIXELS } else { 65_536 };
-        let pixels_for_batch = move |count: u32| {
-            wavefront_max_hits.map_or(constants::REFLECTION_DISPATCH_PIXELS, |hits| {
-                let pixels = (hits / (classes * count)).clamp(granule, cap);
+        let smallest_cap = if v.is_metal { constants::REFLECTION_DISPATCH_PIXELS } else { 65_536 };
+        let growth = tile.as_ref().map_or(1, |tile| tile.growth);
+        let pixels_for = move |count: u32, growth: u32, hits: Option<u32>| {
+            hits.map_or(constants::REFLECTION_DISPATCH_PIXELS, |hits| {
+                let pixels = (hits / (classes * count)).clamp(granule, smallest_cap * growth);
                 pixels / granule * granule
             })
         };
+        let pixels_for_batch = move |count: u32| pixels_for(count, growth, wavefront_max_hits);
+        let smallest_pixels = move |count: u32| pixels_for(count, 1, wavefront_max_hits.map(|hits| hits / growth));
         let fixed_samples = if paced_samples { 1 } else { samples.min(batch).max(1) };
         let max_pixels = pixels_for_batch(fixed_samples);
         let refl_wavefront = if let Some(refl_wf) = &s.reflections_wavefront {
-            let max_hits = wavefront_max_hits.unwrap();
+            let tile = tile.as_ref().context("reflection wavefront without a tile")?;
             let pixel_slots = max_pixels * classes;
             let has_continue = refl_wf.continue_trace.is_some();
             let bufs = crate::rt::secondary_wavefront_buffers(
@@ -212,7 +238,7 @@ impl Resources {
                 cluster_config,
                 cluster_lights,
                 light_tree,
-                max_hits,
+                tile,
                 pixel_slots,
                 7,
                 pixel_slots,
@@ -280,7 +306,9 @@ impl Resources {
         let cold_ms = crate::raster_budget::reflection_cold_ms(fixed_samples);
         let works = packets.into_iter().map(|partitions| {
             let ranges = &partitions[0];
-            let dispatch_groups = max_pixels / threads * classes;
+            // The sample partition follows the smallest tile, so that a view
+            // renders the same batches whether or not larger tiles are resident.
+            let dispatch_groups = smallest_pixels(fixed_samples) / threads * classes;
             let trace = trace.clone();
             let pipeline = pipeline.clone();
             let variant = refl_wavefront.as_ref().map(|(_, trace, _)| trace.clone()).unwrap_or_else(|| s.reflections.as_ref().unwrap().clone());
@@ -300,7 +328,10 @@ impl Resources {
                 cold_ms,
                 !v.packets,
                 move |mut range_index, mut pixel_offset, chunk_groups, rate| {
-                    let level = reflection_batch(rate.unwrap_or(0.), dispatch_groups).ilog2().min(levels);
+                    let batch = reflection_batch(rate.unwrap_or(0.), dispatch_groups);
+                    #[cfg(test)]
+                    let batch = match FIXED_BATCH.load(std::sync::atomic::Ordering::Relaxed) { 0 => batch, fixed => fixed };
+                    let level = batch.ilog2().min(levels);
                     let ranges = &partitions[level as usize];
                     while let Some((offset, range, phase, sample_start, sample_end)) = ranges.get(range_index) {
                         let span = range.end.saturating_sub(range.start);
@@ -348,6 +379,7 @@ impl Resources {
                     None
                 },
             )
+            .with_smallest_tile(smallest_pixels(fixed_samples * max_weight) / threads * classes * max_weight)
         }).collect::<Vec<_>>();
         if v.packets {
             ensure!(v.packet_reflections.set(works).is_ok(), "camera packet reflections installed twice");

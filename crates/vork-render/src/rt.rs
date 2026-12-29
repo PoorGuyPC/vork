@@ -312,7 +312,8 @@ pub(crate) struct WavefrontBuffers {
     pub(crate) pending: wgpu::Buffer,
 }
 
-pub(crate) fn secondary_wavefront_max_hits(d: &wgpu::Device) -> u32 {
+/// Hits in the smallest secondary tile, which every scene can fall back to.
+pub(crate) fn smallest_secondary_tile(d: &wgpu::Device) -> u32 {
     let base: u32 = if d.adapter_info().backend == wgpu::Backend::Metal {
         65_536
     } else {
@@ -335,12 +336,13 @@ pub(crate) fn secondary_wavefront_buffers(
     cluster_config: &wgpu::Buffer,
     cluster_lights: &wgpu::Buffer,
     light_tree: &wgpu::Buffer,
-    max_hits: u32,
+    tile: &crate::secondary_tiles::Tile,
     pixel_slots: u32,
     pending_vec4s: u32,
     extra_pending_vec4s: u32,
     has_continue: bool,
 ) -> Result<WavefrontBuffers> {
+    let max_hits = tile.hits;
     let authored_bins = u32::try_from(s.hit_eval_units.len())?;
     let total_bins = authored_bins + 1;
     let stride = d.limits().min_uniform_buffer_offset_alignment.max(16);
@@ -372,10 +374,18 @@ pub(crate) fn secondary_wavefront_buffers(
     crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront transfer", transfer_bytes, "reduce resolution")?;
     crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront pending", pending_bytes, "reduce resolution")?;
 
-    let requests = s.transients.buffer(d, "secondary hit wavefront requests", requests_bytes, wgpu::BufferUsages::STORAGE);
-    let bins = s.transients.buffer(d, "secondary hit wavefront bins", bins_bytes, wgpu::BufferUsages::STORAGE);
-    let transfer = s.transients.buffer(d, "secondary hit wavefront transfer", transfer_bytes, wgpu::BufferUsages::STORAGE);
-    let pending = s.transients.buffer(d, "secondary hit wavefront pending", pending_bytes, wgpu::BufferUsages::STORAGE);
+    let crate::secondary_tiles::Storage { requests, bins, transfer, pending } = tile.storage.clone().unwrap_or_else(|| {
+        let buffer = |label, size| s.transients.buffer(d, label, size, wgpu::BufferUsages::STORAGE);
+        crate::secondary_tiles::Storage {
+            requests: buffer("secondary hit wavefront requests", requests_bytes),
+            bins: buffer("secondary hit wavefront bins", bins_bytes),
+            transfer: buffer("secondary hit wavefront transfer", transfer_bytes),
+            pending: buffer("secondary hit wavefront pending", pending_bytes),
+        }
+    });
+    ensure!(requests.size() >= requests_bytes && bins.size() >= bins_bytes
+        && transfer.size() >= transfer_bytes && pending.size() >= pending_bytes,
+        "secondary tile storage is smaller than its {max_hits} hits need");
     let args = s.transients.buffer(
         d,
         "secondary hit wavefront indirect args",
@@ -2208,6 +2218,8 @@ pub(crate) struct FrameRays {
     topology_changed: bool,
     emitter_geometry_changed: bool,
     placement_revision: u64,
+    /// Build, rather than refit, whenever a program publishes rows.
+    builds_rows: bool,
     /// Changed object bytes since this slot's last full hierarchy build.
     motion_bytes: u64,
     /// Per object, up to four distinct nonzero placement masks of its instances
@@ -2354,7 +2366,7 @@ impl FrameRays {
                 crate::gpu_tlas::Placement::with_points(r,objects,&instances,&installed.placement_pipeline,&point_poses,&installed.instance_options)
             }).transpose()?;
         let shadow_bounds=installed.shadow_bounds.as_ref().map(|plan|crate::shadow_containment::Slot::new(r,plan,objects)).transpose()?;
-        Ok(Some(Self { shadow_bounds, tlas, walk_tlas, placement, topology_changed:false, emitter_geometry_changed:false, placement_revision:0, motion_bytes:0, traced_masks, walk_masks, rebuilt_exposure:false, #[cfg(test)] builds:0, #[cfg(test)] refits:0, #[cfg(test)] rebuilds:0, hit_buffers: Vec::new(), sphere_blas, deformed, emitter_weights:installed.emitter_weights.as_ref().map(|p|crate::emitter_weights::Slot::new(p,d)) }))
+        Ok(Some(Self { shadow_bounds, tlas, walk_tlas, placement, topology_changed:false, emitter_geometry_changed:false, placement_revision:0, builds_rows: r.adapter_info.backend != wgpu::Backend::Metal, motion_bytes:0, traced_masks, walk_masks, rebuilt_exposure:false, #[cfg(test)] builds:0, #[cfg(test)] refits:0, #[cfg(test)] rebuilds:0, hit_buffers: Vec::new(), sphere_blas, deformed, emitter_weights:installed.emitter_weights.as_ref().map(|p|crate::emitter_weights::Slot::new(p,d)) }))
     }
 
     /// Bind the frame's float emitter-weights buffer whenever the ray table has
@@ -2399,10 +2411,10 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, s: &InstalledScene, f: 
     }
     let deform_changed = curves_changed || dirty_geometry.iter().any(|&dirty|dirty)
         || installed.points.iter().enumerate().any(|(i,p)|p.is_some() && (first || f.geometry_chain.spatial_dirty(i,&f.changes)));
+    let rows_published = rays.placement.is_some()
+        && std::mem::replace(&mut rays.placement_revision, f.changes.placement_revision) != f.changes.placement_revision;
     let placement_changed = if rays.placement.is_some() {
-        let changed=rays.placement_revision != f.changes.placement_revision;
-        rays.placement_revision=f.changes.placement_revision;
-        changed
+        rows_published
             || f.instance_poses.as_ref().is_some_and(|slot| uploaded(&slot.buffer))
             || f.compute.as_ref().is_some_and(|compute|uploaded(&compute.parents))
     } else {false};
@@ -2435,11 +2447,17 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, s: &InstalledScene, f: 
     // and its full extent. A refit keeps the old topology, so every ray
     // crossing that instance's new bounds walks a degenerate subtree until the
     // next full build; build that hierarchy now, even within an exposure.
+    // A program's rows do the same unseen: one row that starts a new life
+    // elsewhere stretches its old subtree across the scene, and the host never
+    // learns of it. Build whenever a program publishes placement, except on
+    // Metal: two million rows take an L4 13 ms to build and an M2 370 ms, and
+    // stretched subtrees made the L4's rays 2.4 times slower but the M2's 5%.
     // These extra builds leave the motion budget and exposure schedule, which
     // both hierarchies share, as the budget alone left them.
     let [scene_presence, walk_presence] = std::mem::take(&mut f.changes.presence_changed);
+    let rows_jump = rows_published && rays.builds_rows;
     rays.rebuilt_exposure |= budget_rebuild;
-    let force_rebuild = budget_rebuild || scene_presence;
+    let force_rebuild = budget_rebuild || scene_presence || rows_jump;
     let entries: Vec<_> = rays
         .deformed
         .iter()
@@ -2474,7 +2492,7 @@ pub(crate) fn encode(encoder: &mut wgpu::CommandEncoder, s: &InstalledScene, f: 
         #[cfg(test)] { if force_rebuild { rays.rebuilds += 1; } else { rays.refits += 1; } }
         encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
         placement.encode(encoder,&rays.tlas, force_rebuild);
-        if let Some((local, placement)) = &rays.walk_tlas {placement.encode(encoder, local, budget_rebuild || walk_presence);}
+        if let Some((local, placement)) = &rays.walk_tlas {placement.encode(encoder, local, budget_rebuild || walk_presence || rows_jump);}
     } else {
         encoder.build_acceleration_structures(entries.iter(), std::iter::once(&rays.tlas));
     }

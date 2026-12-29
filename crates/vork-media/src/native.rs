@@ -31,6 +31,8 @@ struct StreamFacts {
     has_rotation: i32,
     rotation: i32,
     frame_cropping: i32,
+    aspect_num: i32,
+    aspect_den: i32,
 }
 
 #[repr(C)]
@@ -41,6 +43,7 @@ struct PictureFacts {
     position: i64,
     key: i32,
     matrix: i32,
+    untagged: i32,
     has_rotation: i32,
     rotation: i32,
 }
@@ -173,6 +176,7 @@ impl Inspection {
             pix_fmt: unsafe { string(facts.pixel_format) },
             width: Some(facts.width.max(0) as u32),
             height: Some(facts.height.max(0) as u32),
+            pixel_aspect: crate::revision::pixel_aspect(facts.aspect_num.max(0) as u32, facts.aspect_den.max(0) as u32),
             time_base: Some(format!("{}/{}", facts.time_num, facts.time_den)),
             duration: time(facts.duration, facts.time_num, facts.time_den),
             avg_frame_rate: Some(format!("{}/{}", facts.rate_num, facts.rate_den)),
@@ -198,13 +202,14 @@ impl Inspection {
         })
     }
 
-    pub(crate) fn pictures(self, source_raster: Option<[u32; 2]>) -> Result<PictureCursor> {
+    pub(crate) fn pictures(self, untagged: NativeMatrix, source_raster: Option<[u32; 2]>) -> Result<PictureCursor> {
         let uncropped = i32::from(source_raster.is_some());
         let status = unsafe { vork_inspection_start_pictures(self.0.as_ptr(), uncropped) };
         ensure!(status >= 0, "probe displayed video frames failed: {}", error_text(status));
         let [width, height] = source_raster.unwrap_or_default();
         Ok(PictureCursor {
             inspection: self,
+            untagged,
             width: width.try_into()?,
             height: height.try_into()?,
         })
@@ -267,6 +272,8 @@ impl Drop for PictureReader {
 
 pub(crate) struct PictureCursor {
     inspection: Inspection,
+    /// Matrix of a picture that names none.
+    untagged: NativeMatrix,
     width: i32,
     height: i32,
 }
@@ -287,9 +294,11 @@ impl PictureCursor {
             raw_pts: (facts.raw_pts != i64::MIN).then_some(facts.raw_pts),
             position: facts.position,
             key: facts.key != 0,
+            untagged: facts.untagged != 0,
             matrix: Ok(match facts.matrix {
                 1 => Some(NativeMatrix::Bt709),
                 2 => Some(NativeMatrix::Bt601),
+                3 => Some(self.untagged),
                 _ => None,
             }),
             rotation: (facts.has_rotation != 0).then_some(facts.rotation),

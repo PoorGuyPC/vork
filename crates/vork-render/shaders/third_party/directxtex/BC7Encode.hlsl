@@ -299,7 +299,7 @@ void TryMode456CS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID) // mode 4
     const uint MAX_USED_THREAD = 16;                                                // pixels in a BC (block compressed) block
     uint BLOCK_IN_GROUP = THREAD_GROUP_SIZE / MAX_USED_THREAD;                      // the number of BC blocks a thread group processes = 64 / 16 = 4
     uint blockInGroup = GI / MAX_USED_THREAD;                                       // what BC block this thread is on within this thread group
-    uint blockID = g_start_block_id + groupID.x * BLOCK_IN_GROUP + blockInGroup;    // what global BC block this thread is on
+    uint blockID = groupID.x * BLOCK_IN_GROUP + blockInGroup;    // what BC block of this piece this thread is on
     uint threadBase = blockInGroup * MAX_USED_THREAD;                               // the first id of the pixel in this BC block in this thread group
     uint threadInBlock = GI - threadBase;                                           // id of the pixel in this BC block
 
@@ -310,8 +310,8 @@ void TryMode456CS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID) // mode 4
     }
 #endif
 
-    uint block_y = blockID / g_num_block_x;
-    uint block_x = blockID - block_y * g_num_block_x;
+    uint block_y = (g_start_block_id + blockID) / g_num_block_x;
+    uint block_x = g_start_block_id + blockID - block_y * g_num_block_x;
     uint base_x = block_x * BLOCK_SIZE_X;
     uint base_y = block_y * BLOCK_SIZE_Y;
 
@@ -653,12 +653,12 @@ void TryMode137CS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID) // mode 1
     const uint MAX_USED_THREAD = 64;
     uint BLOCK_IN_GROUP = THREAD_GROUP_SIZE / MAX_USED_THREAD;
     uint blockInGroup = GI / MAX_USED_THREAD;
-    uint blockID = g_start_block_id + groupID.x * BLOCK_IN_GROUP + blockInGroup;
+    uint blockID = groupID.x * BLOCK_IN_GROUP + blockInGroup;
     uint threadBase = blockInGroup * MAX_USED_THREAD;
     uint threadInBlock = GI - threadBase;
 
-    uint block_y = blockID / g_num_block_x;
-    uint block_x = blockID - block_y * g_num_block_x;
+    uint block_y = (g_start_block_id + blockID) / g_num_block_x;
+    uint block_x = g_start_block_id + blockID - block_y * g_num_block_x;
     uint base_x = block_x * BLOCK_SIZE_X;
     uint base_y = block_y * BLOCK_SIZE_Y;
 
@@ -922,12 +922,12 @@ void TryMode02CS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID) // mode 0 
     const uint MAX_USED_THREAD = 64;
     uint BLOCK_IN_GROUP = THREAD_GROUP_SIZE / MAX_USED_THREAD;
     uint blockInGroup = GI / MAX_USED_THREAD;
-    uint blockID = g_start_block_id + groupID.x * BLOCK_IN_GROUP + blockInGroup;
+    uint blockID = groupID.x * BLOCK_IN_GROUP + blockInGroup;
     uint threadBase = blockInGroup * MAX_USED_THREAD;
     uint threadInBlock = GI - threadBase;
 
-    uint block_y = blockID / g_num_block_x;
-    uint block_x = blockID - block_y * g_num_block_x;
+    uint block_y = (g_start_block_id + blockID) / g_num_block_x;
+    uint block_x = g_start_block_id + blockID - block_y * g_num_block_x;
     uint base_x = block_x * BLOCK_SIZE_X;
     uint base_y = block_y * BLOCK_SIZE_Y;
 
@@ -1186,7 +1186,7 @@ void EncodeBlockCS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID)
     const uint MAX_USED_THREAD = 16;
     uint BLOCK_IN_GROUP = THREAD_GROUP_SIZE / MAX_USED_THREAD;
     uint blockInGroup = GI / MAX_USED_THREAD;
-    uint blockID = g_start_block_id + groupID.x * BLOCK_IN_GROUP + blockInGroup;
+    uint blockID = groupID.x * BLOCK_IN_GROUP + blockInGroup;
     uint threadBase = blockInGroup * MAX_USED_THREAD;
     uint threadInBlock = GI - threadBase;
 
@@ -1197,8 +1197,8 @@ void EncodeBlockCS(uint GI : SV_GroupIndex, uint3 groupID : SV_GroupID)
     }
 #endif
 
-    uint block_y = blockID / g_num_block_x;
-    uint block_x = blockID - block_y * g_num_block_x;
+    uint block_y = (g_start_block_id + blockID) / g_num_block_x;
+    uint block_x = g_start_block_id + blockID - block_y * g_num_block_x;
     uint base_x = block_x * BLOCK_SIZE_X;
     uint base_y = block_y * BLOCK_SIZE_Y;
 

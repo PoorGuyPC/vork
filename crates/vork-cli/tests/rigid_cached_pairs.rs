@@ -44,3 +44,32 @@ fn exhaustion_counts_only_final_island_trajectories() {
 fn multi_sweep_shutter_turns_land_on_committed_rotation() {
     run_stages("rigid_shutter_turn.py", &["advance_pose"]);
 }
+
+#[test]
+fn contact_votes_do_not_overwrite_a_pending_broadcast() {
+    // Check the two-subgroup schedule that lockstep execution hides. Between
+    // group barriers, lane 32 can still be reading slot zero when lane zero
+    // submits its next flag. Look for this alias in the registered shader,
+    // including the joint path, without relying on a particular GPU scheduler.
+    let source = compute_program("sim/rigid_solve_contacts_joints").unwrap();
+    let compact: String = source.lines()
+        .map(|line| line.split("//").next().unwrap())
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut conflicts = Vec::new();
+    for declaration in compact.split("groupshareduint").skip(1) {
+        let name = declaration.split(';').next().unwrap();
+        let Some(array) = name.split_once('[').map(|(base, _)| base) else { continue };
+        let read = format!("{array}[0]");
+        let submit = format!("{array}[lane]=");
+        for phase in compact.split("GroupMemoryBarrierWithGroupSync()") {
+            if let Some((before, after)) = phase.split_once(&submit) {
+                if before.contains(&read) {
+                    conflicts.push(format!("{read} races with {submit}{}", after.split(';').next().unwrap()));
+                }
+            }
+        }
+    }
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+}

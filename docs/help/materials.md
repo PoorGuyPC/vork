@@ -99,7 +99,10 @@ Use constant, texture or named attribute bindings for geometry_opacity and
 alpha_cutoff; camera and ray hits share evaluation, preserving custom surface
 programs and animation. To use one RGBA image for base_color and opacity, set
 geometry_opacity to {"image":"foliage","channel":"a"} and use the same image
-for base_color. Computed instance bindings: vork help buffers --all.
+for base_color. Coverage and colour then hold at any distance: smaller copies
+keep the covered share and colour outside the shape never shows, so keep the
+default min_filter. With opacity in a separate file, extend the colour past the
+shape's edge yourself. Computed instance bindings: vork help buffers --all.
 Numeric inputs animate with material tracks. Weighted/additive program tracks
 start from the authored input, or zero when omitted. Untracked inputs retain
 program initializers. Custom shading: vork help programs --all.

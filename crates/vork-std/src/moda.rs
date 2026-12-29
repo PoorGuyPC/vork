@@ -78,11 +78,14 @@ pub fn read(lists: &[Vec<PathBuf>], source: impl Fn(&Path) -> (PathBuf, Result<V
         .collect()
 }
 
-/// Descriptions of the faces an authored list offers when it includes a collection.
-pub struct CollectionFaces(Vec<(String, &'static str, std::ops::RangeInclusive<f32>)>);
+/// Descriptions of the faces an authored font list offers.
+pub struct ListFaces(Vec<(String, &'static str, std::ops::RangeInclusive<f32>)>);
 
-impl CollectionFaces {
+impl ListFaces {
+    /// The faces on offer when none has this weight and style. One font file is itself the choice of a face, so
+    /// it answers for the weight and style a text has by default.
     pub fn available_if_missing(&self, weight: f32, style: &str) -> Option<String> {
+        if self.0.len() == 1 && weight == vork_scene::v2::FontWeight::default().value() && style == "normal" { return None; }
         if self.0.iter().any(|(_, face_style, weights)| *face_style == style && weights.contains(&weight)) {
             return None;
         }
@@ -91,7 +94,7 @@ impl CollectionFaces {
 }
 
 /// Canvas fonts can include collections. Match their indexed faces in file order.
-pub fn canvas_host(lists: Vec<Vec<Face>>) -> Result<(moda_text::TextHost, Vec<Option<CollectionFaces>>)> {
+pub fn canvas_host(lists: Vec<Vec<Face>>) -> Result<(moda_text::TextHost, Vec<ListFaces>)> {
     build_host(lists, true)
 }
 
@@ -102,7 +105,7 @@ pub fn host(lists: Vec<Vec<Face>>) -> Result<moda_text::TextHost> {
 
 /// Files with the same typographic family are weight/style variants. A list
 /// registers those families in first-appearance order for both shaping lanes.
-fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::TextHost, Vec<Option<CollectionFaces>>)> {
+fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::TextHost, Vec<ListFaces>)> {
     use ttf_parser::{Tag, fonts_in_collection, name_id};
 
     let mut identity = blake3::Hasher::new();
@@ -111,12 +114,11 @@ fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::Te
     let mut font_lists = serde_json::Map::new();
     let mut files = serde_json::Map::new();
     let mut keys = serde_json::Map::new();
-    let mut collection_faces = Vec::with_capacity(lists.len());
+    let mut list_faces = Vec::with_capacity(lists.len());
     let list_lengths: Vec<_> = lists.iter().map(Vec::len).collect();
 
     for (index, list) in lists.into_iter().enumerate() {
-        let mut available = (collections && list.iter().any(|face| face.bytes.starts_with(b"ttcf")))
-            .then(Vec::new);
+        let mut available = Vec::new();
         let mut groups: Vec<(Option<String>, Vec<serde_json::Value>)> = Vec::new();
         let mut number = 0;
         for Face { label, bytes } in list {
@@ -145,16 +147,14 @@ fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::Te
                 })?;
                 let style = font_style(&parsed);
                 let weight = parsed.weight().to_number();
-                if let Some(available) = &mut available {
-                    let name = font_name(&parsed, &[name_id::FULL_NAME, name_id::POST_SCRIPT_NAME])
-                        .unwrap_or_else(|| {
-                            if is_collection { format!("{label} (face {face_index})") } else { label.clone() }
-                        });
-                    let weight = f32::from(weight);
-                    let weights = parsed.variation_axes().into_iter().find(|axis| axis.tag == Tag::from_bytes(b"wght"))
-                        .map_or(weight..=weight, |axis| axis.min_value..=axis.max_value);
-                    available.push((name, style, weights));
-                }
+                let name = font_name(&parsed, &[name_id::FULL_NAME, name_id::POST_SCRIPT_NAME])
+                    .unwrap_or_else(|| {
+                        if is_collection { format!("{label} (face {face_index})") } else { label.clone() }
+                    });
+                let own = f32::from(weight);
+                let weights = parsed.variation_axes().into_iter().find(|axis| axis.tag == Tag::from_bytes(b"wght"))
+                    .map_or(own..=own, |axis| axis.min_value..=axis.max_value);
+                available.push((name, style, weights));
                 let name = font_name(&parsed, &[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY])
                     .map(|name| name.to_lowercase());
                 let group = name.as_ref().and_then(|_| groups.iter().position(|(key, _)| *key == name))
@@ -176,7 +176,7 @@ fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::Te
             }
             overlay.entry(file).or_insert(bytes);
         }
-        collection_faces.push(available.map(CollectionFaces));
+        list_faces.push(ListFaces(available));
         let mut ordered = Vec::new();
         for (group, (_, variants)) in groups.into_iter().enumerate() {
             let name = list_family(index, group);
@@ -194,7 +194,7 @@ fn build_host(lists: Vec<Vec<Face>>, collections: bool) -> Result<(moda_text::Te
     overlay.insert(key("MANIFEST.json"), serde_json::to_vec(&serde_json::json!({"files": files, "keys": keys, "systemFonts": false, "fontLists": font_lists}))?);
     overlay.insert(key("families-index.json"), serde_json::to_vec(&serde_json::json!({"families": {}}))?);
     let host = moda_text::TextHost::load_with_files(&root, overlay).map_err(|error| anyhow::anyhow!("fonts: {error}"))?;
-    Ok((host, collection_faces))
+    Ok((host, list_faces))
 }
 
 /// The widest line of a Moda layout (`paragraphs[].lines[].segments[]`), px.

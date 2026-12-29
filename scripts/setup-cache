@@ -16,7 +16,8 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from shader_bundle import NATIVE, validate_seed, warm_release_seed, write_pipeline_seeds
+from shader_bundle import (NATIVE, require_frosted_glass, validate_seed, warm_release_seed,
+                           write_pipeline_seeds)
 
 INVALID_ARCHIVE_EXIT = 65
 
@@ -91,7 +92,10 @@ def bake(binary, scene, *, setup_only=False, output=None, smoke_output=None):
             for seed in seeds:
                 shutil.move(seed, output / seed.name)
             return [output / seed.name for seed in seeds]
-        return write_pipeline_seeds(executable, cache, output, include_portable=not setup_only)
+        seeds = write_pipeline_seeds(executable, cache, output, include_portable=not setup_only)
+        if sys.platform == "darwin":
+            require_frosted_glass(executable, seeds, env)
+        return seeds
 
 
 def export(binary, cache, archive):

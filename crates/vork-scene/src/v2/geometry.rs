@@ -289,7 +289,7 @@ pub struct Instances {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "node.mesh.instances.count", "x-help" = "one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure"))]
     #[schemars(with = "Option<NameOr<Buffer>>")]
     pub count: Option<String>,
-    #[schemars(extend("x-source" = "glTF EXT_mesh_gpu_instancing; vork time_offset/pass_index", "x-help-path" = "node.mesh.instances.attributes", "x-help" = "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs"))]
+    #[schemars(extend("x-source" = "glTF EXT_mesh_gpu_instancing; vork time_offset/pass_index", "x-help-path" = "node.mesh.instances.attributes", "x-help" = "equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs; a column nothing reads is reported"))]
     #[serde(default)]
     #[schemars(with = "Table<NameOr<Buffer>>")]
     pub attributes: Table<String>,

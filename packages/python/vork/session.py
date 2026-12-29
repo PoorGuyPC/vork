@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, Union
 
@@ -38,7 +39,11 @@ class Session:
         if gpu_memory_mib is not None:
             args += ['--gpu-memory-mib', str(gpu_memory_mib)]
         try:
-            process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            # A terminal interrupt belongs to the waiting Python caller.
+            # Leave the pipe worker alive to finish the abandoned exchange.
+            group = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                     if os.name == 'nt' else dict(start_new_session=True))
+            process = subprocess.Popen(args, **group, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        text=True, encoding='utf-8')
         except FileNotFoundError:
             raise _missing(executable) from None
@@ -57,6 +62,10 @@ class Session:
         self._process = process
         self._lock = threading.Lock()
         self._next = 1
+        # A caller can be interrupted halfway through a pipe write or read.
+        # Keep both on one worker so even an abandoned request finishes its
+        # entire exchange before the next one starts.
+        self._io = ThreadPoolExecutor(max_workers=1)
         self._closed = False
         self._terminal_error: Optional[Callable[[], RuntimeError]] = None
 
@@ -131,8 +140,9 @@ class Session:
             self._closed = True
             try:
                 if self._terminal_error is None:
-                    self._exchange(op='close')
+                    self._io.submit(self._exchange, op='close').result()
             finally:
+                self._io.shutdown(wait=True)
                 try:
                     if self._process.stdin:
                         try:
@@ -152,9 +162,15 @@ class Session:
                 raise self._terminal_error()
             if self._closed:
                 raise RuntimeError('vork session is closed')
-            return self._exchange(**body)
+            return self._io.submit(self._exchange, **body).result()
 
     def _exchange(self, **body: Any) -> dict:
+        # An abandoned exchange may have received a terminal reply while
+        # this request was queued.
+        if self._terminal_error is not None:
+            if body['op'] == 'close':
+                return {}
+            raise self._terminal_error()
         request_id = self._next
         message = json.dumps({'id': request_id, **body}, allow_nan=False) + '\n'
         self._next += 1
@@ -175,7 +191,7 @@ class Session:
             self._terminal_error = partial(RuntimeError, message)
             raise self._terminal_error()
         reply = json.loads(line)
-        if reply.get('id') != request_id:
+        if reply.get('id') != request_id and reply.get('terminal_error') is None:
             raise RuntimeError(f"vork session replied out of order (expected {request_id}, got {reply.get('id')})")
         if reply.get('ok') is not True:
             if reply.get('terminal_error') is not None:

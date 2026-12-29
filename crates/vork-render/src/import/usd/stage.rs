@@ -111,6 +111,20 @@ enum InstanceNode {
     },
 }
 
+/// What stands in for a visible prim whose type has no imported picture.
+fn undrawn(kind: &str) -> Option<&'static str> {
+    match kind {
+        "Camera" => Some("Only the transform is imported. Place a camera at this node."),
+        "BasisCurves" | "NurbsCurves" | "HermiteCurves" | "NurbsPatch" | "Points" | "TetMesh" | "Volume" => {
+            Some("Keeping the transform and omitting the shape. Convert it to a Mesh in the source tool.")
+        }
+        _ if kind.ends_with("Light") || kind.starts_with("DomeLight") => {
+            Some("Only the transform is imported. Place a light at this node.")
+        }
+        _ => None,
+    }
+}
+
 fn expansion_limit(file: &Path, path: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{} {path}: point instancer expansion limit exceeded ({MAX_EXPANDED_NODES} placements and prototype nodes, {MAX_EXPANDED_DEPTH} path segments or {MAX_EXPANDED_PATH_BYTES} path bytes). Reduce nested placement counts or split the asset.",
@@ -209,6 +223,10 @@ impl Lowering<'_> {
                 tracks.extend(bound.weights);
                 skinned = skinning.map(|skinning| (skinning, bound));
             }
+        }
+        let source = &self.prims[prim];
+        if drawable && source.draw_purpose && let Some(shown) = undrawn(&source.kind) {
+            loss(self.input.file, &self.input.scene.paths[prim], &source.kind, shown);
         }
         let parent = if let Some(track) = track {
             Some(self.visibility_gate(path, parent, visible, track))
@@ -741,7 +759,7 @@ pub(super) fn lower(
     simulated_visuals: Option<&crate::import::SimulatedVisuals>,
 ) -> Result<gltf::Gltf> {
     let stage = &scene.stage;
-    let intent = scene.physics(|path, field, msg| super::loss(file, path, field, msg))?;
+    let intent = scene.physics(|path, field, msg| loss(file, path, field, msg))?;
     let units = stage.units()?;
     let mut basis = DMat4::from_scale(DVec3::splat(units.meters));
     if units.z_up != 0 {
@@ -851,11 +869,15 @@ pub(super) fn lower(
     if !geometry.bytes.is_empty() {
         doc["buffers"] = json!([{"byteLength":geometry.bytes.len()}]);
     }
-    if doc["materials"].as_array().is_some_and(|m| {
-        m.iter()
-            .any(|m| !m["extensions"]["KHR_materials_ior"].is_null())
-    }) {
-        doc["extensionsUsed"] = json!(["KHR_materials_ior"]);
+    let extensions: std::collections::BTreeSet<&String> = doc["materials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["extensions"].as_object())
+        .flat_map(|extensions| extensions.keys())
+        .collect();
+    if !extensions.is_empty() {
+        doc["extensionsUsed"] = json!(extensions);
     }
     // The lowered document meets the same rules as a glTF file.
     crate::import::check_document(gltf::Gltf {

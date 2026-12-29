@@ -127,8 +127,9 @@ HitSurface field_point(uint object,FieldHit hit,float3 direction,float2 pixel,bo
 #endif
     return h;
 }
-HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe) {
+HitSurface field_surface<V:IVariant,P:IProgram>(uint object,FieldHit hit,float3 direction,float2 pixel,Lobe lobe,uint opacity_use=MATERIAL_AT_POINT) {
     var h=field_point(object,hit,direction,pixel,P.gradient_material(object));
+    h.k.opacity_use=opacity_use;
     h.s=surface_at<V,P>(h.v,h.entering,-direction,h.k,lobe);
     if(!h.entering) h.face=-h.face;
     return h;

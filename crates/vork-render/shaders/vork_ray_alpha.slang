@@ -41,6 +41,6 @@ public float ray_candidate_opacity<G:IHitGeometry>(G g, StructuredBuffer<uint> w
         uv=ray_corner(words,corner)*b.x+ray_corner(words,corner+5u)*b.y+ray_corner(words,corner+10u)*b.z;
         alpha=dot(b,float3(asfloat(words[corner+4u]),asfloat(words[corner+9u]),asfloat(words[corner+14u])));
     }
-    let m=MaterialUv(uv.xy,uv.zw,float2(0.),float2(0.),float2(0.),float2(0.),float3(0.));
+    let m=MaterialUv(uv.xy,uv.zw,float2(0.),float2(0.),float2(0.),float2(0.),float3(0.),MATERIAL_AT_POINT);
     return candidate_scalar_opacity(r,material_alpha(r,m,alpha));
 }

@@ -24,10 +24,16 @@ fn gradientBoxT(
     let angle = atan2(relative.x, -relative.y) - rotation;
     return fract(angle / 6.28318530717958647692);
   }
+  // When the gradient line collapses, percentage stops coincide at zero.
+  // Absolute CSS stops still measure local pixels. Apply that basis only
+  // here, after animation has interpolated the authored radii.
+  if (fillType == 2.0 && all(end == vec2<f32>(0.0))) { return length(relative); }
   if (fillType == 2.0 || fillType == 4.0) {
     let c = cos(-rotation);
     let s = sin(-rotation);
     let rotated = vec2<f32>(relative.x * c - relative.y * s, relative.x * s + relative.y * c);
+    if (fillType == 2.0 && end.x == 0.0) { return abs(rotated.x); }
+    if (fillType == 2.0 && end.y == 0.0) { return 0.0; } // host resolved a single colour
     // The smallest normal f32 keeps a collapsed radius safe to divide by.
     let radii = max(vec2<f32>(1.17549435e-38), (min(vec2<f32>(100000.0), end) * 0.01) * size);
     let normalized = rotated / radii;

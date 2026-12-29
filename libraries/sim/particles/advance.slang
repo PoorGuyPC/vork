@@ -84,11 +84,15 @@ void compute(ComputeContext tick, Inputs inputs) {
         float remaining = tick.dt;
 #ifdef PARTICLE_COLLIDER
         if (stuck_load(slot) != 0u) return;
-        for (uint contact = 0; contact < 4; ++contact) {
+        // Bound pathological gaps and repeated zero-distance hits. Always
+        // trace the remaining segment before deciding to stop at the limit.
+        const uint maxBounces = 64;
+        for (uint contact = 0; contact <= maxBounces; ++contact) {
             float speed = length(v);
             if (speed == 0. || remaining <= 0.) break;
             TraceHit hit = _vork_trace_collider(p, v / speed, 0., remaining * speed, PARTICLE_COLLIDER);
             if (!hit.hit) { p += v * remaining; break; }
+            if (contact == maxBounces) break;
             float3 n = dot(v, hit.geometric_normal) < 0. ? hit.geometric_normal : -hit.geometric_normal;
             p = hit.position + n * max(1e-6, size_load(slot) * .001);
 #if PARTICLE_RESPONSE == 2

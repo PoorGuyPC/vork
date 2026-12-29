@@ -73,8 +73,8 @@ DLLs import the Visual C++ runtime, so the packager reads their import tables an
 imported runtime DLLs (currently `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) from
 `--msvc-runtime` (Visual Studio's `VC\Redist\MSVC\<version>\x64\Microsoft.VC14x.CRT`) into `oidn/bin`,
 so denoising needs no system-wide VC++ Redistributable. Terms: `licenses/msvc-runtime.txt`.
-Building on Windows needs Visual Studio Build Tools (C++), Rust 1.96, LLVM
-(libclang for basisu bindgen), Python 3.12, CMake and Node.js with npm.
+Building on Windows needs Visual Studio Build Tools (C++), Rust 1.96,
+Python 3.12, CMake and Node.js with npm.
 
 Install the pinned toolchain with `scripts/install-slang DESTINATION`. Every platform
 requires `--oidn-toolchain PATH_TO_OIDN --slang-toolchain DESTINATION`; packaging fails without it or on a version

@@ -309,7 +309,7 @@ impl Scene {
                     }
                 }
                 let mut numbers = Vec::with_capacity(b.element_type.width());
-                for value in data {
+                for (row, value) in data.iter().enumerate() {
                     numbers.clear();
                     flat(value, &mut numbers);
                     ensure!(
@@ -317,14 +317,7 @@ impl Scene {
                         "buffer {name}: element width mismatch"
                     );
                     for n in &numbers {
-                        let valid = match b.element_type {
-                            BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4 => {
-                                n.as_u64().is_some_and(|n| u32::try_from(n).is_ok())
-                            }
-                            BufferType::I32 | BufferType::Ivec2 | BufferType::Ivec3 | BufferType::Ivec4 => n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
-                            _ => n.as_f64().is_some_and(|n| (n as f32).is_finite()),
-                        };
-                        ensure!(valid, "buffer {name}: invalid scalar");
+                        ensure!(b.element_type.json_word(n).is_ok(), "buffer {name}: data[{row}]: expected {}, found {n}", b.element_type.component());
                     }
                 }
             }
@@ -550,10 +543,26 @@ impl Scene {
             }
             Ok(())
         }).filter_map(Result::err));
+        let track_buffers = |tracks: &Option<Vec<Track>>| -> Result<()> {
+            for track in tracks.iter().flatten() {
+                if let Times::Buffer(buffer) = &track.times {
+                    immutable(buffer, "track times")?;
+                    ensure!(lookup(buffer)?.grid.is_none(), "track times cannot use grid buffers");
+                }
+                if let Values::Buffer(buffer) = &track.values {
+                    immutable(buffer, "track values")?;
+                    ensure!(lookup(buffer)?.grid.is_none(), "track values cannot use grid buffers");
+                }
+            }
+            Ok(())
+        };
         let mut pending: Vec<&Node> = self.nodes.iter().collect();
         while let Some(node) = pending.pop() {
             let result = (|| -> Result<()> {
             pending.extend(node.children.iter());
+            for layer in &node.animation {
+                track_buffers(&layer.tracks).with_context(|| format!("node {:?}: animation", node.name))?;
+            }
             if let NodeKind::Mesh {
                 instances, skin, ..
             } = &node.kind
@@ -574,19 +583,7 @@ impl Scene {
             })();
             if let Err(error) = result {errors.push(error);}
         }
-        errors.extend(self.animation.iter().map(|layer| -> Result<()> {
-            for track in layer.tracks.iter().flatten() {
-                if let Times::Buffer(buffer) = &track.times {
-                    immutable(buffer, "track times")?;
-                    ensure!(lookup(buffer)?.grid.is_none(), "track times cannot use grid buffers");
-                }
-                if let Values::Buffer(buffer) = &track.values {
-                    immutable(buffer, "track values")?;
-                    ensure!(lookup(buffer)?.grid.is_none(), "track values cannot use grid buffers");
-                }
-            }
-            Ok(())
-        }).filter_map(Result::err));
+        errors.extend(self.animation.iter().filter_map(|layer| track_buffers(&layer.tracks).err()));
         errors.extend(
             self.geometry.iter()
                 .filter_map(|(name, geometry)| self.validate_geometry(name, geometry, &lookup).err()),
@@ -609,6 +606,9 @@ impl Scene {
             if let Err(error) = result {errors.push(error);}
         }
         for (name, m) in &self.materials {
+            let pass_index = if m.pass_index == Some(0) {
+                Err(anyhow::anyhow!("material {name}: pass_index must be in 1..65535; zero is reserved for background"))
+            } else { Ok(()) };
             if let Some(graph) = &m.graph {
                 let path = format!("materials.{name}.graph");
                 if let Err(issue) = graph.validate(&path, &self.images) {
@@ -622,6 +622,7 @@ impl Scene {
                 {
                     errors.push(issue);
                 }
+                if let Err(issue) = pass_index { errors.push(issue); }
                 continue;
             }
             if !self.programs.contains_key(&m.program)
@@ -632,7 +633,7 @@ impl Scene {
             if let Some(module) = crate::libraries::modules().find(|module| module.name == m.program) {
                 ensure!(module.material, "material {name}: {} is a library-only module, not a material program", m.program);
             }
-            ensure!(m.pass_index != Some(0), "material {name}: pass_index must be in 1..65535; zero is reserved for background");
+            pass_index?;
             if let Some(group) = &m.lightgroup {
                 validate_authored_lightgroup(group, &format!("material {name}"))?;
             }
@@ -773,13 +774,7 @@ impl Scene {
                     )
                 })?;
                 ensure!(buffer.grid.is_none(), "instances.attributes.{attribute}: expected a row buffer, found a volume grid");
-                let expected = match attribute.as_str() {
-                    "TRANSLATION" | "SCALE" => Some(BufferType::Vec3),
-                    "ROTATION" => Some(BufferType::Vec4),
-                    "time_offset" => Some(BufferType::F32),
-                    "pass_index" => Some(BufferType::U32), _ => None,
-                };
-                if let Some(expected) = expected {
+                if let Some(expected) = super::unread_columns::instance_attribute(attribute) {
                     ensure!(expected == buffer.element_type, "instances.attributes.{attribute}: buffer {b} has type {:?}; expected {:?}{}", buffer.element_type, expected, if attribute == "ROTATION" { " (xyzw)" } else { "" });
                 }
                 if let (Some(count), Some(len)) = (count, buffer.len()) {
@@ -1724,10 +1719,7 @@ impl<'a> MediaReaders<'a> {
             _ => Vec::new(),
         };
         self.media_images(materials.into_iter().filter_map(|name| self.scene.materials.get(name))
-            .flat_map(|material| material.inputs.values()).filter_map(|input| match input {
-                Input::Texture(binding) => Some(&binding.image),
-                _ => None,
-            }))
+            .flat_map(super::Material::image_names))
     }
 
     fn media_images<'b>(&self, names: impl Iterator<Item = &'b String>) -> Vec<String> {
@@ -2317,6 +2309,15 @@ mod simulation_tests {
         rigid["programs"]["writer"] = base["programs"]["writer"].clone();
         let error = Scene::from_json(&serde_json::to_vec(&rigid)?).expect_err("accepted a long authored repeat");
         assert!(format!("{error:#}").contains("up to 255 with until"), "{error:#}");
+        // A bundled helper after the authored stop writer does not
+        // give the repeat a solver-owned iteration bound.
+        let mut helper = base.clone();
+        helper["simulation"]["repeats"][0]["end"] = json!(2);
+        helper["simulation"]["repeats"][0]["iterations"] = json!(u64::MAX);
+        helper["programs"]["other"].as_object_mut().unwrap().remove("source");
+        helper["programs"]["other"]["program"] = json!("sim/sparse_reserve_rows");
+        let error = Scene::from_json(&serde_json::to_vec(&helper)?).unwrap_err();
+        assert!(format!("{error:#}").contains("up to 255 with until"), "{error:#}");
         let mut long = base.clone();
         long["simulation"]["repeats"][0]["iterations"] = json!(255);
         validate(long.clone())?;
@@ -2544,6 +2545,21 @@ mod media_index_tests {
     }
 
     #[test]
+    fn a_movie_a_material_graph_draws_follows_the_node_clock() -> Result<()> {
+        let scene: Scene = serde_json::from_value(json!({"version":2,
+            "images":{"clip":{"file":"clip.mp4"}},
+            "materials":{"screen":{"graph":{
+                "nodes":{"picture":{"op":"image","image":"clip"}},
+                "surface":{"op":"open_pbr_surface","base_color":{"node":"picture"}}}}},
+            "nodes":[{"name":"tv","type":"mesh","geometry":"g","materials":["screen"],"time":{"offset":2,"loop":true}}]}))?;
+        let media = scene.media_readers();
+        assert_eq!(media.pixel_media(&scene.nodes[0]), ["clip"]);
+        assert_eq!(media.media_sources(&scene.nodes[0]), ["clip".into()].into_iter().collect());
+        // A loop takes its length from the one movie it plays.
+        scene.validate_node_time(&scene.nodes[0], &media)
+    }
+
+    #[test]
     fn media_index_is_shared_by_readers_and_rebuilt_after_scene_edits() -> Result<()> {
         let mut scene: Scene = serde_json::from_value(json!({"version":2,
             "composition":{"space":"2d"},
@@ -2677,5 +2693,46 @@ mod point_shape_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("recorded per-tick turn"), "{err}");
+    }
+}
+
+
+#[cfg(test)]
+mod document_rule_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn refusal(edit: impl FnOnce(&mut Value)) -> Option<String> {
+        let mut scene = json!({"version": 2,
+            "buffers": {"p": {"type": "vec3", "data": [[0,0,0],[1,0,0],[0,1,0]]}, "times": {"type": "f32", "dims": [2,1,1]},
+                "ids": {"type": "u32", "data": [0, 1, 2]}},
+            "geometry": {"tri": {"attributes": {"POSITION": "p"}, "indices": "ids"}},
+            "nodes": [{"type": "camera", "name": "cam"}, {"type": "mesh", "name": "tri", "geometry": "tri"}]});
+        edit(&mut scene);
+        Scene::from_json(&serde_json::to_vec(&scene).unwrap()).err().map(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn a_graph_material_reserves_pass_index_zero_too() {
+        let material = |pass: u32| json!({"m": {"pass_index": pass, "graph": {"surface": {"op": "open_pbr_surface", "base_color": [1, 0, 0]}}}});
+        assert_eq!(refusal(|scene| scene["materials"] = material(1)), None);
+        assert!(refusal(|scene| scene["materials"] = material(0)).unwrap().contains("material m: pass_index must be in 1..65535"));
+    }
+
+    #[test]
+    fn keys_in_a_grid_buffer_are_refused_on_a_node_as_on_the_scene() {
+        let track = |path: Value| json!([{"tracks": [{"path": path, "keys": {"times": "times", "values": "p"}}]}]);
+        let on_scene = refusal(|scene| scene["animation"] = track(json!(["nodes", "tri", "translation"]))).unwrap();
+        let on_node = refusal(|scene| scene["nodes"][1]["animation"] = track(json!(["translation"]))).unwrap();
+        for error in [on_scene, on_node] { assert!(error.contains("dense grid times cannot be used by install-time track times"), "{error}"); }
+    }
+
+    #[test]
+    fn a_wrong_number_in_a_buffer_names_its_row_and_type() {
+        assert_eq!(refusal(|scene| scene["buffers"]["ids"]["data"] = json!([0, 1.0, 2])), None);
+        let error = refusal(|scene| scene["buffers"]["ids"]["data"] = json!([0, 1, -2])).unwrap();
+        assert!(error.contains("data[2]: expected a whole number that fits u32, found -2"), "{error}");
+        let error = refusal(|scene| scene["buffers"]["p"]["data"][1] = json!([1, "x", 0])).unwrap();
+        assert!(error.contains("data[1]: expected a finite number, found \"x\""), "{error}");
     }
 }

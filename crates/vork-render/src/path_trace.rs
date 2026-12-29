@@ -547,8 +547,8 @@ fn create_vulkan_pipeline(
         let _driver = vork_slang::progress::driver_guard();
         let _progress = vork_slang::progress::Job::pipeline(&label);
         let driver_start = std::time::Instant::now();
-        // A lookup forbids the driver to compile, so the last call tells where
-        // the pipeline came from.
+        // A lookup forbids the driver to compile, so `found` is certain. `compiled`
+        // says that the driver was allowed to compile, not that it had to.
         let compiled = std::cell::Cell::new(true);
         let create = |cache: Option<&wgpu::hal::vulkan::PipelineCache>| {
             let call = |raw, flags: vk::PipelineCreateFlags| unsafe {

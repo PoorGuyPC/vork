@@ -326,9 +326,11 @@ fn sha256_regular_file(path: &Path) -> Result<String> {
 /// Record verified files and directories owned by a runtime component directory
 /// (`vdb/` or `usd/`) in `<component_dir>/.vork-installed` using `vork-manifest 1`.
 /// Existing verified entries are preserved while any modified or unrelated user files
-/// are never claimed.
+/// are never claimed. The caller holds the lock from `lock_install` on `lock`, an empty
+/// file: Windows lets nobody read it through another handle, so it is listed unread.
 pub(crate) fn record_component_manifest(
     component_dir: &Path,
+    lock: &str,
     files: &[String],
     dirs: &[String],
 ) -> Result<()> {
@@ -379,6 +381,8 @@ pub(crate) fn record_component_manifest(
         }
     };
 
+    ensure!(valid_manifest_relpath(lock), "invalid component manifest path {lock}");
+    file_entries.insert(lock.to_string(), format!("{:x}", Sha256::digest(b"")));
     for rel in files {
         ensure!(valid_manifest_relpath(rel), "invalid component manifest path {rel}");
         ensure!(safe_manifest_ancestors(component_dir, rel), "unsafe component manifest parent for {rel}");
@@ -584,21 +588,21 @@ mod tests {
     fn component_manifest_records_verified_files_and_drops_user_edits() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("0.9.0/lib"))?;
-        fs::write(root.path().join("0.9.0.setup-lock"), b"")?;
+        let lock = "0.9.0.setup-lock";
+        let _held = lock_install(&root.path().join("0.9.0.setup"))?;
         fs::write(root.path().join("0.9.0/lib/reader.so"), b"original")?;
         fs::write(root.path().join("0.9.0/my layer.usda"), b"user file")?;
 
         record_component_manifest(
             root.path(),
-            &[
-                "0.9.0.setup-lock".to_string(),
-                "0.9.0/lib/reader.so".to_string(),
-            ],
+            lock,
+            &["0.9.0/lib/reader.so".to_string()],
             &["0.9.0".to_string()],
         )?;
         let first = fs::read_to_string(root.path().join(".vork-installed"))?;
         assert!(first.starts_with("vork\nvork-manifest 1\n"));
         assert!(first.contains("0.9.0/lib/reader.so\n"));
+        assert!(first.contains(&format!("F {:x} {lock}\n", Sha256::digest(b""))));
         assert!(first.contains("D - 0.9.0/lib\n"));
         assert!(!first.contains("my layer.usda"));
 
@@ -608,6 +612,7 @@ mod tests {
         fs::write(root.path().join("0.9.0.setup-state"), b"ready")?;
         record_component_manifest(
             root.path(),
+            lock,
             &["0.9.0.setup-state".to_string()],
             &[],
         )?;
@@ -617,7 +622,7 @@ mod tests {
         assert!(!second.contains("0.9.0/lib/reader.so"));
         assert!(!second.contains("my layer.usda"));
 
-        assert!(record_component_manifest(root.path(), &["../escape".to_string()], &[]).is_err());
+        assert!(record_component_manifest(root.path(), lock, &["../escape".to_string()], &[]).is_err());
         Ok(())
     }
 

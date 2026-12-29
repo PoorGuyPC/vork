@@ -112,10 +112,10 @@ pub(super) fn read(input: &mesh::MeshInput<'_>, prim: usize, kind: &str) -> Resu
     let path = &input.scene.paths[prim];
     let dimension = |field: &CStr, default| -> Result<f64> {
         if stage.time_samples(prim, Some(field))?.len() > 1 {
-            visible_loss(
+            loss(
                 input.file,
                 path,
-                field,
+                field.to_str()?,
                 "Showing the stage-start dimension. Bake animated dimensions to a Mesh.",
             );
         }
@@ -131,11 +131,11 @@ pub(super) fn read(input: &mesh::MeshInput<'_>, prim: usize, kind: &str) -> Resu
         "Y" => |[x, y, z]| [x, z, -y],
         "Z" => |p| p,
         axis => {
-            visible_loss(
+            loss(
                 input.file,
                 path,
-                c"axis",
-                &format!("Skipping {kind} with invalid axis {axis:?}. Use X, Y or Z."),
+                "axis",
+                format!("Skipping {kind} with invalid axis {axis:?}. Use X, Y or Z."),
             );
             return Ok(None);
         }
@@ -184,10 +184,10 @@ pub(super) fn read(input: &mesh::MeshInput<'_>, prim: usize, kind: &str) -> Resu
         }
     }
     if shape.points.is_empty() {
-        visible_loss(
+        loss(
             input.file,
             path,
-            c"dimensions",
+            "dimensions",
             "Skipping a shape with invalid or collapsed dimensions. Author finite, positive dimensions.",
         );
         return Ok(None);

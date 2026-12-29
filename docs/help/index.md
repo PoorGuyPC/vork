@@ -95,7 +95,7 @@ Node {
   audio.file: file-path|null; mono/stereo; relative to scene; omitted = movie soundtracks and children
   audio.gain: number = 1; linear amplitude over source plus children; default 1; keyable
   children: node[] = []
-  clip-path: node-name|null; 2D; that node's shape, in this node's coordinates, clips this node; it is not painted itself
+  clip-path: node-name|null; 2D; that node's shape, by its fill-rule and in this node's coordinates, clips this node; it is not painted itself
   composition: composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent
   extras: object|null; free-form JSON for tools, such as their own IDs; rendering ignores it; read back with ask field nodes.NAME.extras; a session open that changes only extras keeps the installation (reuse: reused)
   filter: string|null; 2D; blur(), brightness(), contrast(), drop-shadow(), grayscale(), hue-rotate(), invert(), opacity(), saturate(), sepia(); nonzero lengths require px; blur length is the Gaussian standard deviation before transforms
@@ -213,7 +213,7 @@ Scene geometry: {std: NAME, ...options}; omit name: the table key or inline posi
 
 <!-- generated-shapes:end -->
 <!-- member scene.$schema -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.7/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.8/packages/ts/scene.schema.json"
 The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 <!-- /member -->
 

@@ -58,6 +58,8 @@ impl Part {
         for primitive in mesh.primitives().filter(import::is_triangle_primitive) {
             let source = import::TrianglePositions::read(&primitive, buffers)?;
             let base = u32::try_from(part.positions.len())?;
+            let rows = if primitive.get(&gltf::Semantic::Normals).is_some() { source.positions.len() } else { source.indices.len() };
+            import::memory::admit(format_args!("Primitive {}", primitive.index()), &[(rows, 24 + 4), (source.indices.len(), 4)])?;
             let first = authored;
             authored = first
                 .checked_add(u32::try_from(source.positions.len())?)

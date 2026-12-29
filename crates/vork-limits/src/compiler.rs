@@ -30,3 +30,8 @@ pub const DRIVER_SECONDARY_WORKING_SET: u64 = 6 * GIB;
 pub const DRIVER_PATH_BYTES_PER_CODE_BYTE: u64 = 3072;
 pub const DRIVER_PATH_MAX_WORKING_SET: u64 = 9 * GIB;
 pub const DRIVER_CONTROL_WORKING_SET: u64 = 4 * GIB;
+/// Compiler service memory per byte of Metal source, for every stage. The
+/// Metal HAL measured this and applies it to its own service limit
+/// (`compile_admission.rs`); `pipelines.rs` checks that both agree. The
+/// envelopes above are measurements of NVIDIA's driver, which needs far more.
+pub const METAL_COMPILER_BYTES_PER_SOURCE_BYTE: u64 = 2_448;

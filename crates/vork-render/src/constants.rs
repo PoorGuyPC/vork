@@ -1,5 +1,11 @@
 //! Renderer implementation constants. Scene defaults live in vork_scene::v2 (constants.rs).
-pub use vork_slang::registry::{FLAG_DOUBLE_SIDED,FLAG_VERTEX_ALPHA,FLAG_UV_SECOND,FLAG_UV_BASIS,DEFORM_GROUP,MORPH_FLOATS,CLUSTER_GROUP,REFLECTIONS_OFF,REFLECTIONS_RAY,LTC_SIZE,OUTPUT_GPU_COLOR,OUTPUT_COLOR_PLANE,OUTPUT_DEPTH_IDS,OUTPUT_NORMALS,OUTPUT_MOTION,CLUSTER_LIST_HEADER,LIGHT_SHADOW_OFFSET_WORDS,OUTPUT_FLOAT_COLOR,OUTPUT_FLOAT_DEPTH,OUTPUT_FLOAT_NORMALS,OUTPUT_FLOAT_MOTION,OUTPUT_FLOAT_NOISY,FLOAT_COLOR_PLANE,FLOAT_DEPTH_PLANE,FLOAT_NORMAL_PLANE,FLOAT_MOTION_PLANE,MATERIAL_ATTRIBUTE_FLAG,RAY_CAMERA,RAY_SHADOW,RAY_DIFFUSE,RAY_SPECULAR,RAY_TRANSMISSION,RAY_VOLUME,RAY_GI_OCCLUDER,RAY_SHADOW_SOLID,RAY_SLOT_WORDS,RAY_SHADOW_TABLE_WORD,RAY_OPAQUE_SOLID_OWNER,SHADOW_BOUND_NODE_WORDS,RAY_HIT_RECORD_WORDS,RAY_HIT_BUFFERS,VISIBILITY_SLOTS,VISIBILITY_KEY_WORDS,VISIBILITY_REFLECTION_WORDS,VISIBILITY_DIFFUSION_WORDS,REFLECTION_CLASSES,REFLECTION_BATCH_SAMPLES,REFLECTION_MERGED_SLOTS,REFLECTION_DISPATCH_PIXELS,PATH_BOUNDARY_OVERFLOW,PATH_BOUNDARY_AMBIGUOUS,MATERIAL_TAP_WORDS,LIGHT_CONTRIBUTION_WORD,LIGHT_RAY_WORD,LIGHT_RAY_LINK_WORD,LIGHT_RAY_SHADOWED,LIGHT_RAY_SHADOWED_BY_ALL,LIGHT_GROUP_WORD,SAMPLE_LATTICE_RATIO,LIGHT_LINK_WORD,LIGHT_LINK_ALL,MEDIUM_BOUND_WORDS,PATH_SOLID_WORDS,FLAG_VERTEX_COLOR,PROBE_VEC4S,PROBE_VISIBILITY_SIDE,PROBE_RADIANCE_SIDE,PROBE_RADIANCE_TEXELS,PROBE_RADIANCE_PAIRS,PROBE_RADIANCE_SH_PAIRS,PROBE_DISPATCH_WIDTH,PROBE_GROUP};
+pub use vork_slang::registry::{FLAG_DOUBLE_SIDED,FLAG_VERTEX_ALPHA,FLAG_UV_SECOND,FLAG_UV_BASIS,FLAG_UV_CONSTANT,FLAG_CLAMP_U,FLAG_CLAMP_V,DEFORM_GROUP,DISPATCH_ROW,MORPH_FLOATS,CLUSTER_GROUP,REFLECTIONS_OFF,REFLECTIONS_RAY,LTC_SIZE,OUTPUT_GPU_COLOR,OUTPUT_COLOR_PLANE,OUTPUT_DEPTH_IDS,OUTPUT_NORMALS,OUTPUT_MOTION,CLUSTER_LIST_HEADER,LIGHT_SHADOW_OFFSET_WORDS,OUTPUT_FLOAT_COLOR,OUTPUT_FLOAT_DEPTH,OUTPUT_FLOAT_NORMALS,OUTPUT_FLOAT_MOTION,OUTPUT_FLOAT_NOISY,FLOAT_COLOR_PLANE,FLOAT_DEPTH_PLANE,FLOAT_NORMAL_PLANE,FLOAT_MOTION_PLANE,MATERIAL_ATTRIBUTE_FLAG,RAY_CAMERA,RAY_SHADOW,RAY_DIFFUSE,RAY_SPECULAR,RAY_TRANSMISSION,RAY_VOLUME,RAY_GI_OCCLUDER,RAY_SHADOW_SOLID,RAY_SLOT_WORDS,RAY_SHADOW_TABLE_WORD,RAY_OPAQUE_SOLID_OWNER,SHADOW_BOUND_NODE_WORDS,RAY_HIT_RECORD_WORDS,RAY_HIT_BUFFERS,VISIBILITY_SLOTS,VISIBILITY_KEY_WORDS,VISIBILITY_REFLECTION_WORDS,VISIBILITY_DIFFUSION_WORDS,REFLECTION_CLASSES,REFLECTION_BATCH_SAMPLES,REFLECTION_MERGED_SLOTS,REFLECTION_DISPATCH_PIXELS,PATH_BOUNDARY_OVERFLOW,PATH_BOUNDARY_AMBIGUOUS,MATERIAL_TAP_WORDS,LIGHT_CONTRIBUTION_WORD,LIGHT_RAY_WORD,LIGHT_RAY_LINK_WORD,LIGHT_RAY_SHADOWED,LIGHT_RAY_SHADOWED_BY_ALL,LIGHT_GROUP_WORD,SAMPLE_LATTICE_RATIO,LIGHT_LINK_WORD,LIGHT_LINK_ALL,MEDIUM_BOUND_WORDS,PATH_SOLID_WORDS,FLAG_VERTEX_COLOR,PROBE_VEC4S,PROBE_VISIBILITY_SIDE,PROBE_RADIANCE_SIDE,PROBE_RADIANCE_TEXELS,PROBE_RADIANCE_PAIRS,PROBE_RADIANCE_SH_PAIRS,PROBE_DISPATCH_WIDTH,PROBE_GROUP};
+/// Workgroups per row, and rows, of a dispatch over `count` records. The shader's
+/// record is its position in the row plus `row * DISPATCH_ROW * group`.
+pub(crate) fn group_rows(count: u32, group: u32) -> [u32; 2] {
+    let groups = count.div_ceil(group);
+    [groups.min(DISPATCH_ROW), groups.div_ceil(DISPATCH_ROW)]
+}
 /// quality/performance setting: frame slots in flight.
 pub const FRAMES_IN_FLIGHT: usize = 3;
 
@@ -22,13 +28,9 @@ pub(crate) const METAL_BATCH_SAMPLES: usize = 64;
 pub(crate) const POSITIVE_EPSILON_F64: f64 = 1e-20;
 /// physical/derived: Rec.709 linear RGB luminance coefficients for its primaries and D65 white.
 pub(crate) use vork_scene::v2::LUMINANCE_REC709;
-/// Texture-cache codec settings: high-quality UASTC, low search effort for first-use latency.
-pub(crate) const TEXTURE_COMPRESSION_QUALITY: i32 = 100;
-pub(crate) const TEXTURE_COMPRESSION_EFFORT: i32 = 1;
-/// Amortize scoped-thread startup over at least 64K output texels; tiny mips stay serial.
-#[cfg(target_arch = "x86_64")]
+/// Amortize scoped-thread startup over at least 64K output texels.
 pub(crate) const TEXTURE_MIP_TEXELS_PER_WORKER: usize = 64 * 1024;
-/// BC7 and ASTC 4x4 both encode sixteen texels into sixteen bytes.
+/// BC7 encodes sixteen texels into sixteen bytes.
 pub(crate) const TEXTURE_BLOCK_EDGE: u32 = 4;
 pub(crate) const TEXTURE_BLOCK_BYTES: u32 = 16;
 /// DirectXTex BC7 cooperative search ABI; checked against Slang reflection.
@@ -36,8 +38,17 @@ pub(crate) const TEXTURE_BC7_GROUP_SIZE: u32 = 64;
 /// Install allocation bound: stream cold BC7 preparation through a two-slot in-flight
 /// ring sharing one GPU mip/search workspace.
 pub(crate) const TEXTURE_PREPARATION_IN_FLIGHT: usize = 2;
+/// Decoded pixels that may wait for the GPU: two 8K images, so decoding stays ahead
+/// without holding a whole scene uncompressed.
+pub(crate) const TEXTURE_PREPARATION_WAITING_BYTES: usize = 512 << 20;
+/// Scene images read and decoded ahead of the installer: threads, and the memory they may hold.
+pub(crate) const TEXTURE_READ_AHEAD_THREADS: usize = 8;
+pub(crate) const TEXTURE_READ_AHEAD_BYTES: usize = 512 << 20;
+/// A BC7 piece: two megapixels, a few hundredths of a second on an M2. The search buffers hold one
+/// piece whatever the image's size, and each piece is a submission of its own, so that a large
+/// image never holds the GPU, and with it the screen, for long.
+pub(crate) const TEXTURE_BC7_PIECE_BLOCKS: u32 = 1 << 17;
 /// Keep SIMD alpha refinement parallel through small edge-heavy mip levels.
-#[cfg(target_arch = "x86_64")]
 pub(crate) const TEXTURE_BC7_ALPHA_BLOCKS_PER_WORKER: usize = 256;
 /// derived: maximum finite IEEE-754 binary16 value (2-2^-10)*2^15.
 pub(crate) const HALF_FLOAT_MAX: f32 = 65504.;
@@ -215,6 +226,10 @@ pub(crate) const PROBE_SPACING: f32 = 1.;
 /// Initial angular cell size for retries under verified native memory pressure (radians).
 pub(crate) const PROBE_ANGULAR_SPACING: f32 = 1. / 4.;
 
+/// Pipeline sets a kept session holds on to after the last scene that used them, so that going back to a
+/// recent version of a material compiles nothing. Older ones are read from the disk cache.
+pub(crate) const UNUSED_PIPELINE_SETS: usize = 8;
+
 /// Fixed store ceiling (16 GiB), further limited by filesystem headroom.
 pub(crate) const DISK_CACHE_BUDGET: u64 = 16 * 1024 * 1024 * 1024;
 /// One clip's simulation checkpoints plan for a quarter of the disk cache.
@@ -223,6 +238,8 @@ pub(crate) const SIMULATION_CHECKPOINT_SHARE: u64 = 4;
 pub(crate) const DISK_CACHE_HEADROOM_DIVISOR: u64 = 2;
 /// Fraction of the budget cleared as headroom when an overflowing write triggers eviction.
 pub(crate) const DISK_CACHE_EVICT_HEADROOM_DIVISOR: u64 = 8;
+/// Compiled programs read this recently leave the disk cache only for other programs.
+pub(crate) const PROGRAM_IN_USE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One GPU flight plus two consumer flights share one output ring; preserves CPU write overlap.
 pub(crate) const OUTPUT_RING_DEPTH: usize = 3;

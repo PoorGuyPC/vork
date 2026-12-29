@@ -22,7 +22,7 @@
   ],
   "clip_count": 1,
   "warnings": [
-    {"code": "gltf_instancing", "requested": {"file": "./front.glb", "node": 0, "name": "Front +Z", "extension": "EXT_mesh_gpu_instancing"}, "dropped": "instance placements are ignored; using the node's mesh once. Export separate mesh nodes instead of EXT_mesh_gpu_instancing."}
+    {"code": "asset_import", "requested": {"file": "./front.glb", "path": "/nodes/#0/Front +Z", "field": "EXT_mesh_gpu_instancing"}, "dropped": "Showing the node's mesh once, without its instance placements. Export separate mesh nodes."}
   ],
   "warning_count": 1
 }

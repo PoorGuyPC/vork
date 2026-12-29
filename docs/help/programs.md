@@ -176,7 +176,12 @@ Binding counts and grid dimensions are runtime values and cannot be used as cons
 Every compute binding also has previous_<binding>_load(index) and _count, with its
 ordinary element type. These read the state before the whole scheduled tick, including
 when several ordered simulation steps write that binding. Initialization reads the initial
-buffer bytes; the first simulation step reads initialized S0. Frame schedules use nominal frame time. These accessors are read-only and use the
+buffer bytes; the first simulation step reads initialized S0. Frame schedules use nominal frame time. Under motion blur, one that writes
+rows of instances or points, or deforms a mesh, also runs at every shutter sample: c.time is that
+sample's time, while c.frame and loaded state stay the frame's. To blur, compute positions from
+c.time, or multiply each step added to a stored position by c.dt, which then ends at the sample
+(position += velocity * c.dt). A position from c.frame, or a stored step without c.dt, stays
+sharp, usually with a warning. These accessors are read-only and use the
 existing binding; they add no checkpoint state.
 
 EnvironmentContext: normalized direction, time (seconds), camera (camera escape versus lighting).

@@ -44,7 +44,7 @@ impl Args {
             } else {
                 self.questions.as_bytes().to_vec()
             };
-            let questions = serde_json::from_slice(vork_scene::diagnostics::without_bom(&bytes))
+            let questions = vork_scene::diagnostics::read_options(vork_scene::diagnostics::without_bom(&bytes))
                 .context("ask: supply a JSON list directly or use - to read stdin")
                 .context(vork_render::failure::FailureKind::Usage)?;
             let call = vork_scene::CallOverrides::resolve(self.set.iter().cloned())

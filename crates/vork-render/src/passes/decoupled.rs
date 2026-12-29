@@ -1465,6 +1465,10 @@ impl Install {
         })
     }
 
+    pub(crate) fn rescale_budgets(&self, ratio: f64) {
+        for budget in self.evaluation_budget.iter().flatten().chain(&self.compose_budget) { budget.rescale(ratio); }
+    }
+
     pub(crate) fn reset_budgets(&mut self) {
         self.evaluation_budget = std::array::from_fn(|_| (0..self.materials).map(|_| Default::default()).collect());
         self.compose_budget = Default::default();

@@ -45,7 +45,16 @@ public struct PreparedEvalSite {
     public uint input_base;
 };
 
-public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site) {
+struct EvalSlotCoverage : ISlotCoverage {
+    uint at;
+    uint masks;
+    __init(uint at, uint masks) { this.at = at; this.masks = masks; }
+    uint words() { return masks; }
+    uint word(uint index) { return slots[at + REG_VISIBILITY_KEY_WORDS + index]; }
+};
+
+// `again`: at a covered sample, because the middle of the slot missed (slot_opacity_use, surface.slang).
+public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site, bool again = false) {
     site = (PreparedEvalSite)0;
     if (evaluation_allocator[REG_CAMERA_EVALUATION_COUNT] > evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) { return false; }
     if ((shader_errors[3] | shader_errors[REG_CAMERA_VISIBILITY_OVERFLOW_WORD] | shader_errors[REG_CAMERA_FRAGMENT_OVERFLOW_WORD]) != 0u) { return false; }
@@ -66,12 +75,13 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site) {
     if (direct_keys) { eval_pixel_key = visibility_keys.Load(int4(pixel, 0, 0)); }
     let at = evaluation_bins[entry + 1u];
     if (camera_config.screen != 0u && camera_config.lit != 0u && !eval_transparent_slot(at)) { return false; }
-    let sample = evaluation_bins[entry + 2u];
+    var sample = evaluation_bins[entry + 2u];
     let output = evaluation_bins[entry + 3u];
     if (output >= evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) { return false; }
     let samples = camera_config.samples == 1u ? 1u : frame.sampling.w;
     let meta_words = samples == 1u ? REG_CAMERA_SINGLE_METADATA_WORDS : REG_CAMERA_EVALUATION_METADATA_WORDS;
     let layout = SlotLayout(w * h, samples, camera_config.packet_pixels, camera_config.packet_first_pixel);
+    if (again && !direct_keys && sample == 0xffffffffu) { sample = first_covered_sample(EvalSlotCoverage(at, layout.masks)); }
     let metadata = layout.record(at, direct_keys) * meta_words;
     let shading_count = evaluation_metadata[metadata + 2u];
     let centroid = samples == 1u ? eval_visibility_lattice(0u) - .5
@@ -93,6 +103,7 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site) {
     let grad = (record.tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u;
     var hs = triangle_point(st.t, st.primitive, b, direction, float2(2.) / float2(size), grad);
     hs.k.material_filter = footprint;
+    hs.k.opacity_use = slot_opacity_use(eval_transparent_slot(at), again);
     surface_material_context(hs.v, hs.k);
     let geometric = surface_geometric(hs.v, hs.entering);
     var s = (Surface)0;
@@ -111,6 +122,7 @@ public bool camera_eval_prepare(uint3 gid, out PreparedEvalSite site) {
     site.k = hs.k;
     site.local_eval = local_eval;
     site.input_base = record.tag.w;
+    material_texture_scale = program_texture_scale(record_idx, hs.k.opacity_use);
     return true;
 }
 

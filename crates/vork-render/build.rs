@@ -109,8 +109,6 @@ fn main() {
         println!("cargo:rerun-if-changed={file}");
         textures.update(&fs::read(file).unwrap());
     }
-    hash_tree(Path::new("../../vendor/basisu_c_sys"), &mut textures);
-    println!("cargo:rerun-if-changed=../../vendor/basisu_c_sys");
     hash_tree(Path::new("shaders/third_party/directxtex"), &mut textures);
     println!("cargo:rerun-if-changed=shaders/third_party/directxtex");
     println!(

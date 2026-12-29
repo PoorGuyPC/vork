@@ -350,6 +350,10 @@ pub(crate) struct SlangScene {
     /// No installed material can produce film, including secondary ray hits.
     pub(crate) surface_response: SurfaceResponse,
     pub(crate) surface_ranges: Option<[u32; 2]>,
+    /// Settings bits this installation never sets. Metal surface programs
+    /// built after the first submission hold their tests as constants.
+    #[cfg(target_os = "macos")]
+    pub(crate) unset: crate::passes::path::metal::Unset,
     /// One-based callable slots reached by ordinary, uncached material evaluation.
     pub(crate) direct_surface_slots: Vec<usize>,
     /// One-based authored program IDs reachable by shadow blocker, solid boundary,

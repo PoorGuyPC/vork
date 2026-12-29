@@ -375,8 +375,7 @@ pub(crate) fn expand_drawn_with_geometries(document: &serde_json::Map<String, Va
 
 pub fn load_scene(path: &Path) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)?;
-    let mut document =
-        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+    let mut document = vork_scene::diagnostics::read_options(vork_scene::diagnostics::without_bom(&bytes))?;
     expand_scene(&mut document, path.parent().unwrap_or(Path::new(".")))?;
     Ok(serde_json::value_to_vec(&document)?)
 }

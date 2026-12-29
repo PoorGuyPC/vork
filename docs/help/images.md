@@ -3,6 +3,9 @@ For a first motion-graphics clip, see vork help 2d.
 image.color_space overrides embedded colour tags. Untagged Radiance HDR (.hdr)
 and OpenEXR (.exr) use Linear Rec.709. Untagged PNG and TIFF use sRGB at both
 8 and 16 bits, and untagged JPEG uses sRGB. IES stores linear intensity.
+A movie without a matrix tag (color_space in ffprobe) is read as BT.709 if it is at least
+1280 pixels wide or more than 576 high, otherwise as BT.601. The stored size counts,
+before pixel aspect. To change that, tag the file.
 Use Non-Color for data. An sRGB image's alpha stays linear, so std/openpbr can
 read channel "a" as data from the same image that supplies colour.
 Canvas PQ/HLG footage maps to SDR (100-nit nominal white) via FFmpeg’s clip tone map
@@ -12,6 +15,7 @@ Camera textures inherit shot profile/timing. Worlds and canvases can nest; bind
 a canvas picture via image.render.root and image.render.resolution to a mesh
 material. Resolution is fixed.
 For nested canvas fields, see vork help nodes.
+An image file is read by its contents, whatever its name ends in.
 Missing sampled images (including environments) warn with the filename and use one magenta texel;
 corrupt images, IES and colour-transform data refuse. 16-bit integer and float
 inputs skip block compression and use half-float precision.
@@ -29,6 +33,8 @@ frame patterns. VP8/VP9 alpha uses FFmpeg libvpx.
 <!-- generated-limits:start -->
 A footage sequence field accepts a padding width of up to 20 digits.
 <!-- generated-limits:end -->
+Cut-outs in a sequence or movie mix in the colour of their clear pixels at a distance: leaves saved over black
+darken. Fill clear pixels with the colour beside them (alpha stays 0). A single PNG with its own alpha needs no such care.
 Animate image.time (seconds into clip) at ["images",name,"time"]; default node
 clock or scene time without one. Canvas fills and strokes use ordinary image binding.
 Sequence time zero is the first file. Sequences use render.fps unless the first EXR supplies

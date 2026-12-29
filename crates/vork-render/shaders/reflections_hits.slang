@@ -82,7 +82,7 @@ uint secondary_sample_count() {return uint(frame.temporal.y)*max(frame.sampling.
 #include "secondary_hit_lighting.slang"
 bool reflection_coverage_priority(uint object) {
     let record=material_records[objects[object].material_index];
-    return record.tag.x!=0u || record.extra.y>0.;
+    return record.tag.x!=0u || material_coverage(record).partial();
 }
 
 // Both traversals call this only for candidates at the same ray distance.

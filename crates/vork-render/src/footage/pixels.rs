@@ -61,7 +61,7 @@ pub(super) fn seek_input(command: &mut Command) {
 pub(super) fn configure(
     command: &mut Command,
     tick: &Rational,
-    filter: Option<&str>,
+    filters: &[&str],
     sought: bool,
     records: &str,
 ) {
@@ -87,7 +87,7 @@ pub(super) fn configure(
     // Rawvideo carries only pixels. Give the output muxer increasing times even
     // when display timestamps repeat or packet offsets go backwards in B frames.
     chain.push_str("settb=1/1,setpts=N");
-    if let Some(filter) = filter {
+    for filter in filters {
         chain.push(',');
         chain.push_str(filter);
     }

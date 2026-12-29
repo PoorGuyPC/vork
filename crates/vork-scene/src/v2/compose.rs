@@ -183,7 +183,7 @@ impl Scene {
                 }
             };
             let part = match space { Space::World => self.world_part(name, resolution)?, Space::Canvas => self.composition_scene(name, resolution)? };
-            part.validate_content(true).with_context(|| format!("node {name:?}"))?;
+            part.validate_with_camera(true, true).with_context(|| format!("node {name:?}"))?;
         }
         Ok(())
     }

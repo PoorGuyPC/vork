@@ -856,7 +856,7 @@ impl Export {
             })
             .transpose()?;
         let mut selected = selected_subtree(&nodes, root);
-        let payload: BTreeSet<_> = selected.iter().copied().collect();
+        let mut payload: BTreeSet<_> = selected.iter().copied().collect();
         if let Some(root) = root
             && let Some((frame, _, _)) = buffers::subtree_placement(&nodes, root)
         {
@@ -870,8 +870,6 @@ impl Export {
         let mut placement_frames = selected.iter().copied().filter(|&i| {
             matches!(nodes[i].node.kind, NodeKind::Node { instances: Some(_) })
         }).collect::<Vec<_>>();
-        ensure!(placement_frames.is_empty() || !animated,
-            "export instanced subtrees at a still time; glTF animation export for placements is not built yet");
         if self.root.is_none()
             && !nodes.iter().any(|n| {
                 matches!(
@@ -926,7 +924,7 @@ impl Export {
                             "material {material}.{input}: author a numeric base value before export"
                         )
                     })?;
-                    animation::Sample::numeric(vec![0.; p.default.len().max(1)])
+                    animation::Sample::numeric(animation::unwritten_openpbr_input(p))
                 }
                 _ => bail!(
                     "material {material}.{input}: freeze resource/enum animation to a numeric value before exporting"
@@ -954,12 +952,28 @@ impl Export {
         plan.mark_nodes(&mut bind_nodes, 0)?;
         let mut samples = plan.samples();
         plan.sample_request_into(time, request, &mut samples)?;
-        if !animated {
-            // Scatter prototypes can live under an inactive authoring node.
-            // Their placed copies have their own clocks in the evaluated hierarchy.
-            selected.retain(|&i| !plan.absent(&samples, i));
-            placement_frames.retain(|&i| !plan.absent(&samples, i));
+        if selected.iter().any(|&i| plan.presence_can_vary(i)) {
+            // A node that is absent at the exported time, or in every exported frame, has no part in the asset.
+            // Scatter prototypes can live under an inactive authoring node: their placed copies have their own
+            // clocks in the evaluated hierarchy.
+            ensure!(
+                !animated || (selected.len() as u64) * (u64::from(end - start) + 1) <= MAX_EXPORT_NODE_SAMPLES,
+                "animation exceeds {MAX_EXPORT_NODE_SAMPLES} node samples; select a smaller subtree or shorter range"
+            );
+            let mut present = BTreeSet::new();
+            let mut at = plan.samples();
+            for frame in start..=end {
+                let request = if animated { vork_time::Request::Frame(frame, scene.render.fps) } else { request.clone() };
+                plan.sample_request_into(request.numeric()?, &request, &mut at)?;
+                present.extend(selected.iter().copied().filter(|&i| !plan.absent(&at, i)));
+                if present.len() == selected.len() { break; }
+            }
+            selected.retain(|i| present.contains(i));
+            payload.retain(|i| present.contains(i));
+            placement_frames.retain(|i| present.contains(i));
         }
+        ensure!(placement_frames.is_empty() || !animated,
+            "export instanced subtrees at a still time; glTF animation export for placements is not built yet");
         for (binding, value) in plan.material_values(&samples, 0.) {
             let (material, input) = &material_keys[binding.parameter];
             let value = match value {
@@ -1062,20 +1076,8 @@ impl Export {
                 qualify_node(&mut w, &nodes, i, has_sound);
             }
             let parent = nodes[i].parent.and_then(|p| map.get(&p).copied());
-            let local = if parent.is_some() {
-                worlds[nodes[i].parent.unwrap()].inverse() * worlds[i]
-            } else {
-                worlds[i]
-            };
-            let (scale, rotation, translation) = local.to_scale_rotation_translation();
-            ensure!(
-                local.is_finite()
-                    && local.abs_diff_eq(
-                        Mat4::from_scale_rotation_translation(scale, rotation, translation),
-                        1e-4
-                    ),
-                "node {address}: singular transform or shear; bake the transform into geometry before exporting"
-            );
+            let (scale, rotation, translation) = local_trs(&nodes[i], worlds[i], nodes[i].parent.filter(|_| parent.is_some()).map(|p| worlds[p]))
+                .with_context(|| format!("node {address}: singular transform or shear; bake the transform into geometry before exporting"))?;
             let mut node = json!({"name":address,"translation":translation.to_array(),"rotation":rotation.to_array(),"scale":scale.to_array(),"extras":{"vork_source":address}});
             // External skin dependencies contribute transforms, not unrelated
             // camera/light/mesh payloads (which may themselves need other joints).
@@ -1622,46 +1624,50 @@ impl Export {
         }
         let mut animations = Vec::new();
         if animated {
-            // Core glTF admits node TRS only. Never freeze other keyed values in a clip.
-            for layer in &scene.animation {
-                ensure!(
-                    layer.clip.is_none(),
-                    "imported clips require native expanded nodes before animation export"
-                );
-                for track in layer.tracks.iter().flatten() {
-                    let trs = matches!(track.path.as_slice(), [root, _, field] if root == "nodes" && ["translation", "rotation", "scale"].contains(&field.as_str()));
-                    let weight = matches!(track.path.as_slice(), [root, _, field] if root == "animation" && field == "weight");
-                    ensure!(
-                        trs || weight
-                            || matches!(track.path.as_slice(),[root,_,rig,_,field] if root=="nodes" && rig=="rig" && field=="weight"),
-                        "animation {:?}: core glTF cannot animate this property; remove the track or export a snapshot",
-                        track.path
-                    );
-                }
-            }
+            // Core glTF admits node TRS only. Never freeze other keyed values in a clip. Visibility and presence
+            // are checked at every exported frame, and a node clock's speed only times the motion.
+            let index: std::collections::HashMap<&str, usize> = bind_nodes.iter().enumerate()
+                .filter(|(_, n)| !n.node.name.is_empty()).map(|(i, n)| (n.node.name.as_str(), i)).collect();
+            let exported = |name: &str| index.get(name).is_none_or(|i| payload.contains(i));
             let mut modes = BTreeMap::new();
             let mut key_times = Vec::new();
             let mut equivalent = self.root.is_none()
                 && targets.order.is_empty()
-                && scene.animation.len() <= 1
                 && bind_nodes
                     .iter()
                     .all(|n| n.node.transform.scale.iter().all(|s| *s > 0.));
-            for layer in &scene.animation {
-                equivalent &= layer.weight == 1.
-                    && matches!(layer.blend, v2::Blend::Replace)
-                    && layer.offset == 0.
-                    && layer.speed == 1.
-                    && !layer.looping;
-                for track in layer.tracks.iter().flatten() {
-                    let [root, name, field] = track.path.as_slice() else {
-                        equivalent = false;
-                        continue;
+            // The plan holds the scene's layers and then each node's own, in the order the tracks resolve in.
+            let mut authored = scene.resolved_tracks()?.into_iter();
+            for layer in &plan.layers {
+                ensure!(
+                    layer.source.clip.as_ref().is_none_or(|clip| !exported(&clip.target)),
+                    "imported clips require native expanded nodes before animation export"
+                );
+                let plain = layer.source.weight == 1.
+                    && matches!(layer.source.blend, v2::Blend::Replace)
+                    && layer.source.offset == 0.
+                    && layer.source.speed == 1.
+                    && !layer.source.looping
+                    && layer.owner_node.is_none_or(|owner| !plan.under_clock(owner));
+                for (track, target) in authored.by_ref().take(layer.tracks.len()) {
+                    use v2::{NodeProperty as P, TrackTarget as T};
+                    let field = match &target {
+                        // An aim or a rig that follows it already makes the clip a sampled one.
+                        T::Node { node, .. } if !exported(node) => continue,
+                        T::Node { property: P::Translation, .. } => "translation",
+                        T::Node { property: P::Rotation, .. } => "rotation",
+                        T::Node { property: P::Scale, .. } => "scale",
+                        T::Node { property: P::Visibility(_) | P::Active, .. } => continue,
+                        T::Node { property: P::Speed | P::RigWeight(_), .. } | T::LayerWeight { .. } => {
+                            equivalent = false;
+                            continue;
+                        }
+                        _ => bail!(
+                            "animation {:?}: core glTF cannot animate this property; remove the track or export a snapshot",
+                            track.path
+                        ),
                     };
-                    if root != "nodes" {
-                        equivalent = false;
-                        continue;
-                    }
+                    let T::Node { node: name, .. } = target else { unreachable!("matched above") };
                     let mode = match track.interpolation {
                         v2::Interpolation::Step => "STEP",
                         v2::Interpolation::Linear => "LINEAR",
@@ -1670,9 +1676,7 @@ impl Export {
                             "LINEAR"
                         }
                     };
-                    if modes.insert((name.clone(), field.clone()), mode).is_some() {
-                        equivalent = false;
-                    }
+                    equivalent &= plain && modes.insert((name, field.to_owned()), mode).is_none();
                     match &track.values {
                         v2::Values::Inline(values) => {
                             if field == "rotation"
@@ -1807,27 +1811,10 @@ impl Export {
                     qualify_node(&mut w, &current, i, false);
                 }
                 for (&i, rows) in &mut tracks {
-                    let local = current[i]
-                        .parent
-                        .filter(|p| map.contains_key(p))
-                        .map_or(world[i], |p| world[p].inverse() * world[i]);
-                    let (s, mut r, t) = if equivalent {
-                        let transform = &current[i].node.transform;
-                        (
-                            Vec3::from_array(transform.scale),
-                            glam::Quat::from_array(transform.resolved_rotation()),
-                            Vec3::from_array(transform.translation),
-                        )
-                    } else {
-                        local.to_scale_rotation_translation()
-                    };
-                    ensure!(
-                        local.is_finite()
-                            && local
-                                .abs_diff_eq(Mat4::from_scale_rotation_translation(s, r, t), 1e-4),
-                        "node {} at clip time {clip_time}: animated shear/singular transform cannot be exported",
-                        current[i].node.name
-                    );
+                    let parent = current[i].parent.filter(|p| map.contains_key(p)).map(|p| world[p]);
+                    let (s, mut r, t) = local_trs(&current[i], world[i], parent)
+                        .with_context(|| format!("node {} at clip time {clip_time}: animated shear/singular transform cannot be exported",
+                            current[i].node.name))?;
                     if rows[1].last().is_some_and(|last| {
                         r.to_array()
                             .iter()
@@ -1880,7 +1867,7 @@ impl Export {
             }
             w.dispositions.push(json!({"source":"animation","disposition":if equivalent {"evaluated"} else {"approximated"},"interpolation_equivalent":equivalent,"key_time_quantization_max_seconds":quantization_max,"step_time_rounding":"toward earlier float to retain authored-boundary advancement","frame_start":start,"frame_end":end,"sample_rate":scene.render.fps,"clip_time_origin":0,"meaning":if equivalent {"composed TRS at source frames and authored breakpoints; source interpolation retained within float timestamp precision"} else {"composed TRS sampled at inclusive source frames; runtime layers and between-frame curves are not reconstructed"}}));
         }
-        if !animated && !scene.animation.is_empty() {
+        if !animated && !plan.layers.is_empty() {
             w.dispositions.push(json!({"source":"animation","disposition":"evaluated","meaning":"frozen static snapshot; no animation clip delivered"}));
         }
         let mut document = json!({"asset":{"version":"2.0","generator":"vork export"},"scene":0,"scenes":[{"nodes":roots}],"nodes":output});
@@ -2113,6 +2100,28 @@ fn visible_placement(matrix: &Mat4) -> bool {
     [matrix.x_axis, matrix.y_axis, matrix.z_axis].iter().all(|axis| axis.truncate() != Vec3::ZERO)
 }
 
+/// Use the same local channels for the initial node and every clip sample.
+/// Inverting a distant parent can lose a small offset, and a constant
+/// channel is omitted from the clip so the initial value must be exact.
+fn local_trs(node: &EvalNode, world: Mat4, parent: Option<Mat4>) -> Option<(Vec3, glam::Quat, Vec3)> {
+    if !world.is_finite() { return None; }
+    // Rig solving updates evaluated local channels. Only an aim changes
+    // the orientation in world space, and only on the node it targets.
+    if node.node.target.is_none() && (parent.is_some() || node.parent.is_none()) {
+        let t = &node.node.transform;
+        let q = glam::Quat::from_array(t.resolved_rotation()).normalize();
+        return q.is_finite().then(|| (Vec3::from_array(t.scale), q, Vec3::from_array(t.translation)));
+    }
+    let local = if let Some(parent) = parent {
+        // Aim leaves the origin untouched. Recover just the linear part.
+        let linear = glam::Mat3::from_mat4(parent).inverse() * glam::Mat3::from_mat4(world);
+        Mat4::from_translation(Vec3::from_array(node.node.transform.translation)) * Mat4::from_mat3(linear)
+    } else { world };
+    if !local.is_finite() { return None; }
+    let (s, r, t) = local.to_scale_rotation_translation();
+    animation::fk::exportable_trs(Mat4::from_scale_rotation_translation(s, r, t), local).then_some((s, r, t))
+}
+
 fn node_address(node: &EvalNode, index: usize) -> String {
     if node.node.name.is_empty() {
         format!("nodes[{index}]")
@@ -2146,9 +2155,9 @@ where
         w.issue(
             "visibility",
             &address(),
-            "renderer visibility/matte controls",
-            "refused; glTF has no equivalent visibility masks",
-            "remove visibility masks and matte flags, or select a visible subtree",
+            "hidden, absent or matte in an exported frame (visible, active, ray visibility, matte flags or their keys)",
+            "refused; core glTF cannot hide a node or show it for part of a clip",
+            "choose frames in which the node is drawn, set active:false to leave it out, remove ray masks and matte flags, or select a visible subtree",
             true,
         );
     }
@@ -2467,7 +2476,15 @@ mod tests {
             }
             assert_eq!(placements, expected);
         }
-        case.export(scene, Some("independent"), "independent.glb").run()?;
+        case.export(scene.clone(), Some("independent"), "independent.glb").run()?;
+        scene["nodes"][0]["active"] = json!(false);
+        let mut export = case.export(scene, None, "inactive-placements.glb");
+        export.frame_end = Some(2);
+        export.run()?;
+        let asset = import::open(&export.out)?;
+        let meshes = asset.nodes().filter(|n| n.mesh().is_some()).collect::<Vec<_>>();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].name(), Some("independent"));
         Ok(())
     }
 
@@ -3080,6 +3097,173 @@ mod tests {
         assert_eq!(values[at - 1], [0., 0., 0.]);
         assert_eq!(values[at], [2., 0., 0.]);
     }
+    /// The clip's report entry, and each animated node with its channel's interpolation, key times and values.
+    fn clip(e: &Export, report: &Value) -> (Value, Vec<(String, gltf::animation::Interpolation, Vec<f32>, Vec<[f32; 3]>)>) {
+        let entry = report["dispositions"].as_array().unwrap().iter().find(|d| d["source"] == "animation").unwrap().clone();
+        let file = import::open(&e.out).unwrap();
+        let data = import::buffers(&file.document, e.out.parent(), file.blob.clone()).unwrap();
+        let channels = file.animations().flat_map(|a| a.channels().collect::<Vec<_>>()).map(|channel| {
+            let reader = channel.reader(|b| Some(&data[b.index()]));
+            let gltf::animation::util::ReadOutputs::Translations(values) = reader.read_outputs().unwrap() else { panic!() };
+            (channel.target().node().name().unwrap().to_owned(), channel.sampler().interpolation(),
+                reader.read_inputs().unwrap().collect(), values.collect())
+        }).collect();
+        (entry, channels)
+    }
+    #[test]
+    fn an_animated_parent_keeps_its_childs_constant_offset() {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["nodes"][0]["translation"] = json!([1000000,0,0]);
+        scene["nodes"][0]["animation"] = json!([{"tracks":[
+            {"path":["translation"],"keys":[[0,[1000000,0,0]],[1,[0,0,0]]]}
+        ]}]);
+        scene["nodes"][0]["children"][0]["translation"] = json!([0.02,0,0]);
+        for name in ["constant.glb", "with-camera.glb"] {
+            if name == "with-camera.glb" {
+                scene["nodes"].as_array_mut().unwrap().push(json!({
+                    "type":"camera", "translation":[0,0,4], "target":[0,0,0]
+                }));
+            }
+            let mut e = c.export(scene.clone(), None, name);
+            e.frame_end = Some(24);
+            e.allow_losses.push("animation_resampling".into());
+            e.run().unwrap();
+            let file = import::open(&e.out).unwrap();
+            let child = file.nodes().find(|n| n.name() == Some("mesh")).unwrap();
+            assert_eq!(child.transform().decomposed().0, [0.02, 0., 0.]);
+            assert!(!file.animations().any(|a| a.channels().any(|ch|
+                ch.target().node().index() == child.index() && ch.target().property() == gltf::animation::Property::Translation)));
+        }
+    }
+
+    #[test]
+    fn a_small_animated_translation_survives_a_distant_parent() {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["nodes"][0]["translation"] = json!([128,0,0]);
+        scene["nodes"][0]["children"][0]["animation"] = json!([{"tracks":[
+            {"path":["translation"],"keys":[[0,[0.1,0,0]],[1,[0.2,0,0]]]}
+        ]}]);
+        let mut e = c.export(scene, None, "local.glb");
+        e.frame_end = Some(24);
+        let report = e.run().unwrap();
+        let (_, channels) = clip(&e, &report);
+        assert_eq!(channels[0].3[0], [0.1, 0., 0.]);
+    }
+
+    /// A node's own animation is in the clip like the scene's, and is called exact only when it is.
+    #[test]
+    fn a_nodes_own_animation_plays_in_the_clip_and_says_how_closely() {
+        let step = json!([{"path":["translation"],"interpolation":"STEP","keys":[[0,[0,0,0]],[0.37,[2,0,0]],[1,[3,0,0]]]}]);
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["nodes"][0]["children"][0]["animation"] = json!([{"tracks":step}]);
+        let mut e = c.export(scene.clone(), None, "own.glb");
+        e.frame_end = Some(24);
+        let report = e.run().unwrap();
+        let (entry, channels) = clip(&e, &report);
+        assert_eq!(entry["interpolation_equivalent"], true);
+        let [(node, mode, times, values)] = &channels[..] else { panic!("{channels:?}") };
+        assert_eq!((node.as_str(), *mode), ("mesh", gltf::animation::Interpolation::Step));
+        let at = times.iter().position(|t| *t == 0.37_f32.next_down()).unwrap();
+        assert_eq!([values[at - 1], values[at]], [[0., 0., 0.], [2., 0., 0.]]);
+
+        // Between two frames this motion is not what glTF would play: it needs the caller's word.
+        for edit in [json!([{"speed":2,"tracks":step}]), json!([{"tracks":[{"path":["translation"],"interpolation":"CUBICSPLINE",
+            "keys":[[0,[0,0,0],[0,0,0],[4,0,0]],[1,[0,0,0],[1,0,0],[0,0,0]]]}]}])] {
+            let mut scene = scene.clone();
+            scene["nodes"][0]["children"][0]["animation"] = edit;
+            let mut e = c.export(scene, None, "sampled.glb");
+            e.frame_end = Some(24);
+            assert!(format!("{:#}", e.run().unwrap_err()).contains("animation_resampling"));
+            e.allow_losses.push("animation_resampling".into());
+            let report = e.run().unwrap();
+            let (entry, channels) = clip(&e, &report);
+            assert_eq!(entry["interpolation_equivalent"], false);
+            assert_eq!(channels[0].1, gltf::animation::Interpolation::Linear);
+        }
+        let mut clocked = scene;
+        clocked["nodes"][0]["children"][0]["time"] = json!({"speed":2});
+        let mut e = c.export(clocked, None, "clocked.glb");
+        e.frame_end = Some(24);
+        assert!(format!("{:#}", e.run().unwrap_err()).contains("animation_resampling"));
+    }
+    #[test]
+    fn a_nodes_own_track_gltf_cannot_hold_is_refused_in_a_clip() {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["nodes"].as_array_mut().unwrap().push(json!({"type":"light","name":"lamp","shape":"point","energy":4,
+            "animation":[{"tracks":[{"path":["energy"],"keys":[[0,4],[1,0]]}]}]}));
+        let mut e = c.export(scene.clone(), None, "lamp.glb");
+        e.frame_end = Some(24);
+        assert!(format!("{:#}", e.run().unwrap_err()).contains("cannot animate this property"));
+        // The lamp is no part of this asset.
+        let mut e = c.export(scene, Some("mesh"), "mesh.glb");
+        e.frame_end = Some(24);
+        e.allow_losses.push("animation_resampling".into());
+        e.run().unwrap();
+    }
+    #[test]
+    fn a_clip_leaves_out_what_is_never_there_and_refuses_what_comes_and_goes() {
+        let c = Case::new();
+        let export = |active: Value, name: &str| {
+            let mut scene = triangle();
+            let mut extra = scene["nodes"][0]["children"][0].clone();
+            extra["name"] = json!("extra");
+            extra["active"] = active;
+            scene["nodes"][0]["children"].as_array_mut().unwrap().push(extra);
+            let mut e = c.export(scene, None, name);
+            e.frame_end = Some(24);
+            e.run().map(|_| import::open(&e.out).unwrap().nodes().filter_map(|n| n.name().map(str::to_owned)).collect::<Vec<_>>())
+        };
+        for (active, name) in [(json!(false), "never.glb"), (json!([5, 6]), "later.glb")] {
+            assert!(!export(active, name).unwrap().contains(&"extra".to_owned()));
+        }
+        assert!(export(json!([0, 9]), "throughout.glb").unwrap().contains(&"extra".to_owned()));
+        let error = format!("{:#}", export(json!([0.5, 9]), "arrives.glb").unwrap_err());
+        assert!(error.contains("extra") && error.contains("active"), "{error}");
+    }
+    /// Shear is judged against the node's own size: a tiny one is still shear, and rounding at a large one is not.
+    #[test]
+    fn placement_is_checked_at_the_nodes_own_scale() {
+        let c = Case::new();
+        let export = |parent: [f32; 3], name: &str| {
+            let mut scene = triangle();
+            scene["nodes"][0]["scale"] = json!(parent);
+            scene["nodes"][0]["rotation"] = json!([0.18257418, 0.36514837, 0.5477226, 0.73029673]);
+            scene["nodes"][0]["children"][0]["rotation"] = json!([0., 0., 0.38268343, 0.9238795]);
+            c.export(scene, Some("mesh"), name).run().map(drop)
+        };
+        for scale in [1e-4, 1., 7e3, 3e5] { export([scale; 3], "uniform.glb").unwrap(); }
+        // After a 45-degree rotation the two columns have dot product
+        // (300012² - 300000²)/2. Their normalized dot is about 4e-5.
+        // Uniform scale and the parent's rotation cannot cause that shear.
+        let error = export([300000., 300012., 300000.], "mild-shear.glb").unwrap_err();
+        assert!(format!("{error:#}").contains("shear"));
+        for scale in [1e-4_f32, 1., 7e3] {
+            assert!(format!("{:#}", export([scale, scale * 3., scale], "sheared.glb").unwrap_err()).contains("shear"));
+        }
+    }
+    /// A track that has not faded in yet leaves the input at its default, in the asset as in a picture.
+    #[test]
+    fn a_still_starts_an_unwritten_input_from_its_default() {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["materials"] = json!({"m":{"inputs":{}}});
+        scene["nodes"][0]["children"][0]["materials"] = json!(["m"]);
+        scene["animation"] = json!([{"weight":0.5,"tracks":[
+            {"path":["materials","m","inputs","base_color"],"keys":[[0,[0,0,0]]]},
+            {"path":["materials","m","inputs","specular_roughness"],"keys":[[0,0.7]]}
+        ]}]);
+        let e = c.export(scene, Some("mesh"), "a.glb");
+        e.run().unwrap();
+        let doc = import::open(&e.out).unwrap();
+        let material = doc.materials().next().unwrap();
+        let pbr = material.pbr_metallic_roughness();
+        for channel in &pbr.base_color_factor()[..3] { assert!((channel - 0.4).abs() < 1e-6, "{channel}"); }
+        assert!((pbr.roughness_factor() - 0.5).abs() < 1e-6, "{}", pbr.roughness_factor());
+    }
     #[test]
     fn animation_range_conflicts_and_budget_fail_before_publication() {
         for (start, end, at) in [
@@ -3299,7 +3483,7 @@ mod tests {
         e.frame_end = Some(24);
         e.allow_losses.push("animation_resampling".into());
         std::fs::write(&e.out, b"previous").unwrap();
-        assert!(format!("{:#}", e.run().unwrap_err()).contains("cannot animate"));
+        assert!(format!("{:#}", e.run().unwrap_err()).contains("choose frames in which the node is drawn"));
         assert_eq!(std::fs::read(e.out).unwrap(), b"previous");
     }
     #[test]

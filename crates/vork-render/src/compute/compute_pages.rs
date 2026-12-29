@@ -1,5 +1,6 @@
 // Physical storage declarations and selection are linked to the portable compute
 // artifact at install. Native query pipelines consume the same slot assignment.
+#[derive(PartialEq, Eq)]
 struct ComputePage {
     binding: u32,
     slot: usize,
@@ -10,6 +11,7 @@ struct ComputePage {
 // Below WebGPU's guaranteed 16 KiB uniform binding limit. Larger tables
 // (including arbitrary split-span lists) use the storage provider.
 const UNIFORM_LAYOUT_RECORDS: usize = 256;
+#[derive(PartialEq, Eq)]
 struct ComputePages {
     pages: Vec<ComputePage>,
     error_binding: u32,
@@ -149,6 +151,14 @@ impl ComputePages {
         }
         writeln!(shader,"case 8u: {{for(var i=0u;i<{SIM_ATOMIC_ATTEMPTS}u;i++) {{{compare_visit}let r=atomicCompareExchangeWeak({at},v,desired); if(r.exchanged || r.old_value!=v) {{return r.old_value;}}}} vork_atomic_exhausted({LOOP_SITE_SIM_COMPARE}u);return v;}}
             default: {{var old=atomicLoad({at}); for(var i=0u;i<{SIM_ATOMIC_ATTEMPTS}u;i++) {{{add_visit}let r=atomicCompareExchangeWeak({at},old,bitcast<u32>(bitcast<f32>(old)+bitcast<f32>(v))); if(r.exchanged) {{return old;}} old=r.old_value;}} vork_atomic_exhausted({LOOP_SITE_SIM_FLOAT_ADD}u);return old;}} }}").unwrap();
+    }
+
+    /// Resizing a column changes lengths and offsets in the uploaded table.
+    /// Only the page slots of address records are baked into the shader.
+    fn needs_link(&self, installed: &PreparedProgram, records: &[[u32; 4]]) -> bool {
+        let bindings = &records[..installed.binding_records];
+        self != &installed.physical || bindings.iter().zip(&installed.layout)
+            .skip(1).step_by(2).any(|(new, old)| new[2] != old[2])
     }
 
     fn link_wgsl(&self, body: &str, binding_records: &[[u32; 4]]) -> String {

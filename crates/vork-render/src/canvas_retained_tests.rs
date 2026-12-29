@@ -9,6 +9,91 @@
     }
 
     #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn repeating_circle_at_the_edge_averages_implicit_and_explicit_stops() -> Result<()> {
+        use serde_json::json;
+        let renderer = Renderer::new()?;
+        let engine = crate::canvas_draw::Engine::new_picture(&renderer, false, v2::WorkingColorSpace::Srgb)?;
+        for stops in ["red, blue", "red 0%, blue 100%"] {
+            let fill = format!("repeating-radial-gradient(circle closest-side at left center, {stops})");
+            let doc = css_document(json!([{"type":"path","d":"M0 0H100V100H0Z","fill":fill}]), json!([]));
+            let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+            let texture = engine.render_to_texture(&doc.plan_snapshot(&frame, &[])?)?;
+            let rgba = moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, 100, 100)?;
+            for x in [5, 50, 95] {
+                let offset = 4 * (5000 + x);
+                let pixel = &rgba[offset..offset + 4];
+                assert!(pixel[0].abs_diff(128) <= 1 && pixel[1] == 0 && pixel[2].abs_diff(128) <= 1
+                    && pixel[3] == 255, "{stops} at {x}: {pixel:?}");
+            }
+        }
+        for prefix in ["", "repeating-"] {
+            let fill = format!("{prefix}radial-gradient(circle closest-side at left center, red 0%, blue 20px)");
+            let doc = css_document(json!([{"type":"path","d":"M0 0H100V100H0Z","fill":fill}]), json!([]));
+            let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+            let texture = engine.render_to_texture(&doc.plan_snapshot(&frame, &[])?)?;
+            let rgba = moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, 100, 100)?;
+            for x in [5usize, 10, 25] {
+                let distance = (x as f32 + 0.5).hypot(0.5);
+                let t = if prefix.is_empty() { (distance / 20.).min(1.) } else { (distance / 20.).fract() };
+                let offset = 4 * (5000 + x);
+                let pixel = &rgba[offset..offset + 4];
+                assert!(pixel[2].abs_diff((t * 255.).round() as u8) <= 2, "{prefix} at {x}: {pixel:?}");
+            }
+        }
+        for (kind, blue) in [
+            ("radial-gradient(ellipse closest-side at left center, red 0px, blue 20px)", 70),
+            ("radial-gradient(ellipse 0px 0px at left center, red 0px, blue 20px)", 70),
+            ("radial-gradient(ellipse 20px 0px, red, blue)", 255),
+            ("repeating-radial-gradient(ellipse 20px 0px, red, red 50%, blue)", 64),
+        ] {
+            let doc = css_document(json!([{"type":"path","d":"M0 0H100V100H0Z","fill":kind}]), json!([]));
+            let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+            let texture = engine.render_to_texture(&doc.plan_snapshot(&frame, &[])?)?;
+            let rgba = moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, 100, 100)?;
+            for y in [5, 50, 95] {
+                let got = rgba[4 * (100 * y + 5) + 2];
+                assert!(got.abs_diff(blue) <= 2, "{kind} at {y}: blue={got}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn alpha_mask_matches_visible_paint() -> Result<()> {
+        use serde_json::json;
+        let renderer = Renderer::new()?;
+        let engine = crate::canvas_draw::Engine::new_picture(&renderer, false, v2::WorkingColorSpace::Srgb)?;
+        let render = |nodes| {
+            let doc = css_document(nodes, json!([]));
+            let frame = doc.snapshot(&vork_time::Request::Numeric(0.))?;
+            let texture = engine.render_to_texture(&doc.plan_snapshot(&frame, &[])?)?;
+            moda_engine::readback::read_texture_rgba(&renderer.device, &renderer.queue, &texture, 100, 100)
+        };
+        let compare = |source: serde_json::Value, probes: &[(usize, u8)]| -> Result<()> {
+            let visible = render(json!([source]))?;
+            let masked = render(json!([
+                {"name":"target","type":"path","d":"M0 0H100V100H0Z","fill":"white","mask":"cut"}, source
+            ]))?;
+            for &(x, expected) in probes {
+                let i = (50 * 100 + x) * 4 + 3;
+                assert!(visible[i].abs_diff(expected) <= 1, "visible at {x}: {}", visible[i]);
+                assert!(masked[i].abs_diff(visible[i]) <= 1, "mask at {x}: {} vs {}", masked[i], visible[i]);
+            }
+            Ok(())
+        };
+        for (prefix, expected) in [("", 0), ("repeating-", 255)] {
+            let fill = format!("{prefix}linear-gradient(to right, white 0px 10px, transparent 10px 20px)");
+            compare(json!({"type":"path","name":"cut","mask-type":"alpha","d":"M0 0H100V100H0Z","fill":fill}),
+                &[(5, 255), (45, expected), (55, 0)])?;
+        }
+        compare(json!({"type":"path","name":"cut","mask-type":"alpha","d":"M0 0H100V100H0Z",
+            "fill":"white","stroke":"white","stroke-width":20,"opacity":0.5}), &[(5, 128), (50, 128)])?;
+        Ok(())
+    }
+
+    #[test]
     fn path_mask_and_clip_keep_the_consumers_coordinates_across_parent_collapse() -> Result<()> {
         use serde_json::json;
         for reference in ["mask", "clip-path"] {
@@ -24,6 +109,31 @@
                 assert!(!doc.plan(&[])?.items.is_empty(), "{reference} at {time}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_clip_keeps_the_holes_its_fill_rule_leaves() -> Result<()> {
+        use serde_json::json;
+        let masks = |rule: &str| -> Result<_> {
+            let doc = css_document(json!([
+                {"name":"ring","type":"path","d":"M0 0H80V80H0Z M20 20H60V60H20Z","fill-rule":rule},
+                {"type":"path","d":"M0 0H100V100H0Z","fill":"red","clip-path":"ring"}
+            ]), json!([]));
+            doc.frame(&vork_time::Request::Numeric(0.))?;
+            Ok(doc.plan(&[])?.masks.clone())
+        };
+        // The nested rectangles wind in the same direction. Summing the
+        // tessellated triangle areas distinguishes a hole from a filled centre.
+        let area = |rule| -> Result<f32> {
+            let plans = masks(rule)?;
+            let mask = &plans[0];
+            Ok(mask.positions.chunks_exact(6).map(|v| {
+                ((v[2] - v[0]) * (v[5] - v[1]) - (v[4] - v[0]) * (v[3] - v[1])).abs() * 0.5
+            }).sum())
+        };
+        assert_eq!(area("evenodd")?, 80. * 80. - 40. * 40.);
+        assert_eq!(area("nonzero")?, 80. * 80.);
         Ok(())
     }
 

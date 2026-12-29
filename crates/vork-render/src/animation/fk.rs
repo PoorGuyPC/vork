@@ -140,7 +140,7 @@ pub(crate) fn canonical(m: Mat4) -> Imported {
     };
     let exact = !(m.is_finite()
         && valid(linear)
-        && reconstructs(local.matrix(), m)
+        && reconstructs(local.matrix(), m, 8e-5)
         && m.row(3).abs_diff_eq(glam::Vec4::W, 0.));
     Imported { local, exact: exact.then_some(m) }
 }
@@ -148,11 +148,19 @@ pub(crate) fn canonical(m: Mat4) -> Imported {
 /// Whether `rebuilt` reproduces the affine `source`, each basis column and
 /// the translation measured at its own scale. One tolerance from the longest
 /// column would pass a unit shear beside a large stretch on another axis.
-fn reconstructs(rebuilt: Mat4, source: Mat4) -> bool {
+pub(crate) fn exportable_trs(rebuilt: Mat4, source: Mat4) -> bool {
+    // Composing and decomposing rotations accumulates f32 rounding error.
+    // A sweep of 10,000 pure TRS chains per depth (1 through 64, doubling)
+    // reached 25.5 epsilon per column. Keep the next power of two for
+    // export, where accepting shear permanently drops it from the file.
+    reconstructs(rebuilt, source, 32. * f32::EPSILON)
+}
+
+fn reconstructs(rebuilt: Mat4, source: Mat4, relative_error: f32) -> bool {
     (0..4).all(|i| {
         let (a, b) = (rebuilt.col(i).truncate(), source.col(i).truncate());
         let length = if i == 3 { b.length().max(1.) } else { b.length() };
-        (a - b).abs().max_element() <= 8e-5 * length
+        (a - b).abs().max_element() <= relative_error * length
     })
 }
 
@@ -167,6 +175,25 @@ pub(crate) fn exact_edit(joint: &str, edit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_keeps_composed_rotations_at_different_scales() {
+        // Uniform stretches and rotations cannot introduce shear.
+        for i in 0..10_000 {
+            let mut matrix = Mat4::IDENTITY;
+            for j in 0usize..64 {
+                let a = (i * 73 + j * 109) as f32;
+                let q = Quat::from_euler(glam::EulerRot::XYZ, a.sin() * 3., (a * 1.32).cos() * 3., (a * 0.82).sin() * 3.).normalize();
+                let scale = if j == 0 { [0.0001, 1., 7000., 300000.][i % 4] } else { 1. };
+                matrix *= Mat4::from_scale_rotation_translation(Vec3::splat(scale), q, Vec3::ZERO);
+                if (j + 1).is_power_of_two() {
+                    let (s, r, t) = matrix.to_scale_rotation_translation();
+                    assert!(exportable_trs(Mat4::from_scale_rotation_translation(s, r, t), matrix));
+                }
+            }
+        }
+    }
+
 
     fn trs(t: [f32; 3], r: Quat, s: [f32; 3]) -> Transform {
         Transform { translation: t, rotation: Some(r.to_array()), scale: s }

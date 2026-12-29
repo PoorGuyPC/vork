@@ -238,9 +238,9 @@ float3 light_hit_radiance<V:IVariant,S:IShadows,P:IProgram,W:IHitWorld>(HitSurfa
         var surface=first;
         if(final) {
 #ifdef VORK_LIT_DIRECTION
-            if(lit) {h.s=surface_response<V>(P.apply_lit(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct,P.lit_reads_direction ? dominant_light_direction(best_light,h.v.world) : float3(0.))));}
+            if(lit) {h.s=surface_response<V>(apply_lit_stage<P>(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct,P.lit_reads_direction ? dominant_light_direction(best_light,h.v.world) : float3(0.))));}
 #else
-            if(lit) {h.s=surface_response<V>(P.apply_lit(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct)));}
+            if(lit) {h.s=surface_response<V>(apply_lit_stage<P>(h.v,first,h.k,SurfaceLighting(lighting,first.closure.geometry_opacity,direct)));}
 #endif
             surface=h.s;
         } else {

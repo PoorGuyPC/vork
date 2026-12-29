@@ -105,9 +105,9 @@ void path_coverage() {
 #endif
     let record=material_records[r];
 #ifdef VORK_ATTRIBUTE_COVERAGE
-    if (record.extra.y>0. && ((ClosestCoverage.coverage && record.tag.x!=0u) || material_alpha_attribute(r))) {
+    if (material_coverage(record).partial() && ((ClosestCoverage.coverage && record.tag.x!=0u) || material_alpha_attribute(r))) {
 #else
-    if (ClosestCoverage.coverage && record.tag.x!=0u && record.extra.y>0.) {
+    if (ClosestCoverage.coverage && record.tag.x!=0u && material_coverage(record).partial()) {
 #endif
         let texture_scale=material_texture_scale;
         material_texture_scale=0.;

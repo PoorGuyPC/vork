@@ -99,7 +99,7 @@ void triangle_fragments(Varying v,uint primitive) {
     // Program selection is uniform per primitive. The cheap masked-path zero
     // prefilter computes derivatives before any opacity or list divergence.
     if (primitive!=0xffffffffu && material_records[material_record(v.object)].tag.x==0u) {
-        let opacity=material_opacity<Unspecialized>(v,material_uv(v));
+        let opacity=sample_opacity(v,material_uv(v));
         bool zero_factor;
         if (opacity==0. && transparent_rejection_safe(material_record(v.object),zero_factor)) {
             bool varying;

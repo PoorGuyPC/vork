@@ -236,6 +236,9 @@ pub(crate) struct Image {
     pub input: String,
     pub source: crate::texture_source::TextureSource,
     pub srgb: bool,
+    /// Follows from the source and colour space.
+    #[serde(skip)]
+    pub straight_color: bool,
     pub color_space: Option<v2::ColorSpace>,
     pub sampler: v2::Sampler,
 }
@@ -299,6 +302,7 @@ pub(crate) fn instance(scene: &v2::Scene, name: &str) -> Result<Option<Instance>
             input: if material.program == "std/hair" && input_name == "color" { "bound_color_image".into() } else { input_name.clone() },
             source: crate::texture_source::TextureSource::scene(image_name, image),
             srgb: image.is_srgb(),
+            straight_color: image.is_straight_color(),
             color_space: image.color_space,
             sampler: image.sampler(),
         });
@@ -312,7 +316,8 @@ pub(crate) fn instance(scene: &v2::Scene, name: &str) -> Result<Option<Instance>
                 images.push(Image {
                     image: image_name.clone(), input: slot.to_string(),
                     source: crate::texture_source::TextureSource::scene(image_name, image),
-                    srgb: image.is_srgb(), color_space: image.color_space, sampler: image.sampler(),
+                    srgb: image.is_srgb(), straight_color: image.is_straight_color(),
+                    color_space: image.color_space, sampler: image.sampler(),
                 });
             }
         }
@@ -330,36 +335,58 @@ pub(crate) fn instance(scene: &v2::Scene, name: &str) -> Result<Option<Instance>
 }
 
 impl Instance {
-    fn unit_alpha_words(&self, layout: &vork_slang::InputLayout) -> Vec<usize> {
-        layout.fields.iter()
-            .filter(|field| field.ty == vork_slang::Type::Image
-                && self.images.iter().any(|binding| binding.input == field.name && binding.source.has_unit_alpha()))
-            .map(|field| field.offset)
-            .collect()
+    /// Whether two inputs read the same texels at the same coordinates.
+    fn same_picture(&self, a: &str, b: &str) -> bool {
+        use crate::texture_source::TextureSource::File;
+        let read = |input: &str| self.images.iter().find(|binding| binding.input == input).map(|binding| (&binding.source, binding.sampler));
+        matches!((read(a), read(b)), (Some((File(a), sampler)), Some((File(b), other))) if a == b && sampler == other)
+    }
+    fn image_words(&self, layout: &vork_slang::InputLayout, base: &Path) -> ImageWords {
+        let words = |keep: &dyn Fn(&str) -> bool| layout.fields.iter()
+            .filter(|field| field.ty == vork_slang::Type::Image && keep(&field.name)).map(|field| field.offset).collect();
+        ImageWords {
+            all: words(&|_| true),
+            opaque: words(&|name| self.images.iter().any(|binding| binding.input == name && binding.source.has_unit_alpha(base))),
+            alike: layout.fields.iter().filter(|field| field.ty == vork_slang::Type::Image)
+                .map(|field| words(&|name| name == field.name || self.same_picture(name, &field.name))).collect(),
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ProgramFacts {
     emission_guide: f32,
     transport: ProgramTransport,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ProgramTransport {
     capabilities: vork_slang::ProgramCapabilities,
     coverage: [bool; 2],
     fractional_coverage: bool,
     zero_coverage: bool,
+    /// The images that the opacity reads, by the index of a program's image input or a graph's resource.
+    opacity_images: std::collections::BTreeSet<usize>,
+    /// The image inputs of a program where nothing shows if the alpha of their picture is zero.
+    clear_images: std::collections::BTreeSet<usize>,
     spectral: vork_slang::SpectralRequirement,
 }
 
+/// The material words of a program's image inputs, those bound to pictures without transparency,
+/// and for each input those bound to the same picture.
+#[derive(Clone, Default)]
+pub(crate) struct ImageWords {
+    all: Vec<usize>,
+    opaque: Vec<usize>,
+    alike: Vec<Vec<usize>>,
+}
+
 impl ProgramFacts {
-    pub(crate) fn same_transport(self, next: Self) -> bool {
+    pub(crate) fn same_transport(&self, next: &Self) -> bool {
         self.transport == next.transport
     }
 
-    pub(crate) fn emission_guide(self) -> f32 {
+    pub(crate) fn emission_guide(&self) -> f32 {
         self.emission_guide
     }
 
@@ -385,6 +412,8 @@ impl ProgramFacts {
                 coverage: [capabilities.opacity; 2],
                 fractional_coverage: false,
                 zero_coverage: false,
+                opacity_images: graph.opacity_images.iter().map(|&i| i as usize).collect(),
+                clear_images: Default::default(),
                 spectral: if graph.dispersive {
                     vork_slang::SpectralRequirement::DispersiveInterface
                 } else {
@@ -394,9 +423,18 @@ impl ProgramFacts {
         }
     }
 
-    pub(crate) fn from_probe(probe: &vork_slang::EffectProbe, words: &[Option<u32>], unit_alpha_words: &[usize]) -> Self {
+    pub(crate) fn from_probe(probe: &vork_slang::EffectProbe, words: &[Option<u32>], images: &ImageWords) -> Self {
         let capabilities = probe.capabilities(words);
-        let upper = if capabilities.opacity && !capabilities.lobes { probe.coverage_upper_bound(words, unit_alpha_words) } else { 1. };
+        let upper = if capabilities.opacity && !capabilities.lobes { probe.coverage_upper_bound(words, &images.opaque) } else { 1. };
+        let chosen = |test: &dyn Fn(usize) -> bool| -> std::collections::BTreeSet<usize> {
+            images.all.iter().enumerate().filter(|(_, word)| capabilities.opacity && test(**word)).map(|(i, _)| i).collect()
+        };
+        let opacity_images = chosen(&|word| probe.coverage_reads_word(word as u32));
+        let hidden: Vec<_> = opacity_images.iter().flat_map(|&i| {
+            let mut hidden = probe.clear_alpha_hides(words, &images.all, images.all[i]);
+            hidden.retain(|word| images.alike[i].contains(word));
+            hidden
+        }).collect();
         Self {
             emission_guide: if capabilities.emission && capabilities.constant_emission.is_none() {
                 probe.emission_guide(words)
@@ -405,6 +443,8 @@ impl ProgramFacts {
                 capabilities,
                 fractional_coverage: upper < 1.,
                 zero_coverage: upper == 0.,
+                opacity_images,
+                clear_images: chosen(&|word| hidden.contains(&word)),
                 // When capabilities proves opacity == false across all unknown inputs,
                 // time, camera, and texels, geometry_opacity is identically 1.0 and
                 // coverage cannot vary between frames.
@@ -424,6 +464,10 @@ struct BoundProgram {
     facts: ProgramFacts,
     animated: bool,
     live_texels: bool,
+    /// The image inputs the surface opacity reads.
+    opacity_images: std::collections::BTreeSet<String>,
+    /// The image inputs whose clear texels never show, by proof.
+    clear_images: std::collections::BTreeSet<String>,
     clay_images: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -597,15 +641,15 @@ impl Programs {
         }
         keep
     }
-    pub(crate) fn binding_signature(&self, instance: &Instance, id: u32) -> Result<crate::materials::BindingSignature> {
+    pub(crate) fn binding_signature(&self, instance: &Instance, id: u32, base: &Path) -> Result<crate::materials::BindingSignature> {
         let program = self.compiled_surface(id);
-        let unit_alpha_words = instance.unit_alpha_words(&program.inputs);
+        let images = instance.image_words(&program.inputs, base);
         let facts = match self.bound.get(instance_key(instance)).filter(|b| !b.animated) {
-            Some(bound) => bound.facts,
+            Some(bound) => bound.facts.clone(),
             None if let Some(graph) = &instance.graph => ProgramFacts::from_graph(graph, program.capabilities),
-            None => ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &program.inputs.effect_words(&instance.inputs, &Default::default())?, &unit_alpha_words),
+            None => ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &program.inputs.effect_words(&instance.inputs, &Default::default())?, &images),
         };
-        Ok(crate::materials::BindingSignature::Program(program, facts, unit_alpha_words))
+        Ok(crate::materials::BindingSignature::Program(program, facts, images))
     }
 
     pub(crate) fn zero_coverage(&self, p: &Instance) -> bool {
@@ -722,6 +766,14 @@ impl Programs {
             || self.instances.get(key).is_some_and(|&index| self.compiled[index].capabilities.subsurface),
             |c| c.facts.transport.capabilities.subsurface,
         )
+    }
+    /// A colour image whose clear texels never show carries the opacity in its alpha.
+    pub(crate) fn image_alpha(&self, p: &Instance, image: &Image) -> crate::materials::ImageAlpha {
+        let covering = image.straight_color && self.bound.get(instance_key(p)).is_some_and(|b| b.clear_images.contains(&image.input));
+        if covering { crate::materials::ImageAlpha::Opacity } else { crate::materials::ImageAlpha::Data }
+    }
+    pub(crate) fn opacity_images(&self, p: &Instance) -> Option<&std::collections::BTreeSet<String>> {
+        Some(&self.bound.get(instance_key(p))?.opacity_images)
     }
     pub(crate) fn clay_images(&self, p: &Instance) -> Option<&std::collections::BTreeSet<String>> {
         self.bound.get(instance_key(p))?.clay_images.as_ref()
@@ -1060,7 +1112,7 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
         for (index,node) in nodes.iter_mut().enumerate() {
             let mut approximated_hair = false;
             if let v2::NodeKind::Light {shape:v2::LightShape::Environment,material:Some(name),..}=&node.kind {
-                if scene.materials[name].inputs.values().any(|v|matches!(v,v2::Input::Texture(binding) if scene.images[&binding.image].render.is_some())) {
+                if scene.materials[name].image_names().any(|image|scene.images[image].render.is_some()) {
                     crate::warnings::dropped("environment_render_image", serde_json::json!({"node":node,"material":scene.materials[name]}), format!("warning: node {:?}: ignored environment material {name} sampling a render image; using the light's colour",node.name));
                     if let v2::NodeKind::Light {material,..}=&mut node.kind {*material=None;}
                 }
@@ -1767,19 +1819,27 @@ pub(crate) fn install<'a>(
         let live_texels = p.images.iter().any(|i| i.source.changes_between_frames());
         let facts = match &p.graph {
             Some(graph) => ProgramFacts::from_graph(graph, program.capabilities),
-            None => ProgramFacts::from_probe(&probes[&index], &words, &p.unit_alpha_words(&program.inputs)),
+            None => ProgramFacts::from_probe(&probes[&index], &words, &p.image_words(&program.inputs, base)),
         };
         let capabilities = facts.transport.capabilities;
+        let image_fields = || program.inputs.fields.iter().filter(|field| field.ty == vork_slang::Type::Image);
+        let chosen = |images: &std::collections::BTreeSet<usize>| image_fields().enumerate().filter(|(i, _)| images.contains(i))
+            .map(|(_, field)| field.name.clone()).collect::<std::collections::BTreeSet<_>>();
+        let opacity_images = match &p.graph {
+            Some(graph) => graph.opacity_images.iter().map(u32::to_string).collect(),
+            None => chosen(&facts.transport.opacity_images),
+        };
+        // Displacement and AOVs read a picture everywhere, shown or not.
+        let mut clear_images = chosen(&facts.transport.clear_images);
+        clear_images.retain(|name| !program.capabilities.aov_reads_images && !program.displacement_images.contains(name));
         // AOV-specific image dependencies are not proven by the surface probe.
         let prune_clay_images = p.graph.is_none() && scene.render.settings.object_grey && !capabilities.hair
             && !(needs_aovs && program.aov.is_some());
         let clay_images = prune_clay_images.then(|| {
-            program.inputs.fields.iter().filter(|field| field.ty == vork_slang::Type::Image
-                && (program.displacement_images.contains(&field.name)
-                    || (capabilities.opacity && probes[&index].coverage_reads_word(field.offset as u32))))
+            image_fields().filter(|field| program.displacement_images.contains(&field.name) || opacity_images.contains(&field.name))
                 .map(|field| field.name.clone()).collect()
         });
-        Ok((instance.clone(), BoundProgram { facts, animated: !dynamic.is_empty(), live_texels, clay_images }))
+        Ok((instance.clone(), BoundProgram { facts, animated: !dynamic.is_empty(), live_texels, opacity_images, clear_images, clay_images }))
     })?.into_iter().collect();
     if scene.render.settings.approximate_path_looks && !scene.render.settings.integrator.is_path() {
         for program in bound.values_mut() {
@@ -2953,6 +3013,15 @@ impl Programs {
         let unit = self.prepare_eval_unit(tag, aovs)?;
         let (p, prog_tag, c, k, pack, canon) =
             (unit.program, unit.prog_tag, unit.c, unit.k, &unit.pack, &unit.canon);
+        // Slots that miss are evaluated again (slot_opacity_use, surface.slang).
+        let again = !p.capabilities.hair && p.capabilities.opacity;
+        let missed = if again {
+            format!("slot_missed(k, {})", callable::closure_field_expr(&unit.abi, "geometry_opacity")?)
+        } else { String::new() };
+        let (open, close) = if again {(
+            "    [loop] for (uint attempt = 0u; attempt < 2u; attempt++) {\n    bool missed = false;\n    if (!camera_eval_prepare(gid, site, attempt != 0u)) { return; }\n",
+            "    if (!missed) { break; }\n    }\n",
+        )} else {("    if (!camera_eval_prepare(gid, site)) { return; }\n", "")};
         let aov_slots = unit.aov_count.max(1);
         let aov_body = if p.aov.is_some() && unit.aov_count > 0 {
             format!(
@@ -2978,6 +3047,9 @@ impl Programs {
                 hair_k = vork_slang::HAIR_VEC4S
             )
         } else if p.capabilities.lobes {
+            let missed = if again {
+                format!("if (li == 0u && {missed}) {{ missed = true; break; }}\n")
+            } else { String::new() };
             format!(
                 "    uint lobe_count = 1u;\n\
                      for (uint li = 0u; li < lobe_count; li++) {{\n\
@@ -2986,6 +3058,7 @@ impl Programs {
                          float4 lobes = float4(1., 1., -1., 1.);\n\
                          vork_surface_{prog_tag}(a, site.input_base, li, 0., r, lobes);\n\
                          if (li == 0u) {{ lobe_count = min(max(uint(lobes.y), 1u), max_lobes); }}\n\
+                         {missed}\
                          {canon}\n\
                          let lobe_plane = li * record_vec4s;\n\
                          uint mask = 0u;\n\
@@ -2999,10 +3072,12 @@ impl Programs {
                      }}\n"
             )
         } else {
+            let missed = if again { format!("if ({missed}) {{ continue; }}\n") } else { String::new() };
             format!(
                 "    float4 r[{k}];\n\
                      [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ r[ri] = float4(0.); }}\n\
                      vork_surface_{prog_tag}(a, site.input_base, r);\n\
+                     {missed}\
                      {canon}\n\
                      uint mask = 0u;\n\
                      [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{\n\
@@ -3029,7 +3104,7 @@ impl Programs {
              [numthreads(REG_CAMERA_BIN_GROUP_WIDTH, 1, 1)]\n\
              void camera_program_eval(uint3 gid : SV_DispatchThreadID) {{\n\
                  PreparedEvalSite site;\n\
-                 if (!camera_eval_prepare(gid, site)) {{ return; }}\n\
+             {open}\
                  let v = site.v;\n\
                  let s = site.s;\n\
                  let k = site.k;\n\
@@ -3040,6 +3115,7 @@ impl Programs {
                  let record_vec4s = camera_config.transfer_layout.y;\n\
              {aov_body}\
              {eval_body}\
+             {close}\
              }}\n"
         );
         Ok(unit.finish(code))
@@ -4879,13 +4955,16 @@ mod texture_install_tests;
 
 // A cold stage holds both its compiler inputs and its native pipeline build.
 // Allow 2 GiB per stage (the 595 fog install peaked near 8 GiB at four)
-// and leave room for the renderer. Slang and nested driver calls also pass
-// through process-wide compile_memory admission as headroom changes.
+// and leave room for the renderer. Metal compiles in system processes, which
+// needed 2.6 GiB together with eight stages at once. Slang and nested driver
+// calls also pass through process-wide compile_memory admission as headroom
+// changes.
 pub(crate) fn preparation_workers() -> usize {
     let gib = 1u64 << 30;
+    let stage = if cfg!(target_os = "macos") { gib / 2 } else { 2 * gib };
     vork_slang::host_memory::Monitor::new()
         .and_then(|monitor| monitor.sample())
-        .map_or(1, |sample| (sample.available.saturating_sub(gib) / (2 * gib)).max(1) as usize)
+        .map_or(1, |sample| (sample.available.saturating_sub(gib) / stage).max(1) as usize)
         .min(std::thread::available_parallelism().map_or(1, usize::from))
 }
 

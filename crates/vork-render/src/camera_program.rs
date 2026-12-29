@@ -719,7 +719,18 @@ pub(crate) fn selection(scene: &InstalledScene, node: usize, state: &EvalNode, a
     let state=state.camera.as_ref().expect("camera program installed");
     if state.raster.is_some() { return [0; 4]; }
     let uncalibrated=state.calibration(aspect).expect("validated calibration").is_none();
-    scene.camera_programs.iter().find(|p|p.node==node).map_or([0;4],|p|[p.id,p.offset as u32,u32::from(p.spectral || scene.spectral)|(u32::from(uncalibrated)<<1)|(u32::from(p.sensor)<<2)|(u32::from(!p.standard_camera)<<3)|(u32::from(!p.unit_weight)<<4)|(u32::from(scene.dispersion_only && !p.spectral)<<5),state.focus.to_bits()])
+    scene.camera_programs.iter().find(|p|p.node==node).map_or([0;4],|p|[p.id,p.offset as u32,program_flags(scene,p)|(u32::from(uncalibrated)<<1),state.focus.to_bits()])
+}
+
+fn program_flags(scene: &InstalledScene, p: &Instance) -> u32 {
+    u32::from(p.spectral || scene.spectral) | (u32::from(p.sensor) << 2) | (u32::from(!p.standard_camera) << 3)
+        | (u32::from(!p.unit_weight) << 4) | (u32::from(scene.dispersion_only && !p.spectral) << 5)
+}
+
+/// Every flag that any installed camera's `selection` can set, apart from calibration.
+#[cfg(target_os = "macos")]
+pub(crate) fn selection_flags(scene: &InstalledScene) -> u32 {
+    scene.camera_programs.iter().fold(0, |flags, p| flags | program_flags(scene, p))
 }
 
 pub(crate) struct CameraTransport {

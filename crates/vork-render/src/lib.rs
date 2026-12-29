@@ -95,6 +95,7 @@ pub use png_output::PngDepth;
 pub mod fuzz;
 mod gpu_memory;
 mod residency;
+mod secondary_tiles;
 pub mod realtime;
 mod frame;
 mod command_finish;
@@ -127,6 +128,7 @@ mod terrain_erosion;
 pub use terrain_erosion::bake_terrain;
 mod setup_audit;
 mod materials;
+mod opacity_mips;
 mod proofs;
 #[allow(dead_code)]
 mod binding_abi;
@@ -507,8 +509,7 @@ pub struct Renderer {
     #[cfg(any(target_os="linux",target_os="windows"))]
     path_libraries: std::sync::Arc<path_trace::LibraryCache>,
     path_pool: passes::path::Pool,
-    program_pipelines:
-        Mutex<std::collections::HashMap<blake3::Hash, std::sync::Arc<CachedPipelines>>>,
+    program_pipelines: Mutex<pipelines::Recent<CachedPipelines>>,
     brdf: Mutex<Option<wgpu::TextureView>>,
     scattering_fits: OnceLock<wgpu::TextureView>,
     coated_scattering_fits: OnceLock<wgpu::TextureView>,
@@ -2620,8 +2621,18 @@ impl Renderer {
     /// stay: a session proves a candidate on it and only then lets this one go. This renderer's pipelines are
     /// saved first, so the new device reads them from the disk pipeline cache.
     pub(crate) fn beside(&self, needs: DeviceNeeds) -> Result<Self> {
-        self.settle_pipelines()?;
+        self.save_for_successor()?;
         pollster::block_on(Self::create_in(self.needs.with(needs), DeviceMode::Hardware, self.errors.health().session.clone()))
+    }
+    /// An optional program that once failed in the background is no reason to refuse the edit that needs
+    /// the new device.
+    fn save_for_successor(&self) -> Result<()> {
+        self.compiler.forget_background_failure()?;
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
+            path.forget_background_failure()?;
+        }
+        self.settle_pipelines()
     }
     /// Compile release assets without a GPU or any native driver execution. The
     /// no-op device retains normal scene planning and Slang/cache paths. This
@@ -2914,7 +2925,6 @@ impl Renderer {
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
                 | wgpu::Features::TEXTURE_COMPRESSION_BC
-                | wgpu::Features::TEXTURE_COMPRESSION_ASTC
                 // Ray-hit surfaces read raster geometry through a buffer array.
                 | crate::rt::HIT_BUFFER_FEATURES
                 // Encoder/compositor surfaces may use BGRA storage whenever
@@ -3243,8 +3253,18 @@ impl Renderer {
         // Requested kernels are scene inputs. Fallback selection and background
         // compilation are slot state and must not change the registry identity.
         let (key, kernel_inputs) = candidate.prepare_identity(&self.pipelines, geometry, kernels, defer_cold_lookups)?;
-        let mut registries=self.program_pipelines.lock().unwrap();
-        Ok((registries.entry(key).or_insert(candidate).clone(), kernel_inputs))
+        let (registry, left) = self.program_pipelines.lock().unwrap().share(key, candidate, constants::UNUSED_PIPELINE_SETS);
+        if !left.is_empty() {
+            drop(left);
+            self.pipelines.release_unheld();
+            // Setup exports the driver cache as one archive and needs all of it open.
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if !matches!(self.mode, DeviceMode::Setup(..)) {
+                self.compiler.close_saved_segments();
+                if let Some(path) = self.path_libraries.opened_cache() { path.close_saved_segments(); }
+            }
+        }
+        Ok((registry, kernel_inputs))
     }
     /// The shared built-in pipelines for one raster coverage sample count.
     fn cached_pipelines(
@@ -3719,12 +3739,30 @@ impl Renderer {
 /// Scene validation plus the checks for options this renderer does not implement yet.
 pub fn validate(scene: &Scene) -> Result<()> {
     scene.validate()?;
-    validate_renderer_support(scene)
+    validate_renderer_support(scene)?;
+    warn_unread_columns(scene);
+    Ok(())
 }
 
 fn validate_revision(scene: &Scene) -> Result<()> {
     scene.validate_for_session_open()?;
-    validate_renderer_support(scene)
+    validate_renderer_support(scene)?;
+    warn_unread_columns(scene);
+    Ok(())
+}
+
+/// One warning per column name: a model in many parts repeats its columns on each.
+fn warn_unread_columns(scene: &Scene) {
+    let mut names = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for column in scene.unread_columns() {
+        names.entry(column.name.to_owned()).or_default().push(column);
+    }
+    for (name, columns) in names {
+        let first = &columns[0];
+        let more = if columns.len() > 1 { format!(" (and {} more)", columns.len() - 1) } else { String::new() };
+        let text = scene.authored_error(anyhow::anyhow!("{}.{name}{more}: nothing reads this column, so it has no effect. {}", first.owner(), first.remedy()));
+        warnings::dropped("unread_column", serde_json::json!({"column": name, "places": columns.len()}), format!("{text:#}"));
+    }
 }
 
 // Only the installed world is normalized. The document keeps its graph for
@@ -5331,6 +5369,26 @@ mod tests {
             disk_cache::wait_persistence()?;
             assert_eq!(disk_cache::read(&path), expected, "{failure}: queued save after drop");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_background_variant_does_not_refuse_the_next_device() -> Result<()> {
+        let mut renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("keys.entry");
+        renderer.compiler = pipelines::Compiler::new(
+            &renderer.device, None, pipelines::Known::load(path.clone(), false), pipelines::Blob::LedgerOnly,
+        );
+        renderer.compiler.spawn_variant(pipelines::VariantCompile::Background, || anyhow::bail!("test variant failed"));
+        assert!(renderer.settle_pipelines().is_err(), "setup and tests still see the failure");
+        let key = blake3::hash(b"finished pipeline");
+        renderer.compiler.remember(key);
+        renderer.save_for_successor()?;
+        assert_eq!(disk_cache::read(&path), Some(key.as_bytes().to_vec()));
+        // A lost device still stops here.
+        let _ = renderer.errors.frame_complete::<()>(Err(anyhow::anyhow!("test device failure")));
+        assert!(renderer.save_for_successor().is_err());
         Ok(())
     }
 

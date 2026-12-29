@@ -1429,6 +1429,44 @@ class PowerShellArchiveFixture(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('pwsh') or os.name == 'nt', 'needs PowerShell')
 class PowerShellPathTests(PowerShellArchiveFixture):
+    def test_shadowed_executable_warns_with_both_paths_and_keeps_order(self):
+        self.env['PROCESSOR_ARCHITEW6432'] = 'AMD64'
+        initial = self.install_fixture(notice='previous release')
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        self.fixture('vork.exe', self.fixture_binary, notice='new release')
+        old = self.root / "old vork"
+        old.mkdir()
+        command_name = 'vork.exe' if os.name == 'nt' else 'vork'
+        earlier = old / command_name
+        earlier.write_bytes(self.fixture_binary)
+        earlier.chmod(0o755)
+        later = self.root / 'another vork' / command_name
+        later.parent.mkdir()
+        later.write_bytes(self.fixture_binary)
+        later.chmod(0o755)
+        prefix = Path(self.env['PREFIX'])
+        self.env.update(VORK_SKIP_SETUP='1', VORK_NO_MODIFY_PATH='1',
+                        TEST_INSTALLER=str(PS_INSTALLER), PROCESSOR_ARCHITEW6432='AMD64')
+        self.env['PATH'] = os.pathsep.join((str(old), str(prefix), str(later.parent), os.environ.get('PATH', '')))
+        runner = self.root / 'check-shadow.ps1'
+        runner.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$before = $env:Path\n"
+            "& $env:TEST_INSTALLER\n"
+            "if ($env:Path -cne $before) { throw 'The installer changed PATH order' }\n"
+            "if ((Get-Command vork -CommandType Application -TotalCount 1).Path -ine $env:TEST_EARLIER) { "
+            "throw 'The earlier executable no longer resolves' }\n",
+            encoding='utf-8-sig',
+        )
+        self.env['TEST_EARLIER'] = str(earlier)
+        result = self.run_installer(installer=runner, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        messages = result.stdout + result.stderr
+        self.assertIn(f'This PowerShell window finds {earlier} before {prefix / "vork.exe"}', messages)
+        self.assertIn(f"To run the new version now, use:\n  & '{prefix / 'vork.exe'}'", messages)
+        self.assertEqual(earlier.read_bytes(), self.fixture_binary)
+        self.assertEqual((prefix / 'NOTICE').read_text(), 'new release')
+
     def test_semicolon_prefix_and_path_opt_out(self):
         self.fixture('vork.exe', self.fixture_binary)
         runner = self.root / 'check-path.ps1'

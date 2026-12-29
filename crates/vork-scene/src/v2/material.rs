@@ -69,11 +69,18 @@ impl Image {
             Some(ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 | ColorSpace::ACEScg | ColorSpace::NonColor) => false,
             // Float files upload scene-linear whatever they declare: EXR pixels are associated, and a transfer
             // curve applied to associated colour is wrong. The decoder converts a declared encoded space itself.
-            Some(ColorSpace::Srgb | ColorSpace::DisplayP3) | None => !std::path::Path::new(self.file.as_deref().unwrap_or(""))
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| ["hdr", "exr", "ies"].iter().any(|float| e.eq_ignore_ascii_case(float))),
+            Some(ColorSpace::Srgb | ColorSpace::DisplayP3) | None => !self.is_float_file(),
         }
+    }
+    fn is_float_file(&self) -> bool {
+        std::path::Path::new(self.file.as_deref().unwrap_or(""))
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["hdr", "exr", "ies"].iter().any(|float| e.eq_ignore_ascii_case(float)))
+    }
+    /// A file of colours in any space that keeps its alpha apart, unlike the associated pixels of an EXR.
+    pub fn is_straight_color(&self) -> bool {
+        self.render.is_none() && self.picture_of.is_none() && self.color_space != Some(ColorSpace::NonColor) && !self.is_float_file()
     }
     /// Native scalar data bindings require linear channels. The sRGB
     /// transfer applies to RGB only, so alpha remains available.
@@ -103,6 +110,8 @@ pub struct Sampler {
     pub min_filter: MinFilter,
 }
 impl Sampler {
+    /// Whether the picture's edge goes on for ever along U and V.
+    pub fn clamped(&self) -> [bool; 2] { [self.wrap_s, self.wrap_t].map(|wrap| wrap == Wrap::ClampToEdge) }
     /// glTF sampler codes: (wrapS, wrapT, minFilter, magFilter).
     pub fn gltf_codes(&self) -> (u32, u32, u32, u32) {
         let wrap = |w: Wrap| match w {

@@ -4,21 +4,29 @@ use crate::animation::Influence;
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3};
 
+/// Weights of each vertex sum to one afterwards. A vertex without any weight
+/// follows its first joint, as in three.js; returns the first such vertex.
 pub(crate) fn normalize(
     influences: &mut [Influence],
     count: usize,
     sets: usize,
     joints: usize,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     ensure!(
         joints > 0 && sets > 0 && influences.len() == count * sets,
         "invalid deformation influences"
     );
-    for vertex in influences.chunks_mut(sets) {
-        let total: f32 = vertex.iter().flat_map(|v| v.WEIGHTS_0).sum();
+    let mut unweighted = None;
+    for (index, vertex) in influences.chunks_mut(sets).enumerate() {
+        let mut total: f32 = vertex.iter().flat_map(|v| v.WEIGHTS_0).sum();
+        if total == 0. && vertex.iter().all(|v| v.WEIGHTS_0 == [0.; 4]) {
+            unweighted.get_or_insert(index);
+            vertex[0].WEIGHTS_0[0] = 1.;
+            total = 1.;
+        }
         ensure!(
             total.is_finite() && total > 0.,
-            "skin weights require a finite positive sum"
+            "skin weights of vertex {index} require a finite positive sum"
         );
         for influence in vertex {
             ensure!(
@@ -27,14 +35,14 @@ pub(crate) fn normalize(
                         .WEIGHTS_0
                         .iter()
                         .all(|w| w.is_finite() && *w >= 0.),
-                "invalid skin influence"
+                "invalid skin influence on vertex {index}"
             );
             for weight in &mut influence.WEIGHTS_0 {
                 *weight /= total;
             }
         }
     }
-    Ok(())
+    Ok(unweighted)
 }
 
 /// Morph first, then skin with normalized, vertex-major influence sets.
@@ -102,7 +110,12 @@ mod tests {
             &[0.5],
         );
         assert_eq!(result, vec![[8.5, 0., 0.]]);
-        for weights in [[0.; 4], [-1., 2., 0., 0.], [f32::NAN, 0., 0., 0.]] {
+        // One vertex without weights follows its first joint; the mesh survives.
+        let vertex = |joint, weight| Influence { JOINTS_0: [joint, 0, 0, 0], WEIGHTS_0: [0., weight, 0., 0.] };
+        let mut stray = [vertex(0, 2.), vertex(1, 0.), vertex(1, 0.)];
+        assert_eq!(normalize(&mut stray, 3, 1, 2)?, Some(1));
+        assert_eq!(stray.map(|v| v.WEIGHTS_0), [[0., 1., 0., 0.], [1., 0., 0., 0.], [1., 0., 0., 0.]]);
+        for weights in [[-1., 1., 0., 0.], [-1., 2., 0., 0.], [f32::NAN, 0., 0., 0.]] {
             let mut bad = [Influence {
                 JOINTS_0: [0; 4],
                 WEIGHTS_0: weights,

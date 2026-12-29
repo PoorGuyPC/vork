@@ -210,7 +210,8 @@ static void grid_io(bool encode, const fs::path& base, const std::string& name, 
         for (auto& p:vertices) positions.emplace_back(p.x(),p.y(),p.z());
         std::vector<int32_t> indices;
         indices.reserve(quads.size()*4);
-        for(auto& q:quads) for(int j=0;j<4;++j) indices.push_back(q[j]);
+        // OpenVDB's corners run counterclockwise seen from outside, Alembic's clockwise.
+        for(auto& q:quads) for(int j=3;j>=0;--j) indices.push_back(q[j]);
         write_mesh(base.string()+".abc", name,positions,indices,std::vector<int32_t>(quads.size(),4),time);
     } else {
         file.open();
@@ -225,6 +226,24 @@ static void grid_io(bool encode, const fs::path& base, const std::string& name, 
             std::memcpy(&data.words[i], &v, 4);
         }
     }
+}
+
+// Alembic lists a face's corners clockwise and vork counterclockwise. Swapping two corners converts either way.
+static void turn_triangles(std::vector<uint32_t>& indices) {
+    for (size_t i=0;i+2<indices.size();i+=3) std::swap(indices[i+1],indices[i+2]);
+}
+
+// Alembic images start at the bottom row and vork's at the top. 1-v converts either way.
+static void turn_uvs(std::vector<abc::V2f>& uvs) {
+    for (auto& uv:uvs) uv.y=1.f-uv.y;
+}
+
+// The columns an Alembic mesh has a place of its own for, which is where other programs look.
+static bool mesh_normals(const Column& c, size_t vertices) {
+    return c.semantic=="NORMAL" && c.scalar=="F32" && c.width==3 && c.count==vertices;
+}
+static bool mesh_uvs(const Column& c, size_t vertices) {
+    return c.semantic=="TEXCOORD_0" && c.scalar=="F32" && c.width==2 && c.count==vertices;
 }
 
 static void geometry_io(bool encode, const fs::path& base, const std::string& name, bool points,
@@ -263,23 +282,53 @@ static void geometry_io(bool encode, const fs::path& base, const std::string& na
         } else {
             auto& ix = column(columns,"indices");
             require(ix.scalar=="U32" && ix.words.size()%3==0,"expected triangle indices");
-            std::vector<int32_t> indices(ix.words.begin(),ix.words.end());
+            auto turned=ix.words;
+            turn_triangles(turned);
+            std::vector<int32_t> indices(turned.begin(),turned.end());
             for (auto i:indices) require(i>=0 && size_t(i)<pos.size(),"invalid triangle index");
             mesh=abc::OPolyMesh(archive.getTop(),name,sampling);
-            mesh.getSchema().set(abc::OPolyMeshSchema::Sample(pos,indices,std::vector<int32_t>(indices.size()/3,3)));
+            std::vector<int32_t> counts(indices.size()/3,3);
+            abc::OPolyMeshSchema::Sample sample(pos,indices,counts);
+            std::vector<abc::N3f> normals;
+            std::vector<abc::V2f> uvs;
+            for (const auto& c:columns) {
+                if (mesh_normals(c,pos.size())) {
+                    normals.resize(c.count);
+                    if (c.count) std::memcpy(&normals[0].x,c.words.data(),12*c.count);
+                    sample.setNormals(abc::ON3fGeomParam::Sample(normals,abc::kVertexScope));
+                }
+                if (mesh_uvs(c,pos.size())) {
+                    uvs.resize(c.count);
+                    if (c.count) std::memcpy(&uvs[0].x,c.words.data(),8*c.count);
+                    turn_uvs(uvs);
+                    // One per corner, as other exporters write them: Blender reads no others right.
+                    sample.setUVs(abc::OV2fGeomParam::Sample(uvs,turned,abc::kFacevaryingScope));
+                }
+            }
+            mesh.getSchema().set(sample);
             extra=mesh.getSchema().getArbGeomParams();
         }
         for (const auto& c:columns) {
             if (c.semantic=="POSITION" || c.semantic=="indices" || (points && (c.semantic=="ids" || c.semantic=="widths"))) continue;
             auto pod = c.scalar=="F32" ? Alembic::Util::kFloat32POD : c.scalar=="U32" ? Alembic::Util::kUint32POD : Alembic::Util::kInt32POD;
             abc::DataType type(pod,static_cast<uint8_t>(c.width));
-            abc::OArrayProperty property(extra,c.semantic,type);
+            if (!points && (mesh_normals(c,pos.size()) || mesh_uvs(c,pos.size()))) continue;
+            // What a typed attribute carries, so that other programs list this one too.
+            abc::MetaData meta;
+            meta.set("isGeomParam","true");
+            meta.set("podName",Alembic::Util::PODName(pod));
+            meta.set("podExtent",std::to_string(c.width));
+            if (c.semantic.rfind("COLOR_",0)==0 && c.scalar=="F32" && (c.width==3 || c.width==4))
+                meta.set("interpretation",c.width==3 ? "rgb" : "rgba");
+            if (c.count==pos.size()) abc::SetGeometryScope(meta,abc::kVertexScope);
+            abc::OArrayProperty property(extra,c.semantic,type,meta);
             property.set(abc::AbcA::ArraySample(c.words.data(),type,abc::Dimensions(c.count)));
         }
     } else {
         abc::IArchive archive(ogawa::ReadArchive(),file);
         abc::ICompoundProperty extra;
         abc::P3fArraySamplePtr pos;
+        abc::IPolyMesh mesh;
         if (points) {
             abc::IPoints cloud(archive.getTop(),name);
             auto sample=cloud.getSchema().getValue();
@@ -301,7 +350,7 @@ static void geometry_io(bool encode, const fs::path& base, const std::string& na
             }
             extra=cloud.getSchema().getArbGeomParams();
         } else {
-            abc::IPolyMesh mesh(archive.getTop(),name);
+            mesh=abc::IPolyMesh(archive.getTop(),name);
             auto sample=mesh.getSchema().getValue();
             pos=sample.getPositions();
             auto& ix=column(columns,"indices");
@@ -309,12 +358,31 @@ static void geometry_io(bool encode, const fs::path& base, const std::string& na
             require(indices && indices->size()==ix.words.size(),"invalid Alembic triangle index count");
             for(size_t i=0;i<sample.getFaceCounts()->size();++i) require((*sample.getFaceCounts())[i]==3,"expected triangles");
             if(!ix.words.empty()) std::memcpy(ix.words.data(),indices->get(),ix.words.size()*4);
+            turn_triangles(ix.words);
             extra=mesh.getSchema().getArbGeomParams();
         }
         require(pos && pos->size()==position.count,"Alembic position count differs");
         for(size_t i=0;i<pos->size();++i) std::memcpy(&position.words[3*i],&(*pos)[i].x,12);
         for(auto& c:columns) {
             if (c.semantic=="POSITION" || c.semantic=="indices" || (points && (c.semantic=="ids" || c.semantic=="widths"))) continue;
+            if (!points && mesh_normals(c,pos->size())) {
+                auto param=mesh.getSchema().getNormalsParam();
+                require(param.valid(),"Alembic normals are missing");
+                auto normals=param.getExpandedValue().getVals();
+                require(normals && normals->size()==c.count,"Alembic normal count differs");
+                if(c.count) std::memcpy(c.words.data(),normals->get(),12*c.count);
+                continue;
+            }
+            if (!points && mesh_uvs(c,pos->size())) {
+                auto param=mesh.getSchema().getUVsParam();
+                require(param.valid(),"Alembic UVs are missing");
+                auto stored=param.getIndexedValue().getVals();
+                require(stored && stored->size()==c.count,"Alembic UV count differs");
+                std::vector<abc::V2f> uvs(stored->get(),stored->get()+c.count);
+                turn_uvs(uvs);
+                if(c.count) std::memcpy(c.words.data(),&uvs[0].x,8*c.count);
+                continue;
+            }
             abc::IArrayProperty property(extra,c.semantic);
             abc::AbcA::ArraySamplePtr sample;
             property.get(sample);

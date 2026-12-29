@@ -916,6 +916,9 @@ impl PathFeedback {
 /// replay cannot request a pipeline that was not installed.
 #[cfg(target_os="macos")]
 pub(crate) type TraceVariant = crate::pipelines::Drawn<wgpu::ComputePipeline>;
+/// See `passes::path::FoldedSurfaces`.
+#[cfg(target_os="macos")]
+pub(crate) type FoldedStage = crate::pipelines::Drawn<Option<wgpu::ComputePipeline>>;
 #[cfg(not(target_os="macos"))]
 pub(crate) type TraceVariant = crate::pipelines::Drawn<std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>>;
 /// Secondary-hit wavefront stages encoded around a GI or reflection trace dispatch.
@@ -947,6 +950,8 @@ pub(crate) struct Dispatch {
     path_position: Option<(usize,u32,usize,bool)>,
     pipeline: Option<wgpu::ComputePipeline>,
     trace: Option<TraceVariant>,
+    #[cfg(target_os="macos")]
+    pub(crate) folded: Option<FoldedStage>,
     variant: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     wavefront: Option<std::sync::Arc<SecondaryWavefront>>,
     resolve_bind: Option<(wgpu::BindGroup, u32)>,
@@ -974,7 +979,7 @@ fn path_stage_ready(mode: Option<u32>, specialized: bool, ready_mask: u64) -> bo
 impl Dispatch {
     pub(crate) fn path_trace(executable: TraceVariant,
         bind: wgpu::BindGroup, material: wgpu::BindGroup, hits: wgpu::BindGroup, offset: u32, pixels: [u32; 3]) -> Self {
-        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, path_position:None, pipeline: None, variant: None, wavefront: None, resolve_bind: None, trace: Some(executable), bind, groups: pixels,
+        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(target_os="macos")] folded:None, #[cfg(not(target_os="macos"))] native_dispatch:None, path_position:None, pipeline: None, variant: None, wavefront: None, resolve_bind: None, trace: Some(executable), bind, groups: pixels,
             dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true, label: None }
     }
 
@@ -991,7 +996,7 @@ impl Dispatch {
     }
     #[cfg(target_os="macos")]
     fn encode_metal_stage(&self, pass: &mut wgpu::ComputePass<'_>, dims: [u32; 3],
-                          specialized: bool, prepared_queue: &mut Option<[u32; 3]>) {
+                          specialized: bool, ready_mask: u64, prepared_queue: &mut Option<[u32; 3]>) {
         if let Some((pipeline,bind,_))=&self.metal_args {
             // Indirect stages consume a published queue. Their outputs go to
             // other queues or later rounds. Consecutive consumers of the same
@@ -1005,7 +1010,9 @@ impl Dispatch {
         } else {
             *prepared_queue = None;
         }
-        pass.set_pipeline(self.trace.as_ref().unwrap().current(specialized));
+        let folded = self.folded.as_ref().filter(|_| ready_mask & (1u64 << crate::passes::path::stages::FOLDED_SURFACES) != 0)
+            .and_then(|stage| stage.current(true).as_ref());
+        pass.set_pipeline(folded.unwrap_or_else(|| self.trace.as_ref().unwrap().current(specialized)));
         pass.set_bind_group(0,&self.bind,self.dynamic_offset.as_slice());
         pass.set_bind_group(1,self.material.as_ref().unwrap(),&[]);
         pass.set_bind_group(3,self.hits.as_ref().unwrap(),&[]);
@@ -1031,7 +1038,7 @@ impl Dispatch {
                 label: self.label.as_deref().or(Some("path trace")),
                 timestamp_writes: None,
             });
-            self.encode_metal_stage(&mut pass,dims,stage_specialized,&mut None);
+            self.encode_metal_stage(&mut pass,dims,stage_specialized,ready_mask,&mut None);
         }
         #[cfg(not(target_os="macos"))]
         unsafe {
@@ -1140,6 +1147,8 @@ impl Dispatch {
             path_position: None,
             pipeline: Some(pipeline.clone()),
             trace: None,
+            #[cfg(target_os="macos")]
+            folded: None,
             variant: None,
             wavefront: None,
             resolve_bind: None,
@@ -1455,7 +1464,7 @@ fn encode_path_band(
             let mut prepared_queue = None;
             for dispatch in sequence {
                 let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
-                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut prepared_queue);
+                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, path_ready_mask, &mut prepared_queue);
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -1522,7 +1531,7 @@ fn encode_stream_round(
                 }),
             });
             let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
-            dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut None);
+            dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, path_ready_mask, &mut None);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1637,7 +1646,7 @@ impl Compute {
                             let mut prepared_queue = None;
                             for dispatch in dispatches.iter().filter(|d| d.path_position.unwrap().2 == band && (!d.color_only || color_enabled)) {
                                 let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
-                                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut prepared_queue);
+                                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, path_ready_mask, &mut prepared_queue);
                             }
                         }
                     }

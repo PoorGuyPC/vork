@@ -91,7 +91,7 @@ const CAMERA_PLANES: &[&str] = &[
     "EmissionG",
     "EmissionB",
     "EmissionLength",
-    "EmissionBounce",
+    "EmissionLimit",
     "LightLength",
     "SampledLightLength",
     "MeshLength",
@@ -142,6 +142,7 @@ const MEDIUM: &[(&str, u32)] = &[
     ("ResolveSlots", 1),
     ("EnvironmentWeight", 3),
     ("ScatterSource", 1),
+    ("ResolveSurvival", 1),
 ];
 
 #[derive(Clone, Copy)]

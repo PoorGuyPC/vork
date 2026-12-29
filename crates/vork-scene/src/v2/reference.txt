@@ -215,7 +215,7 @@ node.audio: {file,gain}|null; file relative to scene; gain defaults to 1 and sca
 node.audio.file: file-path|null; mono/stereo; relative to scene; omitted = movie soundtracks and children; JSON shape: string|null
 node.audio.gain: number; linear amplitude over source plus children; default 1; keyable; default 1; JSON shape: number
 node.children: node[]; default []; JSON shape: Node object[]
-node.clip-path: node-name|null; 2D; that node's shape, in this node's coordinates, clips this node; it is not painted itself; JSON shape: string|null
+node.clip-path: node-name|null; 2D; that node's shape, by its fill-rule and in this node's coordinates, clips this node; it is not painted itself; JSON shape: string|null
 node.composition: composition|null; 2d: a canvas, its children painted to one picture; in a 3D world seen through an image's render.root; 3d: in a canvas, a world picture the size of the canvas's box; composition.camera selects its camera (infer the only camera), composition.background defaults to transparent; JSON shape: Composition object|null
 node.content (text): string|run[]; position by the text box's top-left; switch content with STEP keys; runs set font and paint; white-space controls newlines; JSON shape: string|Run object[]
 node.d (path): string; SVG path data, px; "none" or empty paints nothing; default none; JSON shape: string
@@ -243,7 +243,7 @@ node.mask: node-name|null; 2D; that node's picture, in this node's coordinates, 
 node.mask-type: luminance|alpha; default luminance; JSON shape: "luminance"|"alpha"
 node.geometry (mesh): geometry-name|inline geometry; JSON shape: string|Geometry object
 node.instances (mesh): instances|null; JSON shape: Instances object|null
-node.instances.attributes (mesh): equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs; default {}; JSON shape: {name: string|Buffer object}
+node.instances.attributes (mesh): equal-length buffers: TRANSLATION vec3, ROTATION vec4 (xyzw), SCALE vec3 (omitted = identity; any zero world-scale component hides the instance), time_offset f32 (seconds added to sample time for authored instance poses, deformation and animated material inputs), pass_index u32, custom float and integer columns bind to material inputs; a column nothing reads is reported; default {}; JSON shape: {name: string|Buffer object}
 node.instances.count (mesh): one-element u32 compute buffer; zero to attribute capacity; overflow rejects the exposure; JSON shape: string|Buffer object|null
 node.instances.generation (mesh): pinned take generation; JSON shape: string|null
 node.instances.ids (mesh): u32 identity buffer; one unique ID per live row; omitted matches by row; JSON shape: string|Buffer object|null

@@ -1,51 +1,5 @@
 use super::*;
 
-#[test]
-fn skipped_work_preserves_gpu_bytes() -> Result<()> {
-    for (w, h) in [(4, 4), (16, 8), (32, 64)] {
-        for alpha in [false, true] {
-            let pixels: Vec<u8> = (0..w * h)
-                .flat_map(|i| {
-                    let x = i % w;
-                    let y = i / w;
-                    [
-                        (x * 79 + y * 11) as u8,
-                        (x * y * 17) as u8,
-                        (i * 137) as u8,
-                        if alpha { (i * 53) as u8 } else { 255 },
-                    ]
-                })
-                .collect();
-            for srgb in [false, true] {
-                for astc in [false, true] {
-                    assert_eq!(
-                        encode_basis(&pixels, w, h, srgb, astc, false)?,
-                        encode_basis(&pixels, w, h, srgb, astc, true)?,
-                        "{w}x{h}, alpha={alpha}, srgb={srgb}, astc={astc}"
-                    );
-                }
-            }
-        }
-    }
-    for color in [
-        [0, 0, 0, 0],
-        [255, 255, 255, 255],
-        [19, 83, 207, 0],
-        [19, 83, 207, 143],
-    ] {
-        let pixels = color.repeat(16);
-        for srgb in [false, true] {
-            for astc in [false, true] {
-                assert_eq!(
-                    encode_basis(&pixels, 4, 4, srgb, astc, false)?,
-                    encode_basis(&pixels, 4, 4, srgb, astc, true)?
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Exercise endpoint parity with solid, correlated, and unrelated RGB values.
 /// A mixed image keeps opaque blocks next to nonconstant-alpha blocks.
 pub(crate) fn opacity_pixels(w: u32, h: u32, seed: u32, mixed: bool) -> Vec<u8> {
@@ -70,7 +24,7 @@ pub(crate) fn opacity_pixels(w: u32, h: u32, seed: u32, mixed: bool) -> Vec<u8> 
         .collect()
 }
 
-pub(crate) fn assert_opaque_blocks(input: &[u8], w: u32, h: u32, data: &[u8], astc: bool) -> usize {
+pub(crate) fn assert_opaque_blocks(input: &[u8], w: u32, h: u32, data: &[u8]) -> usize {
     let mut checked = 0;
     for by in 0..h.div_ceil(4) {
         for bx in 0..w.div_ceil(4) {
@@ -86,16 +40,12 @@ pub(crate) fn assert_opaque_blocks(input: &[u8], w: u32, h: u32, data: &[u8], as
             }
             let at = ((by * w.div_ceil(4) + bx) * 16) as usize;
             let mut decoded = [0; 16];
-            if astc {
-                texture2ddecoder::decode_astc_block(&data[at..at + 16], 4, 4, &mut decoded);
-            } else {
-                texture2ddecoder::decode_bc7_block(&data[at..at + 16], &mut decoded);
-            }
+            texture2ddecoder::decode_bc7_block(&data[at..at + 16], &mut decoded);
             for (i, pixel) in decoded.into_iter().enumerate() {
                 assert_eq!(
                     pixel >> 24,
                     255,
-                    "astc={astc}, {w}x{h}, block=({bx},{by}), texel={i}, bytes={:02x?}",
+                    "{w}x{h}, block=({bx},{by}), texel={i}, bytes={:02x?}",
                     &data[at..at + 16]
                 );
             }
@@ -103,68 +53,6 @@ pub(crate) fn assert_opaque_blocks(input: &[u8], w: u32, h: u32, data: &[u8], as
         }
     }
     checked
-}
-
-#[test]
-fn opaque_alpha_native_codecs_and_mips() -> Result<()> {
-    let mut checked = 0;
-    for (w, h) in [(4u32, 4u32), (12, 28), (64, 32)] {
-        for seed in 0..8 {
-            for mixed in [false, true] {
-                let pixels = opacity_pixels(w, h, seed, mixed);
-                for srgb in [false, true] {
-                    // Basis generates its own filtered mip chain. Opaque images
-                    // must stay opaque throughout; mixed images check base blocks.
-                    for astc in [false, true] {
-                        let encoded = encode_basis(&pixels, w, h, srgb, astc, true)?;
-                        checked += assert_opaque_blocks(&pixels, w, h, &encoded, astc);
-                        if !mixed {
-                            let (mut mw, mut mh, mut offset) = (w, h, 0);
-                            loop {
-                                let length = (mw.div_ceil(4) * mh.div_ceil(4) * 16) as usize;
-                                checked += assert_opaque_blocks(
-                                    &[0, 0, 0, 255].repeat((mw * mh) as usize),
-                                    mw,
-                                    mh,
-                                    &encoded[offset..offset + length],
-                                    astc,
-                                );
-                                offset += length;
-                                if mw == 1 && mh == 1 {
-                                    break;
-                                }
-                                mw = (mw / 2).max(1);
-                                mh = (mh / 2).max(1);
-                            }
-                            assert_eq!(offset, encoded.len());
-                        }
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        let encoded = native_bc7(&pixels, w, h, srgb);
-                        let mut offset = 0;
-                        visit_native_mips(&pixels, w, h, srgb, |input, pw, ph| {
-                            let length = (pw / 4 * (ph / 4) * 16) as usize;
-                            checked += assert_opaque_blocks(
-                                input,
-                                pw,
-                                ph,
-                                &encoded[offset..offset + length],
-                                false,
-                            );
-                            offset += length;
-                        });
-                        assert_eq!(offset, encoded.len());
-                    }
-                }
-            }
-        }
-    }
-    assert!(checked > 1000);
-    eprintln!(
-        "exact alpha 255: {checked} opaque blocks, native BC7 and Basis BC7/ASTC, linear/sRGB and mips"
-    );
-    Ok(())
 }
 
 #[test]
@@ -197,24 +85,23 @@ fn opaque_alpha_gpu_codecs_and_mips() -> Result<()> {
                     };
                     let tex = crate::gpu_bc7::texture(&r.device, w, h, levels, format);
                     let (_, encoded) = scratch
-                        .submit(&ctx, tex, pixels.clone(), w, h, format, bytes, true)?
+                        .submit(&ctx, tex, vec![pixels.clone()], w, h, format, bytes, true)?
                         .finish(&ctx, &mut scratch)?;
-                    checked += assert_opaque_blocks(&pixels, w, h, &encoded, false);
-                    // Power-of-two mips use the same texel-centre filter on CPU/GPU.
-                    #[cfg(target_arch = "x86_64")]
-                    if !mixed || w.is_power_of_two() && h.is_power_of_two() {
+                    checked += assert_opaque_blocks(&pixels, w, h, &encoded);
+                    // An opaque image stays opaque at every size.
+                    if !mixed {
                         let mut offset = 0;
-                        visit_native_mips(&pixels, w, h, srgb, |input, pw, ph| {
-                            let length = (pw / 4 * (ph / 4) * 16) as usize;
+                        for mip in 0..levels {
+                            let (mw, mh) = ((w >> mip).max(1), (h >> mip).max(1));
+                            let length = (mw.div_ceil(4) * mh.div_ceil(4) * 16) as usize;
                             checked += assert_opaque_blocks(
-                                input,
-                                pw,
-                                ph,
+                                &[255; 4].repeat((mw * mh) as usize),
+                                mw,
+                                mh,
                                 &encoded[offset..offset + length],
-                                false,
                             );
                             offset += length;
-                        });
+                        }
                         assert_eq!(offset, encoded.len());
                     }
                 }
@@ -226,5 +113,73 @@ fn opaque_alpha_gpu_codecs_and_mips() -> Result<()> {
         "exact alpha 255: {checked} opaque blocks, GPU BC7, linear/sRGB and mips; adapter={:?}",
         r.adapter_info
     );
+    Ok(())
+}
+
+/// Twelve columns, four white, four black, four white, shrink to 6, 3 and 1 texel. The last
+/// step covers three texels: it must average them all, or distant stripes vanish.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn last_mip_averages_odd_sizes() -> Result<()> {
+    let r = crate::test_renderer()?;
+    if !r
+        .device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return Ok(());
+    }
+    let ctx = crate::gpu_bc7::Context::new(&r)?;
+    let mut scratch = crate::gpu_bc7::Scratch::default();
+    for vertical in [false, true] {
+        let (w, h) = if vertical { (4u32, 12u32) } else { (12, 4) };
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let along = if vertical { i / w } else { i % w };
+                let v = if along / 4 == 1 { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let format = wgpu::TextureFormat::Bc7RgbaUnorm;
+        let bytes = [(12u32, 4u32), (6, 2), (3, 1), (1, 1)]
+            .map(|(long, short)| long.div_ceil(4) * short.div_ceil(4) * 16)
+            .iter()
+            .sum::<u32>() as usize;
+        let texture = crate::gpu_bc7::texture(&r.device, w, h, 4, format);
+        let (_, encoded) = scratch
+            .submit(&ctx, texture, vec![pixels], w, h, format, bytes, true)?
+            .finish(&ctx, &mut scratch)?;
+        let mut decoded = [0; 16];
+        texture2ddecoder::decode_bc7_block(&encoded[encoded.len() - 16..], &mut decoded);
+        let [_, green, _, alpha] = decoded[0].to_le_bytes();
+        assert!((169..=171).contains(&green), "two thirds of white, got {green}");
+        assert_eq!(alpha, 255);
+    }
+    Ok(())
+}
+
+/// Every GPU that samples BC7 compresses, whatever its processor and the image's size.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn every_size_is_compressed() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let bc = r
+        .device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let limits = r.device.limits();
+    let largest = limits.max_texture_dimension_2d;
+    eprintln!(
+        "{:?} {}: BC {bc}, largest texture {largest}, buffer {}, storage binding {}",
+        r.adapter_info.backend,
+        r.adapter_info.name,
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size
+    );
+    for size in [4, 1024, 8192, 16384, largest] {
+        let plan = Codec::new(&r).plan(blake3::hash(b"image"), true, ImageAlpha::Data, size, size);
+        let software = r.adapter_info.device_type == wgpu::DeviceType::Cpu;
+        assert_eq!(plan.is_some(), bc && !software, "{size} texels");
+    }
     Ok(())
 }

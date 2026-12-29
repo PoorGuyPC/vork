@@ -89,7 +89,8 @@ PoseVertex evaluate_vertex(uint i, uint pose, float4 header) {
 [shader("compute")]
 [numthreads(REG_DEFORM_GROUP, 1, 1)]
 void evaluate(uint3 id : SV_DispatchThreadID) {
-    uint i=id.x, pose=id.y;
+    // Rows of vertices lie along z, because y holds the poses.
+    uint i=id.x+id.z*REG_DISPATCH_ROW*REG_DEFORM_GROUP, pose=id.y;
     float4 header=parameter(0u,pose);
     if (i>=asuint(header.x)) {return;}
     PoseVertex vertex=evaluate_vertex(i,pose,header);

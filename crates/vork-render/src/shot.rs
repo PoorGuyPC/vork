@@ -311,14 +311,11 @@ pub fn exit_process(code: i32) -> ! {
     vork_inputs::remove_private_inputs_for_exit();
     // This boundary skips Rust drops; deliver queued diagnostics before exiting.
     vork_slang::progress::finish_events();
-    // _exit skips the pipeline cache's destructor. Its Metal binary archive
-    // backs onto temporary files (read lazily while the process runs);
-    // remove them here, after every output is delivered. Live owners and
-    // any unfinished background compiles keep the in-memory archive. A
-    // serialization in flight finishes first, so its file is removed too;
-    // nothing is serialized or published afterwards.
+    // Metal takes and gives binary archives as files, which exist only while one is
+    // handed over. A background save may be doing that now: let it finish, so _exit
+    // doesn't leave its file behind. Pipelines are still served until the end.
     #[cfg(target_os = "macos")]
-    wgpu::hal::metal::release_archive_files_for_exit();
+    wgpu::hal::metal::finish_archive_files_for_exit();
     immediate_exit(code)
 }
 
@@ -1760,7 +1757,7 @@ impl Shot {
                                     if let Some(view_update) = view_update
                                         && key == plan.delivery && (!plan.requires_pinned || installed.pinned_variants)
                                         && installed.select_camera(camera, diagnostic)
-                                        && installed.resize_view(&renderer, &scene, frame_budget.is_some())?
+                                        && installed.resize_view(&renderer, &scene)?
                                         && match view_update {
                                             Some((view, index)) => installed.set_view(view, index, &renderer.uploads)?,
                                             None => true,
@@ -3097,6 +3094,7 @@ pub(crate) fn install_plan(renderer: &Renderer, scene: &vork_scene::Scene,
         gpu_color,
         display,
         variants,
+        more_pictures: kept || frames > 1,
         previous_resources,
         opened: opened.clone(),
         request_denoise: kept,

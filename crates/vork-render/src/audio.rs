@@ -595,6 +595,12 @@ impl MovieSound {
             .map(|n| mix.node(n))
             .transpose()?;
         let frames = mix.render_range(first, last, scene.render.fps, root)?;
+        let peak = frames.iter().flatten().fold(0_f32, |peak, sample| peak.max(sample.abs()));
+        if peak > 1. {
+            crate::warnings::approximated("audio_clipped", serde_json::json!({"peak": peak}),
+                format!("the sound mix peaks at {peak} times full scale and may clip in the movie; \
+                    divide audio.gain on each source or on their common parent by {peak} or more"));
+        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let wav = loop {
             let path = std::env::temp_dir().join(format!(
@@ -692,6 +698,23 @@ mod tests {
         let past = i64::from(SAMPLE_RATE) * MAX_AUDIO_WINDOW_SECONDS + 1;
         let error = mix.render_samples(0, past, None).unwrap_err();
         assert_eq!(error.to_string(), window_limit_error());
+        Ok(())
+    }
+
+    /// A movie holds sound up to full scale; WAV output is float and holds any.
+    #[test]
+    fn a_movie_mix_past_full_scale_warns_with_the_gain_that_fits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        vork_audio::write_wav(&dir.path().join("tone.wav"), &vec![[0.8; 2]; 4800])?;
+        for (voices, warned) in [(1, false), (2, true), (23, true)] {
+            let nodes: Vec<_> = (0..voices).map(|_| serde_json::json!({"audio":{"file":"tone.wav"}})).collect();
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            let sound = MovieSound::prepare(&scene(nodes.into()), dir.path(), 0, 2, &[PathBuf::from("a.mov")], &Default::default())?;
+            assert!(sound.is_some());
+            let warnings = collector.snapshot();
+            assert_eq!(warnings.iter().any(|w| w.code == "audio_clipped" && w.dropped.contains(&format!("by {} or more", w.requested["peak"].as_f64().unwrap() as f32))), warned, "{warnings:?}");
+        }
         Ok(())
     }
 

@@ -20,7 +20,7 @@ pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_driver_cache_f
 pub(crate) use pipeline_seed::pending_seed_download;
 
 use crate::constants::{
-    DISK_CACHE_BUDGET, DISK_CACHE_EVICT_HEADROOM_DIVISOR, DISK_CACHE_HEADROOM_DIVISOR,
+    DISK_CACHE_BUDGET, DISK_CACHE_EVICT_HEADROOM_DIVISOR, DISK_CACHE_HEADROOM_DIVISOR, PROGRAM_IN_USE,
 };
 use std::{
     fs,
@@ -172,9 +172,6 @@ impl Store {
             Ok(())
         })();
     }
-    fn make_room(&self, incoming: u64) -> std::io::Result<bool> {
-        self.make_room_for(incoming, &[], &[])
-    }
     /// Reserve the final stored size under the writer lock.
     /// Replaced entries give credit without being unlinked. Protected entries
     /// still count toward the budget and cannot be chosen for eviction.
@@ -281,15 +278,8 @@ fn reserve_bytes(
     }
     let limit = budget - incoming;
     let after_removal = if evict && bytes - credit > limit {
-        // When a write overflows the budget, clear a fraction of the budget as
-        // headroom so subsequent writes reuse store.lock's byte count instead of
-        // rescanning every cache entry under the exclusive lock on each write.
-        let headroom = if incoming > 0 {
-            budget / DISK_CACHE_EVICT_HEADROOM_DIVISOR
-        } else {
-            0
-        };
-        trim_to_budget(files, bytes - credit, limit.saturating_sub(headroom))
+        let for_program = incoming == 0 || replaced.iter().any(|path| is_program(path));
+        trim_to_budget(files, bytes - credit, budget, incoming, for_program)
     } else {
         bytes - credit
     };
@@ -304,22 +294,61 @@ fn current_budget(root: &Path, committed: u64, staged: u64) -> u64 {
         configured.min(committed.saturating_add(free).saturating_add(staged) / DISK_CACHE_HEADROOM_DIVISOR)
     })
 }
+fn is_program(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.parent().is_some_and(|parent| parent.ends_with("pipeline-seeds"))
+        || [".pipeline-", ".segment-", ".retained-", ".slang-", ".path-engine-", ".path-stage-", ".material-displacement-",
+            ".metal-library-", ".shader-warm-"]
+            .iter().any(|kind| name.contains(kind))
+}
+
+/// Make room for `incoming` bytes: advisory records leave first, then entries by age, then programs in use,
+/// and those only for another program (`for_program`) and no more than it needs. A program is small and takes
+/// seconds to compile, while a scene can write gigabytes of textures that are quick to make again. In use are
+/// the programs read in the last week, the latest up to half of the budget, so that they cannot keep
+/// everything else out. Nothing is removed for an entry that would not fit anyway.
 fn trim_to_budget(
-    files: Vec<(SystemTime, u64, PathBuf)>,
+    mut files: Vec<(SystemTime, u64, PathBuf)>,
     mut bytes: u64,
     budget: u64,
+    incoming: u64,
+    for_program: bool,
 ) -> u64 {
-    if bytes <= budget {
+    let limit = budget.saturating_sub(incoming);
+    if bytes <= limit {
         return bytes;
     }
-    // Advisory records never take precedence over a driver archive or shader payload.
+    // A write that overflows the budget clears a fraction of it on top, so that subsequent writes reuse
+    // store.lock's byte count instead of rescanning every cache entry under the exclusive lock.
+    let headroom = if incoming > 0 { budget / DISK_CACHE_EVICT_HEADROOM_DIVISOR } else { 0 };
+    const IN_USE: u8 = 2;
+    let now = SystemTime::now();
+    let mut share = budget / 2;
+    files.sort_unstable_by_key(|&(used, _, _)| std::cmp::Reverse(used));
     let mut files: Vec<_> = files
         .into_iter()
-        .map(|(used, len, path)| (!pipeline_seed::advisory_entry(&path), used, len, path))
+        .map(|(used, len, path)| {
+            // A time in the future is recent too.
+            let recent = now.duration_since(used).map_or(true, |age| age <= PROGRAM_IN_USE);
+            let class = if pipeline_seed::advisory_entry(&path) {
+                0
+            } else if recent && len <= share && is_program(&path) {
+                share -= len;
+                IN_USE
+            } else {
+                1
+            };
+            (class, used, len, path)
+        })
         .collect();
-    files.sort_unstable_by_key(|&(non_advisory, used, _, _)| (non_advisory, used));
-    for (_, _, len, path) in files {
-        if bytes <= budget {
+    let others: u64 = files.iter().filter(|file| file.0 != IN_USE).map(|file| file.2).sum();
+    if !for_program && bytes.saturating_sub(others) > limit {
+        return bytes;
+    }
+    files.sort_unstable_by_key(|&(class, used, _, _)| (class, used));
+    for (class, _, len, path) in files {
+        let enough = if class == IN_USE { limit } else { limit.saturating_sub(headroom) };
+        if bytes <= enough || class == IN_USE && !for_program {
             break;
         }
         let removed = if path.is_dir() {
@@ -1010,7 +1039,7 @@ pub fn observe_entry_write_failures(report: fn(&Path, &str)) {
 }
 
 fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
-    let result = publish_entry(path, parts, true);
+    let result = publish_entry(path, parts, &[]);
     if let Some(report) = ENTRY_WRITE_FAILURE.get() {
         match &result {
             Ok(true) => {}
@@ -1021,8 +1050,9 @@ fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
     result
 }
 
-/// Stage independent entries concurrently between admission and publication.
-fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<bool> {
+/// Stage independent entries concurrently between admission and publication. Room is made by evicting
+/// entries that are not `protected`.
+fn publish_entry(path: &Path, parts: &[&[u8]], protected: &[&Path]) -> std::io::Result<bool> {
     let incoming = parts
         .iter()
         .try_fold(blake3::OUT_LEN as u64, |n, p| n.checked_add(p.len() as u64))
@@ -1030,7 +1060,7 @@ fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<b
     if incoming > configured_budget() {
         return Ok(false);
     }
-    match stage_and_publish(path, parts, evict, incoming) {
+    match stage_and_publish(path, parts, protected, incoming) {
         Err(error) if matches!(error.kind(),
             std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
         ) => Ok(false),
@@ -1038,7 +1068,7 @@ fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<b
     }
 }
 
-fn stage_and_publish(path: &Path, parts: &[&[u8]], evict: bool, incoming: u64) -> std::io::Result<bool> {
+fn stage_and_publish(path: &Path, parts: &[&[u8]], protected: &[&Path], incoming: u64) -> std::io::Result<bool> {
     let root = path.parent().unwrap();
     let Some(mut staged) = admit_stage(root, incoming)? else { return Ok(false) };
     fill_stage(path, parts, &mut staged)?;
@@ -1056,7 +1086,7 @@ fn stage_and_publish(path: &Path, parts: &[&[u8]], evict: bool, incoming: u64) -
     let total = match fits {
         Some(total) => total,
         None => {
-            let Some(total) = reserve_bytes(root, incoming, &[path], &[], evict, incoming)? else {
+            let Some(total) = reserve_bytes(root, incoming, &[path], protected, true, incoming)? else {
                 return Ok(false);
             };
             total
@@ -1845,7 +1875,7 @@ mod tests {
                 (meta.modified().unwrap(), meta.len(), path.clone())
             })
             .collect();
-        trim_to_budget(files, 73, 35);
+        trim_to_budget(files, 73, 35, 0, true);
         assert!(old.exists());
         assert!(!recent.exists());
         let mut bytes = Vec::new();
@@ -1989,10 +2019,79 @@ mod tests {
                 (meta.modified().unwrap(), meta.len(), path.clone())
             })
             .collect();
-        trim_to_budget(files, 1026, 1024);
+        trim_to_budget(files, 1026, 1024, 0, true);
         assert!(!old.exists());
         assert!(recent.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn programs_in_use_outlast_newer_textures() {
+        let root = tempfile::tempdir().unwrap();
+        let seeds = root.path().join("pipeline-seeds").join("a".repeat(64));
+        fs::create_dir_all(&seeds).unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let entry = |kind, name: &str| store.path(kind, 1, blake3::hash(name.as_bytes()));
+        let now = SystemTime::now();
+        let ago = |seconds| now - std::time::Duration::from_secs(seconds);
+        let day = 24 * 60 * 60;
+        let programs = [
+            (seeds, ago(6 * day)),
+            (root.path().join(format!("{}.pipeline-v3.entry", "b".repeat(64))), ago(3600)),
+            (root.path().join(format!("{}.segment-{}.entry", "b".repeat(64), "c".repeat(64))), ago(3000)),
+            (entry("slang-program", "x"), ago(2 * day)),
+            (entry("path-engine", "x"), ago(day)),
+            (entry("material-displacement", "x"), ago(day / 2)),
+        ];
+        let old_version = (entry("slang-variant", "old"), ago(30 * day));
+        let textures = [(entry("decoded-texture", "x"), ago(60)), (entry("compressed-texture", "x"), ago(1))];
+        let unknown = (entry("something-new", "x"), ago(120));
+        let files: Vec<_> = programs.iter().chain([&old_version, &unknown]).chain(&textures)
+            .map(|(path, used)| {
+                if !path.is_dir() { fs::write(path, b"entry").unwrap(); }
+                (*used, if programs.iter().any(|(program, _)| program == path) { 1 } else { 10 }, path.clone())
+            }).collect();
+        let total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        // One at a time: the old version, the unknown kind, then the textures by age.
+        for (gone, (path, _)) in [&old_version, &unknown, &textures[0], &textures[1]].into_iter().enumerate() {
+            let left: Vec<_> = files.iter().filter(|(_, _, path)| path.exists()).cloned().collect();
+            let bytes = total - 10 * gone as u64;
+            assert_eq!(trim_to_budget(left, bytes, bytes - 1, 0, false), bytes - 10);
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(programs.iter().all(|(path, _)| path.exists()));
+
+        // A budget of 10 protects the five read last. A texture does not take their place, not even for the
+        // headroom, and removes nothing if it does not fit without them.
+        let programs = &files[..6];
+        let present = || programs.iter().map(|(_, _, path)| path.exists()).collect::<Vec<_>>();
+        assert_eq!(trim_to_budget(programs.to_vec(), 6, 10, 5, false), 5);
+        assert_eq!(present(), [false, true, true, true, true, true]);
+        assert_eq!(trim_to_budget(programs[1..].to_vec(), 5, 10, 6, false), 5);
+        assert_eq!(present(), [false, true, true, true, true, true]);
+        // Another program takes the place of as many as it needs.
+        assert_eq!(trim_to_budget(programs[1..].to_vec(), 5, 10, 6, true), 4);
+        assert_eq!(present(), [false, true, true, false, true, true]);
+    }
+
+    #[test]
+    fn a_texture_that_only_fits_without_the_programs_removes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let program = root.path().join(format!("{}.pipeline-v3.entry", "b".repeat(64)));
+        let texture = |name: &str| store.path("decoded-texture", 1, blake3::hash(name.as_bytes()));
+        fs::write(&program, [1; 2000]).unwrap();
+        fs::write(texture("old"), [2; 2000]).unwrap();
+        const BUDGET: u64 = 5000;
+        TEST_AVAILABLE_SPACE.with(|free| {
+            *free.borrow_mut() = Some(Box::new(|_| BUDGET * DISK_CACHE_HEADROOM_DIVISOR - 4000));
+        });
+        let too_large = store.make_room_for(3500, &[&texture("new")], &[]).unwrap();
+        let both_left = program.exists() && texture("old").exists();
+        let fits = store.make_room_for(2500, &[&texture("new")], &[]).unwrap();
+        TEST_AVAILABLE_SPACE.with(|free| *free.borrow_mut() = None);
+        assert!(!too_large && both_left);
+        assert!(fits && program.exists() && !texture("old").exists());
     }
 
     #[test]

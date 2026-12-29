@@ -48,8 +48,7 @@ pub(crate) struct PreparedProgram {
     atomic_columns: Option<BTreeSet<usize>>,
     layout:Vec<[u32;4]>,
     binding_records: usize,
-    uniform_layout: bool,
-    contiguous: bool,
+    physical: ComputePages,
     implicit:Vec<GeometryInputBinding>,
     active_bindings: BTreeSet<u32>,
     stop_buffer: Option<String>,
@@ -83,7 +82,7 @@ impl PreparedProgram {
 
     fn dispatch_shader(&self) -> Result<(String, Vec<(u32, Option<bool>)>, BTreeSet<u32>)> {
         let mut shader = self.artifact.wgsl.clone();
-        let mut types = vec![(0, None), (1, None), (2, (!self.uniform_layout).then_some(true))];
+        let mut types = vec![(0, None), (1, None), (2, (!self.physical.uniform).then_some(true))];
         types.extend(self.used.iter().enumerate().map(|(index, page)|
             (index as u32 + 4, Some(!self.writable_pages.contains(page)))));
         if !self.artifact.inputs.fields.is_empty() {
@@ -117,7 +116,7 @@ where
         // Layout and scalar values live in each dispatch's bindings.
         // Equal shader text and binding types can share the driver pipeline.
         let (shader, types, _) = unit.dispatch_shader()?;
-        if types.iter().filter(|(_, ty)| ty.is_some()).count() > storage_budget(r, unit.uniform_layout) as usize {
+        if types.iter().filter(|(_, ty)| ty.is_some()).count() > storage_budget(r, unit.physical.uniform) as usize {
             continue; // Installation reports the pass and its complete layout below.
         }
         fixed.entry((shader, types)).or_insert_with(Vec::new).push((key, name));
@@ -211,8 +210,8 @@ pub(crate) fn admit_seed<T>(
     let needs_history_split = !history_pages.is_disjoint(&non_history_pages);
     let cheap_fit = !needs_history_split && prepared.values().all(|shader| {
         let upper = shader.used.len() + shader.implicit.len() + query_storage_bindings(shader)
-            + usize::from(!shader.uniform_layout) + usize::from(!shader.artifact.inputs.fields.is_empty()) + 1;
-        upper <= storage_budget(r, shader.uniform_layout) as usize
+            + usize::from(!shader.physical.uniform) + usize::from(!shader.artifact.inputs.fields.is_empty()) + 1;
+        upper <= storage_budget(r, shader.physical.uniform) as usize
     });
     if cheap_fit {
         match reserve(seed) {
@@ -261,7 +260,7 @@ pub(crate) fn admit_seed<T>(
         for ((name, scope), shader) in &prepared {
             if scope.is_some() { continue; }
             let (_, types, active) = shader.dispatch_shader()?;
-            let slots = storage_budget(r, shader.uniform_layout) as usize;
+            let slots = storage_budget(r, shader.physical.uniform) as usize;
             let fixed = types.iter().filter(|(_, kind)| kind.is_some()).count() - shader.used.len()
                 + query_storage_bindings(shader) - shader.implicit.iter().filter(|input|
                     active.contains(&input.binding) && matches!(input.input, GeometryInput::Previous(_))).count();
@@ -1178,7 +1177,7 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
     } else {
         None
     };
-    let prepared = PreparedProgram {artifact,portable_wgsl,native_template,#[cfg(test)] header,#[cfg(test)] native_pages:physical.slang(allow_native_float_atomics),native_header,origin,identity:inputs,#[cfg(test)] key,lineage:lineage.finalize(),used,writable_pages,atomic_columns,layout,binding_records,uniform_layout,contiguous,implicit,active_bindings,input_binding,stop_buffer,transaction_writes};
+    let prepared = PreparedProgram {artifact,portable_wgsl,native_template,#[cfg(test)] header,#[cfg(test)] native_pages:physical.slang(allow_native_float_atomics),native_header,origin,identity:inputs,#[cfg(test)] key,lineage:lineage.finalize(),used,writable_pages,atomic_columns,layout,binding_records,physical,implicit,active_bindings,input_binding,stop_buffer,transaction_writes};
     Ok(prepared)
 }
 
@@ -1281,7 +1280,7 @@ struct Dispatch {
     tile_kinds: Vec<[usize; 2]>,
     rebind: Option<contacts::DispatchBindings>,
     scope: Option<usize>,
-    samples_position: bool,
+    pose: Pose,
     endpoint_inputs: bool,
     collider_pose: Option<(crate::geometry_sampling::ColliderNodes,usize)>,
     display_frame: Option<usize>,
@@ -1346,6 +1345,8 @@ pub(crate) struct Compute {
     frame_sources: Vec<String>,
     exposure_ranges: Vec<ExposurePage>,
     exposure_placement_ranges: Vec<(usize, u64, u64)>,
+    exposure_outputs: bool,
+    pub(crate) blur_gaps: BlurGaps,
     frame_reads_simulation: bool,
     checkpoint_store: disk_cache::Store,
     gpu_only_checkpoints: bool,
@@ -1355,6 +1356,8 @@ pub(crate) struct Compute {
     checkpoint_writing: Arc<std::sync::atomic::AtomicUsize>,
     identity: blake3::Hash,
     tick: wgpu::Buffer,
+    /// The clock of frame programs that continue from stored state.
+    step_tick: Option<wgpu::Buffer>,
     fps: f32,
     rate: vork_time::Time,
     frames: u32,
@@ -1404,21 +1407,83 @@ impl Checkpoint {
         for buffer in self.buffers {buffer.unmap();}
     }
 }
+/// A scene time and the output frame it belongs to. Every sample of an open
+/// shutter belongs to the exposure's own frame, so frame programs keep one
+/// frame index and one predecessor state while only their clock moves.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SampleTime {
+    pub(crate) time: vork_time::Request,
+    /// The exposure's frame time while its shutter is open.
+    exposure: Option<vork_time::Request>,
+    /// Leaves placement programs at the frame's own output.
+    retained: bool,
+}
+impl SampleTime {
+    pub(crate) fn new(time: vork_time::Request, exposure: Option<&vork_time::Request>) -> Self {
+        Self { time, exposure: exposure.cloned(), retained: false }
+    }
+    /// The state an exposure keeps for this sample. Placement programs start
+    /// from it when the sample is selected.
+    pub(crate) fn retained(&self) -> Self { Self { retained: true, ..self.clone() } }
+    /// The same instant of the preceding output frame's exposure.
+    pub(crate) fn previous(&self, rate: vork_time::Time) -> Result<Self> {
+        Ok(Self { time: self.time.previous(rate)?,
+            exposure: self.exposure.as_ref().map(|frame| frame.previous(rate)).transpose()?,
+            retained: self.retained })
+    }
+    fn frame(&self) -> &vork_time::Request { self.exposure.as_ref().unwrap_or(&self.time) }
+}
+impl From<vork_time::Request> for SampleTime {
+    fn from(time: vork_time::Request) -> Self { Self::new(time, None) }
+}
+impl From<&vork_time::Request> for SampleTime {
+    fn from(time: &vork_time::Request) -> Self { Self::new(time.clone(), None) }
+}
+impl From<f32> for SampleTime {
+    fn from(time: f32) -> Self { Self::new(time.into(), None) }
+}
+impl From<&SampleTime> for SampleTime {
+    fn from(time: &SampleTime) -> Self { time.clone() }
+}
+
+/// When a frame program runs again between output frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pose {
+    /// Never: every sample reads the frame's own output.
+    Held,
+    /// It writes columns of instances or points: at each sample of an open shutter.
+    Shutter,
+    /// It deforms a surface or curve: at any requested time.
+    Surface,
+}
+impl Pose {
+    fn runs_at(self, time: &SampleTime) -> bool {
+        match self { Self::Held => false, Self::Shutter => time.exposure.is_some() && !time.retained, Self::Surface => true }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ComputeTimeKey {
     pub(crate) tick: u32,
     frame: u32,
     pose: Vec<u8>,
+    /// Sample time of the placement programs. An exposure runs them again
+    /// instead of keeping their output for every sample.
+    shutter: Vec<u8>,
 }
 impl ComputeTimeKey {
     pub(crate) fn nominal(tick: u32, frame: u32) -> Self {
-        Self { tick, frame, pose: Vec::new() }
+        Self { tick, frame, pose: Vec::new(), shutter: Vec::new() }
     }
+    /// The state an exposure keeps for this sample.
+    pub(crate) fn retained(&self) -> Self { Self { shutter: Vec::new(), ..self.clone() } }
     pub(crate) fn append(&self, bytes: &mut Vec<u8>) {
         bytes.extend(self.tick.to_le_bytes());
         bytes.extend(self.frame.to_le_bytes());
-        bytes.extend((self.pose.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&self.pose);
+        for pose in [&self.pose, &self.shutter] {
+            bytes.extend((pose.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(pose);
+        }
     }
 }
 struct ResidentSnapshot {
@@ -1470,7 +1535,7 @@ impl Cursor {
     pub(crate) fn release_exposure_inputs(&mut self, pending: &[ComputeTimeKey]) {
         if let Some(exposure) = &mut self.exposure {
             exposure.previous_placement.retain(|key, _| pending.contains(key));
-            exposure.snapshots.retain(|key, _| *key == exposure.canonical || pending.contains(key));
+            exposure.snapshots.retain(|key, _| *key == exposure.canonical || pending.iter().any(|wanted| wanted.retained() == *key));
         }
     }
 
@@ -1495,6 +1560,15 @@ impl Cursor {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ExposureRead { Geometry, Frame }
+/// Who reads a varying column during an exposure.
+#[derive(Clone, Copy, Default)]
+struct ExposureReaders {
+    geometry: bool,
+    frame: bool,
+    input: bool,
+    /// One value for the whole exposure, so no sample keeps a copy.
+    shared: bool,
+}
 struct ExposureRange {
     offset: u64,
     packed: u64,
@@ -1516,6 +1590,9 @@ pub(crate) struct Exposure {
     /// one, and the reader whose ranges it replaced. An exposure that reads
     /// a single generation never copies, so it needs no snapshots.
     held: Option<(ComputeTimeKey, ExposureRead)>,
+    /// The sample whose placement programs last ran on the working pages.
+    /// Without one they hold the frame's own output.
+    posed: Option<ComputeTimeKey>,
 }
 
 /// The exposure owns the publication transaction under the scene submission lock.
@@ -1537,9 +1614,14 @@ impl Drop for ExposureGuard<'_> {
         if let Some(exposure) = cursor.exposure.take() {
             // An interop pass can submit a sample before the encoder reaches
             // its restoration copy. Repair the working pages on an early exit.
-            if !self.submitted && !exposure.snapshots.is_empty() && !crate::gpu_memory::is_lost(&self.compute.device) {
+            // A stopped exposure can also end before its last sample restores them.
+            let changed = !self.submitted || exposure.held.is_some() || exposure.posed.is_some();
+            if changed && !crate::gpu_memory::is_lost(&self.compute.device) {
                 let mut encoder = self.compute.device.create_command_encoder(&Default::default());
-                self.compute.copy_exposure_sample(&mut encoder, &exposure, &exposure.canonical, ExposureRead::Frame);
+                if !exposure.snapshots.is_empty() {
+                    self.compute.copy_exposure_sample(&mut encoder, &exposure, &exposure.canonical, ExposureRead::Frame);
+                }
+                self.compute.copy_nominal_poses(&mut encoder, &cursor, Pose::Shutter);
                 crate::command_finish::Segments::submit(self.queue, encoder);
             }
             if let Some(key) = exposure.presented {
@@ -1640,8 +1722,11 @@ impl ReplayCost {
             let (value, failed) = match ready.try_recv() {
                 Ok(Ok(())) => {
                     let data = buffer.get_mapped_range(..);
-                    let pair = crate::timing::read_pair(&data);
-                    let ms = crate::timing::elapsed_ms(pair[0], pair[1], *period);
+                    let mut samples = crate::timing::samples(&data);
+                    let begin = samples.next().unwrap();
+                    // Samples left from an earlier interval end before this one begins.
+                    let end = samples.filter(|&end| end != u64::MAX).max().unwrap_or(u64::MAX);
+                    let ms = crate::timing::elapsed_ms(begin, end, *period);
                     drop(data);
                     buffer.unmap();
                     (ms, false)
@@ -1658,6 +1743,9 @@ impl ReplayCost {
 }
 
 const REPLAY_SLOTS: usize = 3;
+/// Passes of one submission whose ends are kept where passes are timed. Independent
+/// passes run at the same time, so the last one recorded need not end last.
+const PASS_ENDS: u32 = 15;
 struct SubmissionTimer {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
@@ -1665,30 +1753,58 @@ struct SubmissionTimer {
     next: usize,
     encoder_timestamps: bool,
     marker: Option<Arc<crate::timing::Marker>>,
+    /// End samples per slot, after its begin sample.
+    ends: u32,
+    /// Passes the open interval has timed itself, without markers around it.
+    passes: u32,
 }
 
 impl SubmissionTimer {
     fn new(compute: &Compute) -> Self {
         let device = &compute.device;
+        let ends = if compute.replay_marker.is_some() { PASS_ENDS } else { 1 };
+        let size = u64::from(1 + ends) * 8;
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("simulation submissions"), ty: wgpu::QueryType::Timestamp,
-            count: 2 * REPLAY_SLOTS as u32,
+            count: (1 + ends) * REPLAY_SLOTS as u32,
         });
         let buffer = |label, size, usage| crate::gpu_memory::buffer(device, &wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false,
         });
         Self {
             queries,
-            resolved: buffer("simulation timing resolve", 16, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
-            slots: std::array::from_fn(|_| (buffer("simulation timing readback", 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST), ReplayCost::Unknown, 0)),
+            resolved: buffer("simulation timing resolve", size, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            slots: std::array::from_fn(|_| (buffer("simulation timing readback", size, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST), ReplayCost::Unknown, 0)),
             next: 0,
             marker: compute.replay_marker.clone(),
+            ends,
+            passes: 0,
             encoder_timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
         }
     }
 
+    fn first(&self) -> u32 { self.next as u32 * (1 + self.ends) }
+
+    /// Begin an interval of simulation work. Metal samples its passes themselves:
+    /// a separate marker shares no resource with the work, so it runs beside the
+    /// work instead of after it, and seconds were timed as milliseconds (#7109).
+    fn begin(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.marker.is_none() { self.stamp(encoder, false); }
+    }
+
+    fn pass_timestamps(&mut self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.marker.as_ref()?;
+        let (first, pass) = (self.first(), self.passes);
+        self.passes += 1;
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: (pass == 0).then_some(first),
+            end_of_pass_write_index: Some(first + 1 + pass % self.ends),
+        })
+    }
+
     fn stamp(&self, encoder: &mut wgpu::CommandEncoder, end: bool) {
-        let index = (self.next * 2 + usize::from(end)) as u32;
+        let index = self.first() + u32::from(end);
         if let Some(marker) = &self.marker {
             marker.encode(encoder, &self.queries, index);
         } else if self.encoder_timestamps {
@@ -1711,11 +1827,13 @@ impl SubmissionTimer {
 
     fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, tiles: usize, period: f32,
         render: Option<ReplayCredit>) {
-        self.stamp(encoder, true);
-        let start = self.next as u32 * 2;
-        let (buffer, cost, count) = &mut self.slots[self.next];
-        encoder.resolve_query_set(&self.queries, start..start + 2, &self.resolved, 0);
-        encoder.copy_buffer_to_buffer(&self.resolved, 0, buffer, 0, 16);
+        let ends = std::mem::take(&mut self.passes).min(self.ends);
+        if ends == 0 { self.stamp(encoder, true); }
+        let start = self.first();
+        let count = 1 + ends.max(1);
+        let (buffer, cost, tiles_timed) = &mut self.slots[self.next];
+        encoder.resolve_query_set(&self.queries, start..start + count, &self.resolved, 0);
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, buffer, 0, u64::from(count) * 8);
         let (send, ready) = std::sync::mpsc::channel();
         encoder.map_buffer_on_submit(&*buffer, wgpu::MapMode::Read, .., move |result| { let _ = send.send(result); });
         let (submitted, serial) = std::sync::mpsc::channel();
@@ -1723,7 +1841,7 @@ impl SubmissionTimer {
         *cost = ReplayCost::Pending {
             buffer: buffer.clone(), ready, period, serial, render,
         };
-        *count = tiles;
+        *tiles_timed = tiles;
         self.next = (self.next + 1) % REPLAY_SLOTS;
     }
 }
@@ -1982,6 +2100,11 @@ impl ReplayUpload {
 mod submission_cost;
 use submission_cost::{KindEstimate, SubmissionCost};
 
+/// GPU time Metal spends on one more submission, which host time does not show.
+/// Measured with tiny dependent passes queued ahead, in one submission or in up to
+/// 400: 0.065 to 0.078 ms on an M2, 0.048 to 0.061 ms on an M4.
+const METAL_SUBMISSION_GPU_MS: f64 = 0.06;
+
 /// Start the queue promptly after a dependency leaves it idle. Size the next
 /// launch from work actually recorded between receipts; a repeat maximum is
 /// not a prediction of how many sweeps will run.
@@ -2156,8 +2279,10 @@ impl SubmissionExecutor {
                         DispatchInputs::Sample(time) => compute.inputs(encoder, dispatch, time),
                     }
                 }
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,timestamp_writes:None});
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,
+                    timestamp_writes:self.timer.as_mut().filter(|_| self.timing).and_then(SubmissionTimer::pass_timestamps)});
                 let mut current = (index, tile);
+                let mut sampled = false;
                 loop {
                     let (index, tile) = current;
                     let dispatch = &compute.dispatches[index];
@@ -2169,6 +2294,7 @@ impl SubmissionExecutor {
                         pass.dispatch_workgroups_indirect(&compute.indirect_buffers[buf_idx], byte_offset);
                     } else {
                         pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                        sampled = true;
                     }
                     if (!dispatch.sync_indirect.is_empty() || dispatch.gate_read.is_some()) && tile + 1 == dispatch.tiles.len() { break; }
                     let Some(&(next, tile)) = work.peek() else { break };
@@ -2179,6 +2305,9 @@ impl SubmissionExecutor {
                     if tile == 0 && needs_copy { break; }
                     work.next();
                     current = (next, tile);
+                }
+                if let Some(marker) = self.timer.as_ref().filter(|_| self.timing && !sampled).and_then(|timer| timer.marker.as_ref()) {
+                    marker.store(&mut pass);
                 }
                 drop(pass);
                 let last = &compute.dispatches[current.0];
@@ -2236,7 +2365,8 @@ impl SubmissionExecutor {
         boundary(encoder);
         self.pacing.limit = self.pacing.limit.saturating_mul(2);
         if let Some(start) = singleton {
-            let ms = start.elapsed().as_secs_f64() * 1000.;
+            let mut ms = start.elapsed().as_secs_f64() * 1000.;
+            if self.timer.as_ref().is_some_and(|timer| timer.marker.is_some()) { ms += METAL_SUBMISSION_GPU_MS; }
             self.pacing.launch_ms = Some(self.pacing.launch_ms.map_or(ms, |best| best.min(ms)));
         }
     }
@@ -2288,7 +2418,7 @@ impl SubmissionExecutor {
         }
         compute.errors.check()?;
         self.timing = timer.slots[timer.next].2 == 0 && !matches!(timer.slots[timer.next].1, ReplayCost::Failed);
-        if self.timing { timer.stamp(encoder, false); } else {
+        if self.timing { timer.begin(encoder); } else {
             #[cfg(test)]
             if let Some(sample) = self.tick_sample.as_mut().filter(|_| self.measuring_tick) { sample.missing = true; }
         }
@@ -2298,6 +2428,8 @@ impl SubmissionExecutor {
     fn end_submission(&mut self, encoder: &mut wgpu::CommandEncoder, period: f32) {
         if self.timing {
             let timer = self.timer.as_mut().unwrap();
+            // Nothing ran, so no pass took the begin sample.
+            if timer.marker.is_some() && timer.passes == 0 { timer.stamp(encoder, false); }
             std::mem::swap(&mut self.samples[timer.next], &mut self.batch);
             #[cfg(test)]
             if let Some(sample) = self.tick_sample.as_mut().filter(|_| self.measuring_tick) { sample.pending[timer.next] = true; }
@@ -2396,7 +2528,10 @@ struct FrameRange {
     offset: u64,
     bytes: u64,
     installed: Option<wgpu::Buffer>,
-    before_pose: Option<wgpu::Buffer>,
+    /// The programs that run again between frames and write this range.
+    pose: Pose,
+    /// Its contents before the frame's own dispatch, for those runs.
+    before: Option<wgpu::Buffer>,
 }
 
 struct AttributeColumn {
@@ -2490,10 +2625,7 @@ impl Compute {
         let contact_pages:BTreeSet<_>=arenas.iter().flat_map(contacts::Arena::pages).collect();
         let mut pages = attributes.storage.clone();
         let global_programs = global_solver_consumers(source, sources);
-        let positions = source.geometry.values()
-            .filter(|g| matches!(g.topology, v2::Topology::Triangles | v2::Topology::Curves))
-            .filter_map(|g| g.attributes.get("POSITION").cloned()).collect();
-        let position_programs = sampled_position_programs(source, positions);
+        let FramePoses { poses, stepped, blur: blur_gaps } = frame_poses(source, prepared, sources)?;
         let recorded = source.take_destinations();
         let mut geometry_scopes = Vec::new();
         let mut copy = r.device.create_command_encoder(&Default::default());
@@ -2581,6 +2713,8 @@ impl Compute {
             &[0; 16],
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
+        let step_tick = (!stepped.is_empty()).then(|| init(&r.device, "compute step tick", &[0; 16],
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST));
         let mut placement_sources = BTreeSet::new();
         // Add instance columns to the installed field readers. Object-local
         // gathers and direct material bindings add their own ranges below.
@@ -2758,7 +2892,7 @@ impl Compute {
             if !artifact.warnings.trim().is_empty() {
                 crate::warnings::diagnostic(&vork_slang::compute_diagnostic(artifact.warnings.trim(), &prepared.origin));
             }
-            let layout_usage=if prepared.uniform_layout {wgpu::BufferUsages::UNIFORM} else {wgpu::BufferUsages::STORAGE};
+            let layout_usage=if prepared.physical.uniform {wgpu::BufferUsages::UNIFORM} else {wgpu::BufferUsages::STORAGE};
             let layout_buffer=init(&r.device,"compute binding layout",bytemuck::cast_slice(&prepared.layout),layout_usage);
             let (shader, types, active) = prepared.dispatch_shader()?;
             let reads_geometry = |sample| implicit.iter().any(|entry|
@@ -2802,7 +2936,7 @@ impl Compute {
                 };
                 implicit_buffers.push((binding.binding, buffer));
             }
-            let storage_limit=storage_budget(r, prepared.uniform_layout);
+            let storage_limit=storage_budget(r, prepared.physical.uniform);
             let storage_bindings = types.iter().filter(|(_, ty)| ty.is_some()).count() + query_storage_bindings(prepared);
             if storage_bindings > storage_limit as usize {
                 let previous = implicit.iter().filter_map(|b| match b.input {
@@ -2864,7 +2998,8 @@ impl Compute {
                 };
                 let mut bindings = Vec::new();
                 let mut tile_kinds = Vec::new();
-                let samples_position = position_programs.contains(name);
+                let pose = poses.get(name).copied().filter(|_| program.schedule == Some(ComputeSchedule::Frame))
+                    .unwrap_or(Pose::Held);
                 // Two installations of one pipeline can rebind to different
                 // arena extents in the same generation.
                 let storage_binding = rebind.is_some().then_some(dispatches.len());
@@ -2879,7 +3014,7 @@ impl Compute {
                         storage_binding, shutter: false };
                     let nominal = *kinds.entry(kind.clone()).or_insert(next);
                     // Fractional inputs can take a different path in the same kernel.
-                    let shutter = if samples_position && program.schedule == Some(ComputeSchedule::Frame) {
+                    let shutter = if pose != Pose::Held {
                         let next = kinds.len();
                         *kinds.entry(TileKind { shutter: true, ..kind }).or_insert(next)
                     } else { nominal };
@@ -2891,7 +3026,7 @@ impl Compute {
                         wgpu::BufferUsages::UNIFORM,
                     );
                     let mut entries = vec![
-                        entry(0, tick.as_entire_binding()),
+                        entry(0, step_tick.as_ref().filter(|_| stepped.contains(name)).unwrap_or(&tick).as_entire_binding()),
                         entry(1, offset.as_entire_binding()),
                         entry(2, layout_buffer.as_entire_binding()),
                     ];
@@ -2925,7 +3060,7 @@ impl Compute {
                     tile_kinds,
                     rebind,
                     scope: scope_index,
-                    samples_position,
+                    pose,
                     collider_pose,
                     display_frame,
                     endpoint_inputs: reads_endpoint || replay.sample != tick_order::Sample::Start,
@@ -3071,15 +3206,21 @@ impl Compute {
         let frame_sources: Vec<String> = dispatches.iter()
             .filter(|d| d.schedule == ComputeSchedule::Frame)
             .flat_map(|d| d.writes.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
-        let posed_sources: BTreeSet<_> = dispatches.iter()
-            .filter(|d| d.samples_position && d.schedule == ComputeSchedule::Frame)
-            .flat_map(|d| &d.writes).collect();
+        let mut posed_sources = BTreeMap::new();
+        for pose in [Pose::Shutter, Pose::Surface] {
+            posed_sources.extend(dispatches.iter().filter(|d| d.pose == pose).flat_map(|d| &d.writes).map(|name| (name, pose)));
+        }
+        // Placement programs run from the state an exposure keeps, so it also
+        // needs the varying columns they read.
+        let placement_inputs: BTreeSet<_> = source.compute_materials()
+            .filter(|(name, ..)| poses.get(*name) == Some(&Pose::Shutter))
+            .flat_map(|(_, material, _)| material.buffer_inputs().map(|(_, buffer)| buffer)).collect();
         let mut simulation_ranges = Vec::new();
         let mut exposure_ranges: BTreeMap<_, _> = pose_shutter.receipt_ranges()
-            .map(|range| (range, (false, true))).collect();
+            .map(|range| (range, ExposureReaders { frame: true, ..Default::default() })).collect();
         let install_sources: BTreeSet<_> = dispatches.iter().filter(|d| d.schedule == ComputeSchedule::Install)
             .flat_map(|d| &d.writes).collect();
-        let mut frame_ranges = std::collections::BTreeMap::<_, (bool, bool)>::new();
+        let mut frame_ranges = std::collections::BTreeMap::<_, (bool, Pose)>::new();
         // A surface copies from the unique private producer when there is one.
         // Resolve ownership once. The copy and its exposure reader are built from
         // the same physical span, for both intermediate state and mesh outputs.
@@ -3165,10 +3306,16 @@ impl Compute {
                     if !varies || attempt_scratch.contains(name.as_str()) { continue; }
                     let geometry = scope.is_some_and(|scope| scope.outputs.contains(name));
                     let frame = material.is_some() || (frame_readers.contains(name) && (scope.is_none() || geometry));
-                    if geometry || frame {
+                    let from_frame = !recorded && !simulated;
+                    let input = !from_frame && placement_inputs.contains(name);
+                    if geometry || frame || input {
                         let readers = exposure_ranges.entry(range).or_default();
-                        readers.0 |= geometry;
-                        readers.1 |= frame;
+                        readers.geometry |= geometry;
+                        readers.frame |= frame;
+                        readers.input |= input;
+                        // Every sample of an exposure shares its frame, whose
+                        // output stays on the working pages.
+                        readers.shared |= from_frame && posed_sources.get(name) != Some(&Pose::Surface);
                     }
                     // Recorded columns select their own samples on replay. Only
                     // solver-owned ranges are reset from seeds and checkpoints.
@@ -3178,9 +3325,9 @@ impl Compute {
                         if tick_writes.contains(&(scope_index, name)) { transaction_ranges.push(range); }
                         if init_can_grow && init_writes.contains(&(scope_index, name)) { init_ranges.insert(range); }
                     } else {
-                        let flags = frame_ranges.entry(range).or_default();
-                        flags.0 |= install_sources.contains(name);
-                        flags.1 |= posed_sources.contains(name);
+                        let (installed, pose) = frame_ranges.entry(range).or_insert((false, Pose::Held));
+                        *installed |= install_sources.contains(name);
+                        if let Some(&posed) = posed_sources.get(name) && *pose != Pose::Surface { *pose = posed; }
                     }
                 }
             }
@@ -3200,28 +3347,30 @@ impl Compute {
             });
         // Only overlapping install and frame outputs need a replay seed. Each
         // seed fits the same binding limit as the source span it snapshots.
-        let frame_ranges = frame_ranges.into_iter().map(|((page, offset, bytes), (written_at_install, sampled))| {
+        let frame_ranges = frame_ranges.into_iter().map(|((page, offset, bytes), (written_at_install, pose))| {
             let installed = written_at_install.then(|| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
                 label: Some("installed frame replay seed"), size: bytes,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             }));
-            let before_pose = sampled.then(|| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
-                label: Some("geometry frame input state"), size: bytes,
+            let before = (pose != Pose::Held).then(|| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+                label: Some("frame pose input state"), size: bytes,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             }));
-            FrameRange { page, offset, bytes, installed, before_pose }
+            FrameRange { page, offset, bytes, installed, pose, before }
         }).collect();
         // Static placement columns already have their correct values in the
         // working pages, even when the requested previous key differs.
         let exposure_placement_ranges = placement_ranges.iter()
             .filter(|range| exposure_ranges.contains_key(range)).copied().collect();
+        let exposure_outputs = !exposure_ranges.is_empty();
         let mut exposure_pages: Vec<ExposurePage> = Vec::new();
-        for ((page, offset, size), (geometry, frame)) in exposure_ranges {
+        for ((page, offset, size), ExposureReaders { geometry, frame, input, .. }) in exposure_ranges.into_iter()
+            .filter(|(_, readers)| !readers.shared) {
             if exposure_pages.last().is_none_or(|p| p.page != page) {
                 exposure_pages.push(ExposurePage { page, bytes: 0, ranges: Vec::new() });
             }
             let packed = exposure_pages.last_mut().unwrap();
-            packed.ranges.push(ExposureRange { offset, packed: packed.bytes, size, geometry, frame });
+            packed.ranges.push(ExposureRange { offset, packed: packed.bytes, size, geometry: geometry || input, frame: frame || input });
             packed.bytes += size;
         }
         let mut tick_runs = Vec::new();
@@ -3365,6 +3514,8 @@ impl Compute {
             frame_ranges,
             frame_sources,
             exposure_ranges: exposure_pages,
+            exposure_outputs,
+            blur_gaps,
             exposure_placement_ranges,
             frame_reads_simulation: source.frame_reads_simulation(),
             checkpoint_store: r.disk_cache.clone(),
@@ -3379,6 +3530,7 @@ impl Compute {
             checkpoint_writing: Default::default(),
             identity: identity.finalize(),
             tick,
+            step_tick,
             fps,
             rate,
             frames,
@@ -3442,7 +3594,7 @@ impl Compute {
         self.geometry_uses_simulation_clock(&sources.iter().cloned().collect::<Vec<_>>())
             && !self.takes.as_ref().is_some_and(|takes| takes.varies(&sources))
     }
-    pub(crate) fn geometry_time_key(&self,sources:&[String],time:impl Into<vork_time::Request>)->Result<ComputeTimeKey> {
+    pub(crate) fn geometry_time_key(&self,sources:&[String],time:impl Into<SampleTime>)->Result<ComputeTimeKey> {
         self.time_key(&time.into(), |d| d.writes.iter().any(|n| sources.contains(n)))
     }
     /// Whether a request's key (`time_key`) changes only with the simulation
@@ -3450,10 +3602,11 @@ impl Compute {
     pub(crate) fn keys_follow_ticks(&self) -> bool {
         self.takes.is_none() && !self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame)
     }
-    pub(crate) fn request_key(&self,time:&vork_time::Request)->Result<ComputeTimeKey> {
-        self.time_key(time, |_| true)
+    pub(crate) fn request_key(&self,time:impl Into<SampleTime>)->Result<ComputeTimeKey> {
+        self.time_key(&time.into(), |_| true)
     }
-    fn time_key(&self, time: &vork_time::Request, relevant: impl Fn(&Dispatch) -> bool) -> Result<ComputeTimeKey> {
+    fn time_key(&self, sample: &SampleTime, relevant: impl Fn(&Dispatch) -> bool) -> Result<ComputeTimeKey> {
+        let time = &sample.time;
         let mut key = ComputeTimeKey::nominal(0, 0);
         if let Some(sim) = &self.simulation {
             if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Simulation && relevant(d)) {
@@ -3462,8 +3615,18 @@ impl Compute {
         }
         let mut frames = self.dispatches.iter().filter(|d| d.schedule == ComputeSchedule::Frame && relevant(d)).peekable();
         if frames.peek().is_some() {
-            key.frame = nominal_frame(time, self.rate, self.frames)?;
-            if frames.any(|d| d.samples_position) { time.exact()?.append_key(&mut key.pose); }
+            key.frame = nominal_frame(sample.frame(), self.rate, self.frames)?;
+            let (mut surface, mut shutter) = (false, false);
+            for pose in frames.map(|d| d.pose).filter(|pose| pose.runs_at(sample)) {
+                surface |= pose == Pose::Surface;
+                shutter |= pose == Pose::Shutter;
+            }
+            if surface {
+                time.exact()?.append_key(&mut key.pose);
+                // A step from stored state reaches this time only under an open shutter.
+                if sample.exposure.is_some() && self.step_tick.is_some() && !self.is_frame_time(time, key.frame)? { key.pose.push(1); }
+            }
+            if shutter { time.exact()?.append_key(&mut key.shutter); }
         }
         if let Some(takes)=&self.takes {takes.append_key(time,&mut key.pose)?;}
         Ok(key)
@@ -3670,6 +3833,19 @@ impl Compute {
         encoder.copy_buffer_to_buffer(&upload, 0, &self.tick, 0, 16);
     }
 
+    /// The clock of a frame. Programs that continue from stored state get `step`,
+    /// the time since the frame that stored it.
+    fn set_frame_tick(&self, encoder: &mut wgpu::CommandEncoder, frame: u32, time: f64, step: impl FnOnce(f64) -> Result<f64>) -> Result<()> {
+        let dt = if frame == 0 { 0. } else { self.rate.denominator() as f64 / self.rate.numerator() as f64 };
+        self.set_tick(encoder, frame, time, dt, 0);
+        if let Some(buffer) = &self.step_tick {
+            let bytes = [frame, (time as f32).to_bits(), (step(dt)? as f32).to_bits(), 0];
+            let upload = init(&self.device, "frame step clock", bytemuck::cast_slice(&bytes), wgpu::BufferUsages::COPY_SRC);
+            encoder.copy_buffer_to_buffer(&upload, 0, buffer, 0, 16);
+        }
+        Ok(())
+    }
+
     fn run_init(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, sim: &v2::Simulation,
         cut: &mut dyn FnMut(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
@@ -3860,10 +4036,10 @@ impl Compute {
         Ok(())
     }
     pub(crate) fn plan_exposure(&self, cursor: &mut Cursor, shutter_open: vork_time::Request,
-        first: &vork_time::Request, last_tick: u32, retain_successor: bool) -> Result<()> {
+        times: &[SampleTime], last_tick: u32, retain_successor: bool) -> Result<()> {
         self.plan_requests(cursor, retain_successor.then_some(shutter_open).into_iter())?;
         if let Some(sim) = &self.simulation {
-            let history_tick = simulation_tick(sim, first)?;
+            let history_tick = simulation_tick(sim, &times[0].time)?;
             // A forward or backward seek to a non-zero tick needs the previous
             // shutter's pose on retry (tick 0 restores from the initial seed with
             // zero replay ticks). On a final advancing exposure (!retain_successor),
@@ -3876,8 +4052,33 @@ impl Compute {
             {
                 cursor.requested.entry(history_tick).or_insert(1);
             }
+            // Frames come first in the visiting order, so a long shutter can
+            // return to ticks that the preceding frame already passed.
+            let mut reached = 0;
+            for time in times {
+                let tick = simulation_tick(sim, &time.time)?;
+                if self.frame_reads_simulation && !time.retained { reached = reached.max(simulation_tick(sim, time.frame())?); }
+                if tick < reached { cursor.requested.entry(tick).or_insert(1); }
+                reached = reached.max(tick);
+            }
         }
         Ok(())
+    }
+    /// The order in which an exposure visits its samples: whole frames first,
+    /// because frame programs step forward, then scene time.
+    pub(crate) fn exposure_order(&self, time: &SampleTime) -> Result<(u32, vork_time::exact::Germ)> {
+        let frame = if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame) {
+            nominal_frame(time.frame(), self.rate, self.frames)?
+        } else { 0 };
+        Ok((frame, time.time.exact()?))
+    }
+    /// The frame time that an exposure has to reach after `last`, its latest
+    /// sample, before the shared frame output is complete.
+    pub(crate) fn exposure_frame_after(&self, last: &SampleTime) -> Result<Option<SampleTime>> {
+        if !self.frame_reads_simulation { return Ok(None); }
+        let frame = vork_time::Request::Frame(nominal_frame(last.frame(), self.rate, self.frames)?, self.rate);
+        Ok(last.time.exact()?.compare(&frame.exact()?).is_lt()
+            .then(|| SampleTime { time: frame, ..last.clone() }))
     }
     pub(crate) fn release_resident_checkpoints(&self) {
         let mut cursor = self.cursor.lock().expect("compute cursor poisoned");
@@ -3896,7 +4097,7 @@ impl Compute {
         Ok(())
     }
     pub(crate) fn has_exposure_outputs(&self) -> bool {
-        !self.exposure_ranges.is_empty()
+        self.exposure_outputs
     }
 
     /// Admit all output buffers before advancing. Under memory pressure the
@@ -3921,12 +4122,12 @@ impl Compute {
         let mut previous_placement = std::collections::BTreeMap::new();
         let size = self.exposure_placement_ranges.iter().map(|range| range.2).sum::<u64>();
         if size != 0 {
-            for key in previous.difference(current) {
+            for key in previous {
                 let buffer = self.retain_placement_columns("exposure producer columns", size)?;
                 previous_placement.insert(key.clone(), buffer);
             }
         }
-        Some(Exposure { snapshots, previous_placement, canonical, presented: None, held: None })
+        Some(Exposure { snapshots, previous_placement, canonical, presented: None, held: None, posed: None })
     }
     pub(crate) fn save_exposure_sample(
         &self, encoder: &mut wgpu::CommandEncoder, exposure: &Exposure, key: &ComputeTimeKey,
@@ -3937,7 +4138,12 @@ impl Compute {
                     encoder.copy_buffer_to_buffer(&self.pages[page.page], range.offset, buffer, range.packed, range.size);
                 }
             }
-        } else if let Some(buffer) = exposure.previous_placement.get(key) {
+        }
+    }
+    pub(crate) fn save_exposure_previous(
+        &self, encoder: &mut wgpu::CommandEncoder, exposure: &Exposure, key: &ComputeTimeKey,
+    ) {
+        if let Some(buffer) = exposure.previous_placement.get(key) {
             self.copy_placement_to(encoder, buffer, &self.exposure_placement_ranges);
         }
     }
@@ -3962,18 +4168,26 @@ impl Compute {
             ComputeSchedule::Install => false,
             ComputeSchedule::Simulation => previous.tick != current.tick,
             ComputeSchedule::Frame => previous.frame != current.frame
-                || (dispatch.samples_position && previous.pose != current.pose),
+                || match dispatch.pose {
+                    Pose::Held => false,
+                    Pose::Shutter => previous.shutter != current.shutter,
+                    Pose::Surface => previous.pose != current.pose,
+                },
         }) {
             dispatch.publish(cursor);
         }
     }
     /// Select presentation columns for this command stream: copy the
-    /// generation onto the working pages unless they already hold it. The
-    /// caller restores the canonical columns after the final read.
+    /// generation onto the working pages unless they already hold it, then run
+    /// placement programs at the sample's own time. The caller restores the
+    /// canonical columns after the final read.
     pub(crate) fn select_exposure_sample(
-        &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: &vork_time::Request, reader: ExposureRead,
+        &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: impl Into<SampleTime>, reader: ExposureRead,
+        boundary: &mut dyn FnMut(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
-        let key = self.request_key(time)?;
+        let time = time.into();
+        let sample = self.request_key(&time)?;
+        let key = sample.retained();
         let mut exposure = cursor.exposure.take().context("missing producer exposure")?;
         if exposure.held.as_ref().is_some_and(|&(_, held)| held != reader) {
             self.restore_held(encoder, &mut exposure);
@@ -3984,14 +4198,98 @@ impl Compute {
                 self.restore_held(encoder, &mut exposure);
             } else {
                 self.copy_exposure_sample(encoder, &exposure, &key, reader);
-                exposure.held = Some((key.clone(), reader));
+                exposure.held = Some((key, reader));
             }
         }
         let previous = exposure.presented.as_ref().unwrap_or(&exposure.canonical);
-        self.publish_sample(cursor, previous, &key);
-        exposure.presented = Some(key);
+        self.publish_sample(cursor, previous, &sample);
+        exposure.presented = Some(sample.clone());
+        let posed = if sample.shutter.is_empty() || exposure.posed.as_ref() == Some(&sample) { Ok(()) }
+            else { self.pose_exposure(encoder, cursor, &mut exposure, &time, sample, boundary) };
         cursor.exposure = Some(exposure);
+        posed
+    }
+    /// Run the placement programs at one sample's time from the state before
+    /// the exposure's frame. Nothing they write outlives the exposure.
+    fn pose_exposure(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, exposure: &mut Exposure,
+        time: &SampleTime, key: ComputeTimeKey, boundary: &mut dyn FnMut(&mut wgpu::CommandEncoder)) -> Result<()> {
+        if self.is_frame_time(&time.time, key.frame)? {
+            if exposure.posed.take().is_some() { self.copy_nominal_poses(encoder, cursor, Pose::Shutter); }
+            return Ok(());
+        }
+        exposure.posed = Some(key.clone());
+        for (range, before) in self.posed_ranges(|pose| pose == Pose::Shutter) {
+            encoder.copy_buffer_to_buffer(before, 0, &self.pages[range.page], range.offset, range.bytes);
+        }
+        if let Some(group) = &mut cursor.executor { group.begin_advance(); }
+        // The selected sample already holds its recorded columns. Playing the
+        // take again would mark a pose resident that the restore then replaces.
+        if let Some(inputs) = &self.geometry_inputs { inputs.sample(encoder, &time.time)?; }
+        self.run_poses(encoder, cursor, time, key.frame, |pose| pose == Pose::Shutter, boundary)?;
+        if self.close_interval(cursor, encoder) { boundary(encoder); }
         Ok(())
+    }
+    /// Seconds from an output frame to `time`.
+    fn after_frame(&self, time: &vork_time::Request, frame: u32) -> Result<f64> {
+        let start = vork_time::Request::Frame(frame, self.rate).exact()?;
+        time.exact()?.sub(&start).seconds()
+    }
+    fn is_frame_time(&self, time: &vork_time::Request, frame: u32) -> Result<bool> {
+        Ok(time.exact()? == vork_time::Request::Frame(frame, self.rate).exact()?)
+    }
+    fn posed_ranges(&self, runs: impl Fn(Pose) -> bool) -> impl Iterator<Item = (&FrameRange, &wgpu::Buffer)> {
+        self.frame_ranges.iter().filter(move |range| runs(range.pose))
+            .filter_map(|range| range.before.as_ref().map(|before| (range, before)))
+    }
+    /// Run a frame's pose programs at a time between output frames. Under an open
+    /// shutter a step from stored state ends at the sample instead of at the
+    /// frame, so `x += v * dt` passes through every pose on the way. The state
+    /// itself stays one frame old, and a step never goes backwards.
+    fn run_poses(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, sample: &SampleTime, frame: u32,
+        runs: impl Fn(Pose) -> bool, boundary: &mut dyn FnMut(&mut wgpu::CommandEncoder)) -> Result<()> {
+        let seconds = sample.time.numeric()?;
+        self.set_frame_tick(encoder, frame, f64::from(seconds), |dt| {
+            if sample.exposure.is_none() { return Ok(dt); }
+            Ok((dt + self.after_frame(&sample.time, frame)?).max(0.))
+        })?;
+        let mut run = self.dispatch_run(cursor, self.dispatches.iter().enumerate()
+            .filter(|(_, d)| d.pose != Pose::Held && runs(d.pose)).map(|(index, _)| index));
+        run.shutter = true;
+        self.record_run(encoder, cursor, &run, ComputeSchedule::Frame, DispatchInputs::Sample(seconds), boundary)
+    }
+    /// Keep the frame's own output of these programs before they run again. A
+    /// historical pose visited last already did, and still occupies the pages.
+    pub(crate) fn save_placement_poses(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor) {
+        match cursor.posed_sample.take() {
+            Some(posed) if !posed.shutter.is_empty() => {
+                self.restore_pose(encoder, cursor, Pose::Shutter);
+                cursor.posed_sample = (!posed.pose.is_empty()).then(|| posed.retained());
+            }
+            posed => {
+                cursor.posed_sample = posed;
+                self.save_nominal_poses(encoder, cursor, |pose| pose == Pose::Shutter);
+            }
+        }
+    }
+    fn restore_pose(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, pose: Pose) {
+        self.copy_nominal_poses(encoder, cursor, pose);
+        for dispatch in self.dispatches.iter().filter(|d| d.pose == pose) { dispatch.publish(cursor); }
+    }
+    fn save_nominal_poses(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, runs: impl Fn(Pose) -> bool) {
+        if cursor.nominal_pose.is_empty() {
+            cursor.nominal_pose = self.posed_ranges(|_| true).map(|(range, _)| crate::gpu_memory::buffer(&self.device, &wgpu::BufferDescriptor {
+                label: Some("nominal frame pose"), size: range.bytes,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            })).collect();
+        }
+        for ((range, _), nominal) in self.posed_ranges(|_| true).zip(&cursor.nominal_pose).filter(|((range, _), _)| runs(range.pose)) {
+            encoder.copy_buffer_to_buffer(&self.pages[range.page], range.offset, nominal, 0, range.bytes);
+        }
+    }
+    fn copy_nominal_poses(&self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, pose: Pose) {
+        for ((range, _), nominal) in self.posed_ranges(|_| true).zip(&cursor.nominal_pose).filter(|((range, _), _)| range.pose == pose) {
+            encoder.copy_buffer_to_buffer(nominal, 0, &self.pages[range.page], range.offset, range.bytes);
+        }
     }
     /// Whether a selection left a noncanonical generation on the pages.
     #[cfg(test)]
@@ -4003,38 +4301,36 @@ impl Compute {
             self.copy_exposure_sample(encoder, exposure, &exposure.canonical, reader);
         }
     }
-    /// Return the working pages to the canonical generation if a selection
-    /// replaced it. Nothing to do without an exposure or after no copy.
-    pub(crate) fn restore_exposure_canonical(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor) {
+    /// Return the retained columns to the canonical generation if a selection
+    /// replaced them. Nothing to do without an exposure or after no copy.
+    pub(crate) fn restore_exposure_columns(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor) {
         if let Some(exposure) = cursor.exposure.as_mut() { self.restore_held(encoder, exposure); }
     }
+    /// Return the working pages to the exposure's canonical state after its last sample.
+    pub(crate) fn restore_exposure_canonical(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor) {
+        self.restore_exposure_columns(encoder, cursor);
+        if cursor.exposure.as_mut().and_then(|exposure| exposure.posed.take()).is_some() {
+            self.copy_nominal_poses(encoder, cursor, Pose::Shutter);
+        }
+    }
     pub(crate) fn select_exposure_previous(
-        &self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, time: &vork_time::Request,
+        &self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, time: impl Into<SampleTime>,
     ) -> Result<()> {
-        let key = self.request_key(time)?;
-        let exposure = cursor.exposure.as_ref().unwrap();
         self.snapshot_placement_previous(encoder);
-        if key == exposure.canonical || self.exposure_placement_ranges.is_empty() { return Ok(()); }
-        if let Some(buffer) = exposure.previous_placement.get(&key) {
-            self.copy_placement_to_previous(encoder, buffer, &self.exposure_placement_ranges);
-            return Ok(());
-        }
-        for (page, buffer) in self.exposure_ranges.iter().zip(&exposure.snapshots[&key]) {
-            for range in &page.ranges {
-                if self.exposure_placement_ranges.contains(&(page.page, range.offset, range.size)) {
-                    encoder.copy_buffer_to_buffer(buffer, range.packed, &self.previous[page.page], range.offset, range.size);
-                }
-            }
-        }
+        if self.exposure_placement_ranges.is_empty() { return Ok(()); }
+        let key = self.request_key(time)?;
+        let buffer = cursor.exposure.as_ref().and_then(|exposure| exposure.previous_placement.get(&key))
+            .context("missing planned previous placement")?;
+        self.copy_placement_to_previous(encoder, buffer, &self.exposure_placement_ranges);
         Ok(())
     }
-    fn single_growable_sample(&self, times: &[vork_time::Request]) -> bool {
+    fn single_growable_sample(&self, times: &[SampleTime]) -> bool {
         times.len() == 1 && !self.arenas.is_empty()
             && self.geometry_scopes.iter().all(|scope| scope.programs.is_empty())
             && !self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame)
     }
     /// Historical placement is a sampled output, not another solver advance.
-    pub(crate) fn plan_placement_requests(&self, cursor: &mut Cursor, times: &[vork_time::Request], solver_only: &[vork_time::Request], cut: bool) -> Result<()> {
+    pub(crate) fn plan_placement_requests(&self, cursor: &mut Cursor, times: &[SampleTime], solver_only: &[vork_time::Request], cut: bool) -> Result<()> {
         let previous=times.iter().map(|time|if cut {Ok(time.clone())}else{time.previous(self.rate)})
             .collect::<Result<Vec<_>>>()?;
         let wanted=times.iter().chain(&previous).map(|time|self.request_key(time)).collect::<Result<BTreeSet<_>>>()?;
@@ -4048,7 +4344,7 @@ impl Compute {
         {
             return self.plan_requests(cursor,std::iter::empty());
         }
-        self.plan_requests(cursor,times.iter().chain(&previous).chain(solver_only).cloned())
+        self.plan_requests(cursor,times.iter().chain(&previous).map(|time| &time.time).chain(solver_only).cloned())
     }
     fn placement_history_buffer(&self) -> Option<wgpu::Buffer> {
         let size=self.placement_ranges.iter().map(|range|range.2).sum::<u64>();
@@ -4085,27 +4381,27 @@ impl Compute {
         cache.insert(buffer,bytes);
         cursor.placement_history.insert(key,cache);
     }
-    pub(crate) fn retain_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: &vork_time::Request) -> Result<()> {
+    pub(crate) fn retain_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: &SampleTime) -> Result<()> {
         let key=self.request_key(time)?;
         if cursor.placement_history.get(&key).is_some_and(|cache|cache.is_resident()) {return Ok(());}
         if let Some(buffer)=self.placement_history_buffer() {self.save_placement_history(encoder,cursor,key,buffer);}
         Ok(())
     }
-    pub(crate) fn restore_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, time: &vork_time::Request) -> Result<bool> {
+    pub(crate) fn restore_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, time: &SampleTime) -> Result<bool> {
         let Some(buffer)=cursor.placement_history.get(&self.request_key(time)?).and_then(|cache|cache.get()) else {return Ok(false);};
         self.copy_placement_to_previous(encoder, &buffer, &self.placement_ranges);
         Ok(true)
     }
     /// Gather missing historical columns in clock order before current shutter
     /// evaluation. Cache hits never move the canonical simulation/frame cursor.
-    pub(crate) fn prepare_placement_history(&self, r: &Renderer, cursor: &mut Cursor, times: &[vork_time::Request], cut: bool, checkpoint: &mut Option<Checkpoint>) -> Result<()> {
+    pub(crate) fn prepare_placement_history(&self, r: &Renderer, cursor: &mut Cursor, times: &[SampleTime], cut: bool, checkpoint: &mut Option<Checkpoint>) -> Result<()> {
         let current = times.first().filter(|_| self.single_growable_sample(times));
         if cut && current.is_none() {return Ok(());}
         let mut times=times.iter().map(|time| {
             let previous=time.previous(self.rate)?;
-            Ok((previous.exact()?,previous))
+            Ok((self.exposure_order(&previous)?,previous))
         }).collect::<Result<Vec<_>>>()?;
-        times.sort_by(|a,b|a.0.compare(&b.0));
+        times.sort_by(|a,b|compare_order(&a.0,&b.0));
         let mut encoder=r.device.create_command_encoder(&Default::default());
         for (_,time) in times.into_iter().filter(|_| !cut) {
             let key=self.request_key(&time)?;
@@ -4128,14 +4424,14 @@ impl Compute {
         Ok(())
     }
     #[cfg(test)]
-    fn advance(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: impl Into<vork_time::Request>) -> Result<Option<Checkpoint>> {
+    fn advance(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: impl Into<SampleTime>) -> Result<Option<Checkpoint>> {
         self.advance_with(encoder, cursor, time, |encoder| self.submit(encoder))
     }
     pub(crate) fn advance_with(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         cursor: &mut Cursor,
-        time: impl Into<vork_time::Request>,
+        time: impl Into<SampleTime>,
         boundary: impl FnMut(&mut wgpu::CommandEncoder),
     ) -> Result<Option<Checkpoint>> {
         self.advance_paged(encoder,cursor,time,constants::SCENE_BUFFER_PAGE_BYTES as u64,boundary)
@@ -4144,7 +4440,7 @@ impl Compute {
     /// dispatch times. Installation receives the same sampler separately.
     pub(crate) fn advance_observing(
         &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor,
-        time: impl Into<vork_time::Request>,
+        time: impl Into<SampleTime>,
         boundary: impl FnMut(&mut wgpu::CommandEncoder),
         sample: Option<&mut InputSampler<'_>>,
         observe: impl FnMut(&mut wgpu::CommandEncoder,u32),
@@ -4164,7 +4460,7 @@ impl Compute {
     /// Independent readers and publishers submit at the same replay boundaries
     /// as render. State reads and pre-roll select simulation ticks alone.
     pub(crate) fn advance_submitting(&self, encoder: &mut wgpu::CommandEncoder,
-        cursor: &mut Cursor, time: impl Into<vork_time::Request>, run_frames: bool) -> Result<Option<Checkpoint>> {
+        cursor: &mut Cursor, time: impl Into<SampleTime>, run_frames: bool) -> Result<Option<Checkpoint>> {
         self.advance_paged_sampling(encoder, cursor, time, run_frames, constants::SCENE_BUFFER_PAGE_BYTES as u64,
             |encoder| self.submit(encoder), None, |_, _| {}, None, None)
     }
@@ -4196,7 +4492,7 @@ impl Compute {
     }
     fn advance_paged(
         &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor,
-        time: impl Into<vork_time::Request>, upload_page_bytes: u64,
+        time: impl Into<SampleTime>, upload_page_bytes: u64,
         boundary: impl FnMut(&mut wgpu::CommandEncoder),
     ) -> Result<Option<Checkpoint>> {
         self.advance_paged_sampling(encoder,cursor,time,true,upload_page_bytes,boundary,None,|_,_| {},None,None)
@@ -4246,15 +4542,16 @@ impl Compute {
     /// happens after the group. Neither callback owns or advances a clock.
     fn advance_paged_sampling(
         &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor,
-        time: impl Into<vork_time::Request>, run_frames: bool, upload_page_bytes: u64,
+        time: impl Into<SampleTime>, run_frames: bool, upload_page_bytes: u64,
         mut boundary: impl FnMut(&mut wgpu::CommandEncoder),
         mut sample: Option<&mut InputSampler<'_>>,
         mut observe: impl FnMut(&mut wgpu::CommandEncoder,u32),
         suppressed_statuses: Option<&BTreeSet<String>>,
         mut piggyback: Option<&mut PiggybackReceipt<'_>>,
     ) -> Result<Option<Checkpoint>> {
-        let time=time.into();
-        let sample_key = run_frames.then(|| self.request_key(&time)).transpose()?;
+        let sample_time: SampleTime = time.into();
+        let sample_key = run_frames.then(|| self.request_key(&sample_time)).transpose()?;
+        let time = sample_time.time.clone();
         if sample_key.is_some() && cursor.posed_sample == sample_key {
             self.present_takes(encoder, cursor, &time)?;
             return Ok(None);
@@ -4266,13 +4563,9 @@ impl Compute {
         let finish_replay = |cursor: &mut Cursor, encoder: &mut wgpu::CommandEncoder, boundary: &mut dyn FnMut(&mut wgpu::CommandEncoder)| {
             if self.close_interval(cursor, encoder) { boundary(encoder); }
         };
-        let posed_ranges = || self.frame_ranges.iter().filter_map(|r| r.before_pose.as_ref().map(|before| (r,before)));
-        if run_frames && cursor.posed_sample.take().is_some() {
-            for ((range,_), nominal) in posed_ranges().zip(&cursor.nominal_pose) {
-                encoder.copy_buffer_to_buffer(nominal, 0, &self.pages[range.page], range.offset, range.bytes);
-            }
-            for dispatch in self.dispatches.iter().filter(|d| d.samples_position && d.schedule == ComputeSchedule::Frame) {
-                dispatch.publish(cursor);
+        if run_frames && let Some(posed) = cursor.posed_sample.take() {
+            for (pose, ran) in [(Pose::Surface, !posed.pose.is_empty()), (Pose::Shutter, !posed.shutter.is_empty())] {
+                if ran { self.restore_pose(encoder, cursor, pose); }
             }
         }
         // Independent schedules can finish all solver work up front. Dependent
@@ -4287,7 +4580,16 @@ impl Compute {
             if run_frames { self.present_takes(encoder, cursor, &time)?; }
             return Ok(checkpoint);
         }
-        let frame=nominal_frame(&time,self.rate,self.frames)?;
+        let exposure_frame = nominal_frame(sample_time.frame(), self.rate, self.frames)?;
+        // An exposure can open on an earlier tick than its frame. A frame
+        // program that reads the solver then runs from the state after the
+        // preceding frame, which is its input state, so the solver never has to
+        // step back. On the frame's own tick, the sample and the frame retain
+        // the same state, and that includes the frame's output.
+        let ahead = sample_time.retained && self.frame_reads_simulation && exposure_frame > 0
+            && self.simulation.as_ref().map_or(Ok(false), |sim| anyhow::Ok(simulation_tick(sim, &time)?
+                < simulation_tick(sim, vork_time::Request::Frame(exposure_frame, self.rate))?))?;
+        let frame = if ahead { exposure_frame - 1 } else { exposure_frame };
         let frame_dirty = self.frame_reads_simulation && cursor.simulation_dirty;
         if frame_dirty {
             cursor.frame_scrub_cache.clear();
@@ -4351,8 +4653,8 @@ impl Compute {
             if let Some(sample) = sample.as_mut() {
                 sample(encoder, ComputeSchedule::Frame, &frame_time)?;
             }
-            self.set_tick(encoder,step,f64::from(step)*self.rate.denominator() as f64/self.rate.numerator() as f64,if step==0 {0.}else{self.rate.denominator() as f64/self.rate.numerator() as f64},0);
-            for (range, before) in posed_ranges() {
+            self.set_frame_tick(encoder, step, f64::from(step)*self.rate.denominator() as f64/self.rate.numerator() as f64, Ok)?;
+            for (range, before) in self.posed_ranges(|_| true) {
                 encoder.copy_buffer_to_buffer(&self.pages[range.page], range.offset, before, 0, range.bytes);
             }
             if let Some(run) = &frame_run {
@@ -4374,26 +4676,17 @@ impl Compute {
         // A shutter sample sees the same predecessor as its nominal frame. Keep
         // the nominal result for replay so visiting extra samples never integrates
         // another frame of a stateful producer.
-        let seconds = time.numeric()?;
-        if posed_ranges().next().is_some() && time.exact()? != vork_time::Request::Frame(frame, self.rate).exact()? {
-            if cursor.nominal_pose.is_empty() {
-                cursor.nominal_pose = posed_ranges().map(|(r,_)| crate::gpu_memory::buffer(&self.device, &wgpu::BufferDescriptor {
-                    label: Some("nominal geometry frame state"), size: r.bytes,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-                })).collect();
-            }
-            for ((range,before), nominal) in posed_ranges().zip(&cursor.nominal_pose) {
-                encoder.copy_buffer_to_buffer(&self.pages[range.page], range.offset, nominal, 0, range.bytes);
-                encoder.copy_buffer_to_buffer(before, 0, &self.pages[range.page], range.offset, range.bytes);
+        let runs = |pose: Pose| pose != Pose::Held && pose.runs_at(&sample_time);
+        if self.posed_ranges(runs).next().is_some() && !self.is_frame_time(&time, exposure_frame)? {
+            self.save_nominal_poses(encoder, cursor, runs);
+            if !ahead {
+                for (range, before) in self.posed_ranges(runs) {
+                    encoder.copy_buffer_to_buffer(before, 0, &self.pages[range.page], range.offset, range.bytes);
+                }
             }
             self.sample_inputs(encoder, cursor, &time)?;
             if let Some(sample) = sample.as_mut() { sample(encoder, ComputeSchedule::Frame, &time)?; }
-            let dt = if frame == 0 { 0. } else { self.rate.denominator() as f64 / self.rate.numerator() as f64 };
-            self.set_tick(encoder, frame, f64::from(seconds), dt, 0);
-            let mut run = self.dispatch_run(cursor, self.dispatches.iter().enumerate()
-                .filter(|(_, d)| d.schedule == ComputeSchedule::Frame && d.samples_position).map(|(index, _)| index));
-            run.shutter = true;
-            self.record_run(encoder, cursor, &run, ComputeSchedule::Frame, DispatchInputs::Sample(seconds), &mut boundary)?;
+            self.run_poses(encoder, cursor, &sample_time, exposure_frame, runs, &mut boundary)?;
             cursor.posed_sample = sample_key;
         }
         finish_replay(cursor, encoder, &mut boundary);
@@ -5046,9 +5339,18 @@ fn pipeline_layout_explicit(
 ) -> wgpu::ComputePipeline {
     dispatch_pipeline(&r.device, &r.compiler, source, label, types, entry_point)
 }
-fn dispatch_pipeline(device: &wgpu::Device, compiler: &pipelines::Compiler,
+pub(crate) fn dispatch_pipeline(device: &wgpu::Device, compiler: &pipelines::Compiler,
     source: &str, label: &str, types: &[(u32, Option<bool>)], entry_point: &str,
 ) -> wgpu::ComputePipeline {
+    // No ready-made cache holds a scene's own programs. Their key lets a later process
+    // find each one it saved; of saved programs without a key only the newest are read.
+    let mut recipe = blake3::Hasher::new_derive_key("vork compute dispatch pipeline v1");
+    for text in [source, entry_point] {
+        recipe.update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+    }
+    for (binding, ty) in types {
+        recipe.update(&binding.to_le_bytes()).update(&[match ty { None => 0, Some(false) => 1, Some(true) => 2 }]);
+    }
     let entries: Vec<_> = types
         .iter()
         .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
@@ -5079,14 +5381,14 @@ fn dispatch_pipeline(device: &wgpu::Device, compiler: &pipelines::Compiler,
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    compiler.compute(&wgpu::ComputePipelineDescriptor {
+    compiler.compute_with_recipe(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         module: &module,
         entry_point: Some(entry_point),
         compilation_options: Default::default(),
         cache: compiler.cache(),
-    })
+    }, false, Some(recipe.finalize()))
 }
 
 // Offset each physical dispatch in the authored thread domain. Every tile is
@@ -5110,6 +5412,9 @@ fn dispatch_tiles(groups: [u32; 3], limit: u32) -> Vec<([u32; 3], [u32; 4])> {
     tiles
 }
 
+pub(crate) fn compare_order(a: &(u32, vork_time::exact::Germ), b: &(u32, vork_time::exact::Germ)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.compare(&b.1))
+}
 fn nominal_frame(time:&vork_time::Request,fps:vork_time::Time,frames:u32)->Result<u32> {
     Ok(time.exact()?.scale(&vork_time::exact::decimal(&fps.to_string())?).floor_clamped(0,i64::from(frames)-1)? as u32)
 }

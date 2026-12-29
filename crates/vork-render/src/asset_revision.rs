@@ -255,25 +255,17 @@ impl SourceFile {
         Ok(Box::new(crate::source_file(self.backing()?)?))
     }
     pub fn dimensions(&self, upright: bool) -> image::ImageResult<(u32, u32)> {
+        fn read(name: &Path, mut file: impl io::BufRead + io::Seek, upright: bool) -> image::ImageResult<(u32, u32)> {
+            let format = vork_std::hdr::file_format(name, file.fill_buf()?);
+            if matches!(format, Ok(image::ImageFormat::Hdr)) { return vork_std::hdr::dimensions_from_read(file); }
+            let mut reader = image::ImageReader::new(file);
+            if let Ok(format) = format { reader.set_format(format); }
+            if upright { moda_assets::decode::raster_dimensions(reader) } else { reader.into_dimensions() }
+        }
         if let Backing::Export(files) = &self.backing {
-            let bytes = files.read_regular(&self.name)?;
-            let format = image::ImageFormat::from_path(&self.name)
-                .ok()
-                .or_else(|| vork_std::hdr::guess_format(&bytes).ok());
-            if format == Some(image::ImageFormat::Hdr) {
-                return vork_std::hdr::dimensions_from_bytes(&bytes);
-            }
-            let mut reader = image::ImageReader::new(io::Cursor::new(bytes));
-            if let Some(format) = format { reader.set_format(format); }
-            return if upright { moda_assets::decode::raster_dimensions(reader) } else { reader.into_dimensions() };
+            return read(&self.name, io::Cursor::new(files.read_regular(&self.name)?), upright);
         }
-        let path = self.backing()?;
-        if image::ImageFormat::from_path(&self.name).ok() == Some(image::ImageFormat::Hdr)
-            || image::ImageFormat::from_path(path).ok() == Some(image::ImageFormat::Hdr)
-        {
-            return vork_std::hdr::dimensions_from_read(io::BufReader::new(crate::source_file(path)?));
-        }
-        if upright { moda_assets::decode::upright_dimensions(path) } else { image::image_dimensions(path) }
+        read(&self.name, io::BufReader::new(crate::source_file(self.backing()?)?), upright)
     }
 }
 

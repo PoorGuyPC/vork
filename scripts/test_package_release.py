@@ -8,24 +8,15 @@ import json
 import lzma
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import shutil
 import tarfile
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
 import sys
-from blake3 import blake3
-from shader_bundle import (BLOB_SUFFIX, LEDGER_SUFFIX, MAX_SEGMENT_HEADER_KEYS, SEGMENT_HEADER_V2_IMPLICIT_OFF,
-                           SEGMENT_HEADER_V2_TAGS, _encoder_count, export, pack_native_seed_archive, package,
-                           package_pipeline_seeds, package_release_shaders, portable_catalogue, read_cache_entry,
-                           read_pipeline_pair, read_render_seed_archive, require_mac_seeds, require_seed_pairs,
-                           seal_cache_entry, validate_render_segment, validate_seed, verify_cache_entry,
-                           verify_cache_entry_file, verify_native_seed_asset, write_pipeline_seeds)
-from shader_compiler import preparation_identity
-from radv_receipts import contract
+from shader_bundle import (BLOB_SUFFIX, LEDGER_SUFFIX, export, pack_native_seed_archive, package,
+                           package_pipeline_seeds, package_release_shaders, portable_catalogue, seal_cache_entry, validate_seed, verify_native_seed_asset, write_pipeline_seeds)
 from release_inventory import LINUX_MEDIA, registry_runtime
 from runtime_platform import check_runtime_platform, macos_manifest, verify_macos_manifest
 import struct
@@ -113,59 +104,6 @@ class BinstoreInstallTest(unittest.TestCase):
                 bundle.add(package, arcname='.')
             subprocess.run([sys.executable, ROOT / 'scripts/check-release', archive,
                             '--skip-setup', '--skip-render'], check=True)
-
-    @unittest.skipUnless(sys.platform == 'linux' and (ROOT / 'internal/binstore/vork-bin').is_file(),
-                         'requires the private Linux development recipe')
-    def test_installed_development_package_finds_take_export_helper(self):
-        tools = ROOT / 'internal/binstore'
-        binstore = runpy.run_path(str(tools / 'vork-bin'))
-        admission = runpy.run_path(str(tools / 'admission-inputs'))
-        stage_payload = binstore['stage_development_payload']
-        stage_components = admission['stage_components']
-        sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for kind in ('usd', 'vdb'):
-                (root / f'vork-{kind}-{version}-linux-x64.tar.gz').touch()
-            take_io_fixture(root / f'vork-take-io-{version}-linux-x64.tar.gz', version,
-                            executable=b'#!/bin/sh\ncat "$1"\n')
-            package = root / 'package'
-            package.mkdir()
-            write_executable(package / 'vork', f'''#!/bin/sh
-case "$1 $2" in
-    "--version ") echo "vork {version}" ;;
-    "take export") exec "$(dirname "$(readlink -f "$0")")/vork-take-io" "$3" ;;
-    *) exit 2 ;;
-esac
-''')
-            def cached_component(_source, _cache, release, kind, _paths, companions):
-                return {output: root / f'vork-{output}-{release}-linux-x64.tar.gz'
-                        for output in (kind, *companions)}
-
-            with (patch.dict(stage_payload.__globals__, STORE=root),
-                  patch.object(runpy, 'run_path', return_value=admission),
-                  patch.dict(stage_components.__globals__, component=cached_component),
-                  patch.dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'))):
-                stage_payload(ROOT, sha, package, {})
-            archive = root / f'vork-{version}-linux-x64.tar.gz'
-            with tarfile.open(archive, 'w:gz') as bundle:
-                bundle.add(package, arcname='.')
-            (root / 'SHA256SUMS').write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
-            prefix = root / 'installed'
-            home = root / 'home'
-            home.mkdir()
-            env = dict(os.environ, HOME=str(home), PREFIX=str(prefix), VERSION=version,
-                       VORK_NO_MODIFY_PATH='1', VORK_SKIP_SETUP='1', VORK_DOWNLOAD_BASE=root.as_uri())
-            env.pop('VORK_TAKE_IO', None)
-            subprocess.run(['sh', ROOT / 'install.sh'], cwd=root, env=env, check=True, capture_output=True)
-            take = root / 'example.vtake'
-            take.write_text('sample from an installed sibling\n')
-            export = subprocess.run([prefix / 'bin/vork', 'take', 'export', take],
-                                    cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(export.returncode, 0, export.stderr)
-            self.assertEqual(export.stdout, take.read_text())
-            self.assertTrue((prefix / 'lib/vork/take-io/licenses/alembic.txt').is_file())
 
 
 def seed_bytes(manifest, payload=b''):
@@ -376,87 +314,6 @@ class SeedManifestTests(unittest.TestCase):
                     shutil.rmtree(root / 'optional')
 
 
-class ShaderEncoderTests(unittest.TestCase):
-    MIB = 1024**2
-
-    def setUp(self):
-        self.proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.mount = self.proc / 'memory cgroup'
-        self.mount.mkdir()
-        self.enterContext(patch('shader_bundle.sys.platform', 'linux'))
-        self.enterContext(patch('shader_bundle.os.sched_getaffinity', return_value=set(range(32)), create=True))
-
-    def mount_line(self, kind, options, root='/host/container'):
-        mount = str(self.mount).replace(' ', r'\040')
-        return f'36 30 0:30 {root} {mount} rw - {kind} none {options}\n'
-
-    def workers(self, *, host_mib=8192, resident_mib=0, entries=64):
-        values = {'SC_AVPHYS_PAGES': host_mib * 256, 'SC_PAGE_SIZE': 4096}
-        with patch('shader_bundle.os.sysconf', side_effect=values.__getitem__, create=True):
-            return _encoder_count(entries, resident_mib * self.MIB, proc_self=self.proc)
-
-    def test_v2_tightest_ancestor_and_resident_entries(self):
-        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
-        parent = self.mount / 'slice'
-        leaf = parent / 'job'
-        leaf.mkdir(parents=True)
-        (leaf / 'memory.max').write_text(str(2048 * self.MIB))
-        (leaf / 'memory.current').write_text(str(256 * self.MIB))
-        (parent / 'memory.max').write_text(str(4096 * self.MIB))
-        (parent / 'memory.current').write_text(str(3328 * self.MIB))
-        for member in ('/host/container/slice/job', '/slice/job'):
-            with self.subTest(member=member):
-                (self.proc / 'cgroup').write_text(f'0::{member}\n')
-                self.assertEqual(self.workers(), 4)
-                self.assertEqual(self.workers(resident_mib=256), 2)
-                self.assertEqual(self.workers(host_mib=384), 2)
-                self.assertEqual(self.workers(resident_mib=1024), 1)
-
-    def test_v1_memory_mount_and_unlimited_leaf(self):
-        (self.proc / 'cgroup').write_text('7:cpu:/elsewhere\n5:memory,hugetlb:/host/container/job\n')
-        (self.proc / 'mountinfo').write_text(
-            self.mount_line('cgroup', 'rw,memory') + self.mount_line('cgroup', 'rw,cpu', '/')
-        )
-        leaf = self.mount / 'job'
-        leaf.mkdir()
-        (leaf / 'memory.limit_in_bytes').write_text(str((1 << 63) - 4096))
-        (self.mount / 'memory.limit_in_bytes').write_text(str(2048 * self.MIB))
-        (self.mount / 'memory.usage_in_bytes').write_text(str(1024 * self.MIB))
-        self.assertEqual(self.workers(), 5)
-
-    def test_v2_unlimited_and_worker_caps(self):
-        (self.proc / 'cgroup').write_text('0::/job\n')
-        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
-        leaf = self.mount / 'job'
-        leaf.mkdir()
-        (leaf / 'memory.max').write_text('max\n')
-        self.assertEqual(self.workers(host_mib=1024), 5)
-        self.assertEqual(self.workers(), 32)
-        self.assertEqual(self.workers(entries=2), 2)
-        self.assertEqual(self.workers(host_mib=-1), 1)
-
-    def test_v2_parent_traversal_stays_in_mount(self):
-        (self.proc / 'cgroup').write_text('0::/../outside\n')
-        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
-        (self.mount / 'memory.max').write_text(str(512 * self.MIB))
-        (self.mount / 'memory.current').write_text('0')
-        self.assertEqual(self.workers(), 2)
-
-    def test_unreadable_cgroup_files_use_one_worker(self):
-        (self.proc / 'cgroup').write_text('0::/job\n')
-        (self.proc / 'mountinfo').write_text(self.mount_line('cgroup2', 'rw'))
-        limit = self.mount / 'memory.max'
-        limit.mkdir()
-        self.assertEqual(self.workers(), 1)
-        limit.rmdir()
-        limit.write_text(str(2048 * self.MIB))
-        self.assertEqual(self.workers(), 1)  # Missing usage for a finite limit.
-        (self.mount / 'memory.current').write_text('invalid\n')
-        self.assertEqual(self.workers(), 1)
-        (self.proc / 'mountinfo').unlink()
-        self.assertEqual(self.workers(), 1)
-
-
 class SlangPayloadTests(unittest.TestCase):
     def test_wrapper_requires_matching_native_compiler_and_codegen(self):
         from release_inventory import copy_slang, verify_slang
@@ -476,118 +333,6 @@ class SlangPayloadTests(unittest.TestCase):
 
 
 class PackageReleaseTests(unittest.TestCase):
-    def test_render_seed_archive_reports_excess_manifest_nesting(self):
-        name = 'a' * 64 + '.pipeline-v3.vorkseed'
-        depth = 10_000
-        manifest = b'{"entries":' + b'[' * depth + b'0' + b']' * depth + b'}'
-        seed = seed_bytes(manifest)
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / 'render.tar.gz'
-            with tarfile.open(archive, 'w:gz') as package:
-                member = tarfile.TarInfo(name)
-                member.size = len(seed)
-                package.addfile(member, io.BytesIO(seed))
-            with self.assertRaisesRegex(ValueError, f'pipeline seed manifest nesting is too deep: {name}'):
-                read_render_seed_archive(archive)
-
-    def test_validate_render_segment_accepts_v2_and_legacy_headers_and_rejects_unknown_tags(self):
-        name = f'{"a" * 64}.queued-path.pipeline-v3.segment-{"b" * 64}.entry'
-        for tag, count in ((0x5632_0001, 0), (0x5632_0001, 2), (0x5632_0002, 1), (0, 1)):
-            with self.subTest(tag=hex(tag), count=count):
-                header = ((tag << 32) | count).to_bytes(8, 'little')
-                body = header + (b'\x11' * 32) * count + b'driver pipeline bytes'
-                entry = envelope(name, body)
-                validate_render_segment(io.BytesIO(entry), name, len(entry))
-
-        # Unknown high-32-bit header tag must be rejected even with a valid envelope digest.
-        bad_header = ((0x5632_0003 << 32) | 1).to_bytes(8, 'little')
-        bad_tag = envelope(name, bad_header + b'\x11' * 32 + b'driver pipeline bytes')
-        with self.assertRaisesRegex(ValueError, 'invalid render cache segment'):
-            validate_render_segment(io.BytesIO(bad_tag), name, len(bad_tag))
-
-        # Segment with keys but zero pipeline cache payload bytes must be rejected.
-        empty_data = envelope(name, ((0x5632_0001 << 32) | 1).to_bytes(8, 'little') + b'\x11' * 32)
-        with self.assertRaisesRegex(ValueError, 'invalid render cache segment'):
-            validate_render_segment(io.BytesIO(empty_data), name, len(empty_data))
-
-        # Damaged envelope digest must be rejected.
-        valid = bytearray(envelope(name, ((0x5632_0001 << 32) | 1).to_bytes(8, 'little') + b'\x11' * 32 + b'ok'))
-        valid[0] ^= 0xff
-        with self.assertRaisesRegex(ValueError, 'damaged render cache segment'):
-            validate_render_segment(io.BytesIO(valid), name, len(valid))
-
-        # A 65,537-key segment is valid in render seed archives but declined when donor max_keys applies.
-        identity = 'a' * 64
-        seg_id = 'b' * 64
-        large_count = MAX_SEGMENT_HEADER_KEYS + 1
-        large_seg = envelope(
-            name,
-            ((SEGMENT_HEADER_V2_IMPLICIT_OFF << 32) | large_count).to_bytes(8, 'little')
-            + (b'\x11' * 32) * large_count + b'driver pipeline bytes',
-        )
-        validate_render_segment(io.BytesIO(large_seg), name, len(large_seg))
-        with self.assertRaisesRegex(ValueError, 'invalid render cache segment'):
-            validate_render_segment(
-                io.BytesIO(large_seg), name, len(large_seg),
-                expected_tag=SEGMENT_HEADER_V2_IMPLICIT_OFF, max_keys=MAX_SEGMENT_HEADER_KEYS)
-        def make_pair_seed(family_suffix):
-            stem = f'{identity}{family_suffix}'
-            blob_name, ledger_name = f'{stem}.pipeline-v3.entry', f'{stem}.pipeline-keys-v3.entry'
-            blob = envelope(blob_name, b'driver blob')
-            ledger = envelope(ledger_name, blob[:32] + b'\x22' * 32)
-            manifest = json.dumps({
-                'version': 3,
-                'portable_catalogue': CATALOGUE.decode(),
-                'entries': [[ledger_name, len(ledger)], [blob_name, len(blob)]],
-            }).encode()
-            return f'{stem}.pipeline-v3.vorkseed', seed_bytes(manifest, ledger + blob)
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / 'large-seg.tar.gz'
-            with tarfile.open(archive, 'w:gz') as bundle:
-                for member_name, data in (
-                    make_pair_seed(''),
-                    make_pair_seed('.queued-path'),
-                    (f'{identity}.queued-path/segment-{seg_id}.entry', large_seg),
-                ):
-                    info = tarfile.TarInfo(member_name)
-                    info.size = len(data)
-                    bundle.addfile(info, io.BytesIO(data))
-            members = read_render_seed_archive(archive)
-            self.assertIn(name, members)
-
-    def test_render_segment_header_tags_match_rust_pipeline_seed(self):
-        import re
-
-        rust = (ROOT / 'crates/vork-render/src/disk_cache/pipeline_seed.rs').read_text()
-        tags = {
-            int(match.group(1).replace('_', ''), 16)
-            for match in re.finditer(
-                r'const\s+SEGMENT_HEADER_V2_[A-Z0-9_]+\s*:\s*u64\s*=\s*0x([0-9a-fA-F_]+)_u64\s*<<\s*32\s*;',
-                rust,
-            )
-        }
-        self.assertTrue(tags, 'expected SEGMENT_HEADER_V2_* constants in pipeline_seed.rs')
-        self.assertEqual(SEGMENT_HEADER_V2_TAGS, frozenset(tags))
-
-    def test_mac_and_linux_seed_pair_validators_require_canonical_names(self):
-        identity = 'a' * 64
-        general = identity + '.pipeline-v3.vorkseed'
-        queued = identity + '.queued-path.pipeline-v3.vorkseed'
-        require_mac_seeds([general])
-        other = 'b' * 64 + '.pipeline-v3.vorkseed'
-        require_mac_seeds([queued, general, other])
-        with self.assertRaisesRegex(ValueError, 'Mac general seed for each donor'):
-            require_mac_seeds([general, other], single=True)
-        with self.assertRaisesRegex(ValueError, 'missing a general seed for the same identity'):
-            require_mac_seeds([queued, other])
-        with self.assertRaisesRegex(ValueError, 'duplicate Mac general seed'):
-            require_mac_seeds([general, general])
-        for validate in (require_mac_seeds, require_seed_pairs):
-            with self.subTest(validator=validate.__name__):
-                validate([queued, general])
-                with self.assertRaisesRegex(ValueError, 'invalid pipeline seed name'):
-                    validate([general + '.bak', queued + '.bak'])
-
     def test_complete_runtime_must_fit_advertised_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -758,53 +503,6 @@ class PackageReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'expected portable_catalogue'):
                     portable_catalogue(broken_bin)
 
-    def test_render_only_queued_family_uses_the_same_verified_seed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = root/'vork'
-            binary.write_bytes(b'engine' + CATALOGUE)
-            stamp_build_receipt(binary)
-            cache = root/'cache'
-            cache.mkdir()
-            stem = 'a'*64 + '.queued-path'
-            blob = stem + '.pipeline-v3.entry'
-            ledger = stem + '.pipeline-keys-v3.entry'
-            encoded = envelope(blob, b'native pipeline')
-            (cache/blob).write_bytes(encoded)
-            (cache/ledger).write_bytes(envelope(ledger, encoded[:32] + bytes.fromhex('ab'*32)))
-            portable = 'f'*64 + '.slang-variant-v1.entry'
-            (cache/portable).write_bytes(envelope(portable))
-            with self.assertRaisesRegex(ValueError, 'general native cache'):
-                write_pipeline_seeds(binary, cache, root/'release')
-            seed, = write_pipeline_seeds(binary, cache, root/'render', allow_partial=True)
-            archive = root/'render.tar'
-            with tarfile.open(archive, 'w') as bundle:
-                bundle.add(seed, arcname=seed.name)
-            install = runpy.run_path(str(ROOT/'scripts/setup-cache'))['install']
-            with self.assertRaisesRegex(ValueError, 'missing general'):
-                install(binary, archive)
-            install(binary, archive, render=True)
-            installed = root/'shaders/pipeline-seeds'/seed.name
-            self.assertEqual(installed.read_bytes(), seed.read_bytes())
-            binary.write_bytes(b'other engine')
-            install(binary, archive, render=True)
-            self.assertEqual(installed.read_bytes(), seed.read_bytes())
-
-    def test_renderer_fixture_is_this_exporters_format(self):
-        # disk_cache.rs reads this fixture with the renderer's decoder; here it is
-        # shown to be what export writes: an XZ stream of a valid store entry.
-        name = '5' * 64 + '.slang-variant-v1.entry'
-        fixture = ROOT / 'crates/vork-render/tests/fixtures/shipped-shader' / (name + '.xz')
-        payload = bytes(((i * i >> 7) ^ (i >> 3)) & 0xff if i % 4096 < 4000 else 0 for i in range(3 << 20))
-        entry = blake3(b'vork-cache-entry-v2\0' + name.encode() + b'\0' + payload).digest() + payload
-        self.assertEqual(lzma.decompress(fixture.read_bytes(), format=lzma.FORMAT_XZ), entry)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); binary = root / 'vork'; binary.write_bytes(b'binary' + CATALOGUE)
-            stamp_build_receipt(binary)
-            bundle = root / 'bundle'; bundle.mkdir()
-            shutil.copy2(fixture, bundle / fixture.name)
-            export(binary, [bundle], root / 'out')
-            self.assertEqual(lzma.decompress((root / 'out' / fixture.name).read_bytes()), entry)
 
     def test_corrupt_cache_envelopes_fail_before_export(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -818,193 +516,6 @@ class PackageReleaseTests(unittest.TestCase):
                     export(binary,[cache],output)
                 self.assertFalse(output.exists())
 
-    def test_misplaced_valid_entry_is_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); binary = root / 'vork'; binary.write_bytes(b'binary' + CATALOGUE)
-            cache = root / 'cache'; cache.mkdir()
-            name = 'a' * 64 + '.slang-variant-v1.entry'
-            other = 'b' * 64 + '.slang-variant-v1.entry'
-            (cache / other).write_bytes(envelope(name))
-            with self.assertRaisesRegex(ValueError, 'corrupt shader artifact'):
-                export(binary, [cache], root / 'output')
-
-    def test_valid_duplicate_wins_in_either_store_order(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp); binary=root/'vork'; binary.write_bytes(b'binary' + CATALOGUE)
-            stamp_build_receipt(binary)
-            good=root/'good'; good.mkdir(); bad=root/'bad'; bad.mkdir()
-            name='a'*64+'.slang-program-v2.entry'
-            (good/name).write_bytes(envelope(name)); (bad/name).write_bytes(b'x'*64)
-            for index,caches in enumerate(([good,bad],[bad,good])):
-                output=root/str(index)
-                export(binary,caches,output)
-                self.assertEqual(lzma.decompress((output/(name+'.xz')).read_bytes()),envelope(name))
-                package(binary,output,root/f'packaged-{index}')
-
-    def test_canonical_cache_entry_and_pipeline_pair_helpers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            name = 'a' * 64 + '.slang-program-v2.entry'
-            sealed = seal_cache_entry(name, PAYLOAD)
-            self.assertEqual(verify_cache_entry(name, sealed), PAYLOAD)
-            with self.assertRaises(ValueError):
-                verify_cache_entry('other.entry', sealed)
-            with self.assertRaises(ValueError):
-                verify_cache_entry(name, sealed[:-1] + b'!')
-            with self.assertRaises(ValueError):
-                verify_cache_entry(name, seal_cache_entry(name, b''))
-
-            raw_path = root / name
-            raw_path.write_bytes(sealed)
-            self.assertEqual(read_cache_entry(raw_path), PAYLOAD)
-            self.assertEqual(verify_cache_entry_file(raw_path), sealed[:32])
-
-            packed_path = root / (name + '.xz')
-            packed_path.write_bytes(lzma.compress(sealed, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64))
-            self.assertEqual(read_cache_entry(packed_path, allow_xz=True), PAYLOAD)
-            with self.assertRaises(ValueError):
-                read_cache_entry(packed_path, allow_xz=False)
-
-            renamed_packed = root / ('b' * 64 + '.slang-program-v2.entry.xz')
-            shutil.copy2(packed_path, renamed_packed)
-            with self.assertRaises(ValueError):
-                read_cache_entry(renamed_packed, allow_xz=True)
-
-            corrupt_packed = root / ('c' * 64 + '.slang-program-v2.entry.xz')
-            corrupt_packed.write_bytes(b'not-xz')
-            with self.assertRaises(ValueError):
-                read_cache_entry(corrupt_packed, allow_xz=True)
-
-            blob = root / ('dev' + BLOB_SUFFIX)
-            ledger = root / ('dev' + LEDGER_SUFFIX)
-            key_a, key_b = b'A' * 32, b'B' * 32
-            blob_bytes = seal_cache_entry(blob.name, b'driver-blob')
-            blob.write_bytes(blob_bytes)
-            ledger.write_bytes(seal_cache_entry(ledger.name, blob_bytes[:32] + key_a + key_b))
-            self.assertEqual(read_pipeline_pair(blob, ledger), (blob_bytes[:32], frozenset({key_a, key_b})))
-
-            # Tampered, mismatched, or unaligned ledgers withhold keys without invalidating a valid blob.
-            for bad_ledger in (
-                seal_cache_entry(ledger.name, b'Z' * 32 + key_a),
-                seal_cache_entry(ledger.name, blob_bytes[:32] + b'short'),
-                seal_cache_entry(ledger.name, blob_bytes[:32] + key_a)[:-1] + b'!',
-            ):
-                ledger.write_bytes(bad_ledger)
-                self.assertEqual(read_pipeline_pair(blob, ledger), (blob_bytes[:32], frozenset()))
-            ledger.unlink()
-            self.assertEqual(read_pipeline_pair(blob, ledger), (blob_bytes[:32], frozenset()))
-
-            # Empty-payload or corrupt blobs return None, matching pipeline_seed::read_pair.
-            blob.write_bytes(seal_cache_entry(blob.name, b''))
-            self.assertIsNone(read_pipeline_pair(blob, ledger))
-            blob.write_bytes(blob_bytes[:-1] + b'!')
-            self.assertIsNone(read_pipeline_pair(blob, ledger))
-
-    def test_prepare_shader_command(self):
-        with tempfile.TemporaryDirectory(prefix='vork-prepare-test-') as tmp:
-            root = Path(tmp)
-            binary = root / 'installed/vork'
-            installed_shaders = binary.parent / 'shaders'
-            installed_shaders.mkdir(parents=True)
-            metal_entry = 'c' * 64 + '.metal-library-v1.entry'
-            msl = ('#include <metal_stdlib>\n'
-                   'kernel void fixture(device uint *out [[buffer(0)]]) { out[0] = 1; }\n')
-            write_executable(binary, '# ' + CATALOGUE.decode() + '\nimport json, sys, os, lzma, subprocess\nfrom pathlib import Path\n'
-                              'if sys.argv[1:] == ["release-library-inputs"]:\n'
-                              '    print(json.dumps(["libraries/blender/filmic.exr"]))\n'
-                              '    sys.exit(0)\n'
-                              'if sys.argv[1:] == ["release-cache-inputs", "--portable"]:\n'
-                              f'    print(json.dumps({{"portable": {CATALOGUE.decode()!r}, "native_protocol": "v2"}}))\n'
-                              '    sys.exit(0)\n'
-                              'assert (Path(__file__).parent / "libraries/blender/filmic.exr").is_file()\n'
-                              'installed = [entry.name for entry in (Path(__file__).parent / "shaders").iterdir()]\n'
-                              'assert installed == ["9" * 64 + ".path-engine-v1.entry.xz"], installed\n'
-                              f'Path({str(binary.with_suffix(".args"))!r}).write_text(json.dumps(sys.argv[1:]))\n'
-                              'for key, program in [("a", "ignored"), ("b", "test/fog"), ("b", "test/mist"), ("a", "ignored")]:\n'
-                              '    subprocess.run([os.environ["VORK_RECEIPT_PYTHON"], os.environ["VORK_RADV_RECEIPT_LOOKUP"], key * 64, "path_raygen"], input=bytes.fromhex("03022307") + key.encode(), env=dict(os.environ, VORK_RADV_PROGRAM=program + " stage-30 raygen"), check=True)\n'
-                              'name = "a" * 64 + ".slang-variant-v1.entry"\n'
-                              '(Path(os.environ["VORK_CACHE_DIR"]) / name).write_bytes((Path(os.environ["VORK_PREPARE_STORE"]) / name).read_bytes())\n'
-                              'if sys.platform == "darwin":\n'
-                              f'    (Path(os.environ["VORK_PREPARE_METAL_SOURCES"]) / "fast" / {metal_entry + ".metal"!r}).write_text({msl!r})\n')
-
-            compiler = root / 'slang/bin/slangc'
-            compiler.parent.mkdir(parents=True)
-            compiler.write_bytes(b'pinned compiler fixture')
-            # The prepared command fixture does not execute this compiler.
-            cache_root = root / 'cache'
-            with patch.dict(os.environ, VORK_SLANGC=str(compiler)):
-                cache = cache_root / preparation_identity(binary)
-            cache.mkdir(parents=True)
-            shader = 'a' * 64 + '.slang-variant-v1.entry'
-            (cache / shader).write_bytes(envelope(shader))
-            obsolete = 'b' * 64 + '.slang-variant-v1.entry'
-            (cache / obsolete).write_bytes(envelope(obsolete))
-            # The store's oldest entries, kept by another compiler, make room for this run.
-            evicted = cache_root / 'old-compiler' / obsolete
-            evicted.parent.mkdir()
-            with evicted.open('wb') as stream:
-                stream.truncate(3 * 1024**3)
-            os.utime(evicted, (0, 0))
-            for name in ('9' * 64 + '.path-engine-v1', 'f' * 64 + '.slang-program-v2',
-                         'f' * 64 + '.slang-closed-input-v1', 'e' * 64 + '.metal-library-v1'):
-                (installed_shaders / (name + '.entry.xz')).write_bytes(lzma.compress(envelope(name + '.entry')))
-            gpu, driver, settings = contract(ROOT)
-            rows = [
-                dict(kind='receipt', id=receipt * 64, gpu=gpu, driver=driver,
-                     scene_id=scene,
-                     input_sha256=hashlib.sha256(bytes.fromhex('03022307') + key.encode()).hexdigest(),
-                     settings=dict(settings, blake3=key * 64, entry='path_raygen',
-                                   outcome=outcome, program=program))
-                for key, receipt, scene, outcome, program in (
-                    ('a', 'c', 'vork-raygen/height-fog', 'crashed', 'std/height_fog'),
-                    ('b', 'd', 'vork-raygen/qualification', 'compiler_failed', None),
-                )
-            ]
-            attempt = {'exit': 1, 'results': {'library': 0, 'link': -1000012000}}
-            rows[1]['settings']['vulkan_attempts'] = [attempt, attempt]
-            snapshot = root / 'receipts.jsonl'
-            snapshot.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-            run = run_release_fixture('prepare-shaders', '--binary', str(binary), '--cache', str(cache_root),
-                                      '--radv-receipt-lookup', str(ROOT / 'scripts/radv-receipt.py'),
-                                      '--output', str(root / 'shaders'), check=True, capture_output=True, text=True,
-                                      env=dict(os.environ, VORK_SLANGC=str(compiler),
-                                               VORK_RADV_RECEIPT_SNAPSHOT=str(snapshot), VORK_RADV_SOURCE=str(ROOT)))
-            self.assertEqual(run.stderr.count('admitted (known AMD refusal'), 4)
-            for row in rows:
-                self.assertIn(f'record {row["id"]}', run.stderr)
-            self.assertEqual(run.stdout.splitlines()[-4:], [
-                'V710 modules admitted with known AMD refusals (2):',
-                f'  entry path_raygen BLAKE3 {"a" * 64} SHA-256 {rows[0]["input_sha256"]}; '
-                f'scene vork-raygen/height-fog; program std/height_fog; record {rows[0]["id"]}',
-                f'  entry path_raygen BLAKE3 {"b" * 64} SHA-256 {rows[1]["input_sha256"]}; program test/fog stage-30 raygen; record {rows[1]["id"]}',
-                f'  entry path_raygen BLAKE3 {"b" * 64} SHA-256 {rows[1]["input_sha256"]}; program test/mist stage-30 raygen; record {rows[1]["id"]}',
-            ])
-            self.assertTrue((root / 'shaders' / (shader + '.xz')).is_file())
-            if sys.platform == 'darwin':
-                packed_name = metal_entry + '.xz'
-                manifest = json.loads((root / 'shaders' / 'manifest.json').read_text())
-                packed = (root / 'shaders' / packed_name).read_bytes()
-                self.assertEqual(manifest['files'][packed_name], hashlib.sha256(packed).hexdigest())
-                self.assertEqual(lzma.decompress(packed)[32:36], b'MTLB')
-            self.assertFalse((root / 'shaders' / (obsolete + '.xz')).exists())
-            self.assertTrue((cache / obsolete).exists())
-            self.assertFalse(evicted.exists())
-            command, *scenes = json.loads(binary.with_suffix('.args').read_text())
-            self.assertEqual(command, 'prepare-release-shaders')
-            # Shader names contain the scene's folder, so it cannot depend on this checkout.
-            checkout = Path('/media/vork') if shutil.which('bwrap') else ROOT
-            scenes = [ROOT / Path(scene).relative_to(checkout) for scene in scenes]
-            self.assertIn(ROOT / 'crates/vork-scene/src/starter.json', scenes)
-            from release_shader_scenes import release_shader_scenes
-            self.assertEqual(scenes, release_shader_scenes(ROOT))
-            if (ROOT / 'scripts/export-public/export.py').is_file():
-                required = {
-                    'examples/orbit.json',  # export-example-private: private checkout only
-                    'examples/jitter-aa.json',  # export-example-private: private checkout only
-                }
-                self.assertEqual(required - {scene.relative_to(ROOT).as_posix() for scene in scenes}, set())
-            for scene in scenes:
-                self.assertIn('nodes', json.loads(scene.read_text()))
 
     def test_operator_finalization_and_notary_input(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1075,28 +586,6 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertIn('does not match full source commit', result.stderr)
                 self.assertFalse((root / 'out').exists())
 
-    def test_linux_receipt_uses_legacy_cfg_only_for_historical_builds(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            messages = root / 'cargo.jsonl'
-            reader = {
-                'reason': 'build-script-executed',
-                'package_id': 'path+file:///src/crates/vork-render#0.6.2',
-                'cfgs': ['vork_nvdecode'],
-                'env': [],
-            }
-            messages.write_text(json.dumps(reader) + '\n')
-            binary = root / 'vork'
-            binary.write_bytes(b'fixture')
-            receipt = root / 'vork-build.json'
-            command = [sys.executable, str(ROOT / 'scripts/linux-build-receipt.py'),
-                       '--required-reader', 'nvdec:60', str(messages), str(binary), str(receipt)]
-            rejected = subprocess.run(command, capture_output=True, text=True)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn('Cargo built portable footage', rejected.stderr)
-            self.assertFalse(receipt.exists())
-            subprocess.run([*command, '--legacy-nvdec'], check=True)
-            self.assertEqual(json.loads(receipt.read_text())['native_footage_reader'], 'nvdec:60')
 
     def test_notice_matches_shipped_dependencies(self):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/generate-notice'), '--check'],

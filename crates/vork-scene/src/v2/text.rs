@@ -427,13 +427,48 @@ pub fn unit_ranges(text: &str, unit: TextUnit) -> Vec<std::ops::Range<usize>> {
     }
 }
 
+/// One entry of a CSS font settings list: its quoted four-character tag and what follows it.
+fn setting(entry: &str) -> Option<(&str, &str)> {
+    let entry = entry.trim();
+    let bytes = entry.as_bytes();
+    let quoted = bytes.len() >= 6 && matches!(bytes[0], b'\'' | b'"') && bytes[5] == bytes[0]
+        && bytes[1..5].iter().all(|b| (0x20..=0x7e).contains(b));
+    quoted.then(|| (&entry[1..5], entry[6..].trim()))
+}
+
+/// The axes of a `font-variation-settings` value; `normal` has none.
+pub fn variation_axes(value: &str) -> Result<Vec<(String, f64)>> {
+    if value.trim().eq_ignore_ascii_case("normal") { return Ok(Vec::new()); }
+    let mut axes = BTreeMap::new();
+    for entry in value.split(',') {
+        let (tag, number) = setting(entry)
+            .and_then(|(tag, number)| Some((tag, number.parse::<f64>().ok().filter(|number| (*number as f32).is_finite())?)))
+            .with_context(|| format!("font-variation-settings: cannot read {:?}; write quoted four-character axes with a number, such as \"'wght' 650, 'slnt' -5\"", entry.trim()))?;
+        axes.insert(tag.to_owned(), number);
+    }
+    Ok(axes.into_iter().collect())
+}
+
+fn check_features(value: &str) -> Result<()> {
+    if value.trim().eq_ignore_ascii_case("normal") { return Ok(()); }
+    for entry in value.split(',') {
+        ensure!(setting(entry).is_some_and(|(_, state)| state.is_empty() || state.eq_ignore_ascii_case("on") || state.eq_ignore_ascii_case("off") || state.parse::<u32>().is_ok()),
+            "font-feature-settings: cannot read {:?}; write quoted four-character features, each alone or with on, off or a number, such as \"'tnum', 'liga' off\"", entry.trim());
+    }
+    Ok(())
+}
+
 impl Scene {
     /// One text node's checks: the fields Moda's engine does not build refuse in one line each.
     /// Validate both authored and sampled text styles before shaping.
     pub fn validate_text(node: &Node, images: &Table<Image>) -> Result<()> {
-        let NodeKind::Text { content, font, font_size, font_weight, font_variation_settings: _, font_feature_settings: _, letter_spacing, word_spacing,
+        let NodeKind::Text { content, font, font_size, font_weight, font_variation_settings, font_feature_settings, letter_spacing, word_spacing,
             line_height, white_space, tab_size, word_break, line_break, width, fill, stroke, stroke_width, .. } = &node.kind else { return Ok(()) };
         let name = &node.name;
+        let check_settings = |here: &str, variations: &str, features: &str| -> Result<()> {
+            variation_axes(variations).with_context(|| here.to_owned())?;
+            check_features(features).with_context(|| here.to_owned())
+        };
         let check_font = |here: &str, font: &FontFiles, font_size: f32, font_weight: FontWeight, letter_spacing: f32| -> Result<()> {
             ensure!(!font.files().is_empty(), "{here}: font names no file; give a .ttf, .otf, .ttc or .otc file");
             ensure!(font_size.is_finite() && font_size > 0., "{here}: font-size must be a positive number of px");
@@ -444,11 +479,13 @@ impl Scene {
             Ok(())
         };
         check_font(&format!("node {name:?}"), font, *font_size, *font_weight, *letter_spacing)?;
+        check_settings(&format!("node {name:?}"), font_variation_settings, font_feature_settings)?;
         if let Content::Runs(runs) = content {
             for (index, run) in runs.iter().enumerate() {
                 let here = format!("node {name:?}: content[{index}]");
                 check_font(&here, run.font.as_ref().unwrap_or(font), run.font_size.unwrap_or(*font_size), run.font_weight.unwrap_or(*font_weight),
                     run.letter_spacing.unwrap_or(*letter_spacing))?;
+                check_settings(&here, run.font_variation_settings.as_deref().unwrap_or("normal"), run.font_feature_settings.as_deref().unwrap_or("normal"))?;
                 for (field, value) in [("fill", &run.fill), ("stroke", &run.stroke)] {
                     if let Some(value) = value {
                         validate_paint(value).map_err(|error| anyhow::anyhow!("{here}.{field}: {error}"))?;
@@ -484,6 +521,25 @@ impl Scene {
 #[cfg(test)]
 mod whitespace_tests {
     use super::*;
+
+    #[test]
+    fn font_settings_that_cannot_be_read_are_refused_on_the_node_and_its_runs() {
+        let load = |fields: serde_json::Value| {
+            let mut node = serde_json::json!({"type":"text","name":"t","content":"X","font":"font.ttf"});
+            node.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let node: Node = serde_json::from_value(node).unwrap();
+            Scene::validate_text(&node, &Table::new()).map_err(|error| format!("{error:#}"))
+        };
+        for value in ["normal", "NORMAL", "'wght' 650", "\"wght\" 650, 'slnt' -5.5"] { load(serde_json::json!({"font-variation-settings":value})).unwrap(); }
+        for value in ["normal", "Normal", "'liga' OFF, 'kern' On", "'tnum'", "\"liga\" 0, 'ss01' on,'kern' off"] { load(serde_json::json!({"font-feature-settings":value})).unwrap(); }
+        for value in ["wght 650", "'wght' 1e50", "'wght'", "'weight' 650", "'wght': 650", "'wght' 650,", ""] {
+            assert!(load(serde_json::json!({"font-variation-settings":value})).unwrap_err().contains("node \"t\": font-variation-settings: cannot read"), "{value}");
+        }
+        for value in ["tnum", "'tnum' yes", "'liga' -1"] {
+            let error = load(serde_json::json!({"content":[{"content":"X","font-feature-settings":value}]})).unwrap_err();
+            assert!(error.contains("content[0]: font-feature-settings: cannot read"), "{error}");
+        }
+    }
 
     #[test]
     fn word_tracks_keep_punctuation_inside_whitespace_separated_runs() {

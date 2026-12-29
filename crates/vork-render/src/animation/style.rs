@@ -196,30 +196,8 @@ impl StyleValue {
                 Self::Path(commands)
             }
             I::Variations if value.as_str() != Some("normal") => {
-                let s = value
-                    .as_str()
-                    .context("font-variation-settings is a CSS string")?;
-                let mut axes = std::collections::BTreeMap::new();
-                for axis in s.split(',') {
-                    let mut parts = axis.split_whitespace();
-                    let tag = parts.next().context("missing axis tag")?;
-                    let bytes = tag.as_bytes();
-                    ensure!(
-                        bytes.len() == 6
-                            && matches!(bytes[0], b'\'' | b'"')
-                            && bytes[5] == bytes[0]
-                            && bytes[1..5].iter().all(|b| (0x20..=0x7e).contains(b)),
-                        "font variation axes use quoted four-character ASCII tags"
-                    );
-                    let number = parts.next().context("missing axis value")?.parse::<f64>()?;
-                    ensure!(
-                        number.is_finite() && parts.next().is_none(),
-                        "invalid font variation axis"
-                    );
-                    axes.insert(tag[1..5].to_string(), number);
-                }
-                let axes = axes.into_iter().collect();
-                Self::Variations(axes)
+                let s = value.as_str().context("font-variation-settings is a CSS string")?;
+                Self::Variations(v2::text::variation_axes(s)?)
             }
             _ => Self::Json(value.clone()),
         })

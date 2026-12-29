@@ -114,10 +114,6 @@ pub fn coverage_permille(non_transparent: u64, total: u64) -> u16 {
 }
 
 /// A still's natural size as displayed, read without decoding its pixel payload.
-pub fn upright_dimensions(path: &std::path::Path) -> image::ImageResult<(u32, u32)> {
-    raster_dimensions(image::ImageReader::open(path)?)
-}
-
 pub fn raster_dimensions(
     reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
 ) -> image::ImageResult<(u32, u32)> {

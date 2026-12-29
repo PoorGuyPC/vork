@@ -148,9 +148,32 @@
         let warnings = collector.snapshot();
         assert!(doc.text_item(&doc.items[0]).unwrap().layout.metrics[0][0] > 0.);
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].code, "font_collection_face_unavailable");
+        assert_eq!(warnings[0].code, "font_face_unavailable");
         for name in ["Vork Fixture Sans Regular", "Vork Fixture Sans Bold", "Vork Fixture Arabic Regular"] {
             assert!(warnings[0].dropped.contains(name), "{:?}", warnings[0].dropped);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_font_file_without_the_asked_face_warns_like_a_collection() -> Result<()> {
+        const REGULAR: &str = "../vork-std/tests/fonts/LiberationSans-Regular.ttf";
+        for (fields, asked) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"font-weight":"bold"}), Some("normal face at weight 700")),
+            (serde_json::json!({"font-style":"italic"}), Some("italic face at weight 400")),
+        ] {
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            let mut text = serde_json::json!({"font":REGULAR});
+            text.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            document("Plain", text)?;
+            let warnings = collector.snapshot();
+            assert_eq!(warnings.len(), usize::from(asked.is_some()), "{warnings:?}");
+            if let Some(asked) = asked {
+                assert_eq!(warnings[0].code, "font_face_unavailable");
+                assert!(warnings[0].dropped.contains(asked) && warnings[0].dropped.contains("Liberation Sans"), "{}", warnings[0].dropped);
+            }
         }
         Ok(())
     }

@@ -684,13 +684,21 @@ pub(crate) fn sampled_mesh_visibility(
     if s.animation.absent(samples, root.node) || buffers::node_collapsed(nodes, root.node) {
         return (true, 0);
     }
-    let Some((asset, local)) = root.imported_pose else {
+    let Some(animation::ImportedPose { asset, node: local, .. }) = root.imported_pose else {
         return (false, root.imported_visibility);
     };
     let pose = poses.entry(asset).or_insert_with(|| {
         s.assets[asset].scene_pose(samples, &s.animation, worlds, &nodes[s.assets[asset].owner].node)
     });
     (pose.collapsed[local], pose.visibility[local])
+}
+
+/// Whether the sampled pose turns a shown part over; `poses` holds its asset's
+/// pose since its visibility was sampled.
+fn turned(s: &InstalledScene, root: &crate::install::MeshRoot, poses: &std::collections::HashMap<usize, std::sync::Arc<animation::Pose>>) -> bool {
+    root.imported_pose.as_ref().is_some_and(|imported| {
+        poses.get(&imported.asset).is_some_and(|pose| s.assets[imported.asset].turned(pose, imported))
+    })
 }
 
 impl FrameSlot {
@@ -713,6 +721,8 @@ impl FrameSlot {
             else if exact {self.sample_request.previous(s.render.fps)?}
             else {vork_time::Request::Numeric((time-1./s.render.fps.as_f32()).max(0.))};
         }
+        let current_sample = self.sample_at(&self.sample_request);
+        let previous_sample = self.reports_motion().then(|| self.previous_sample(s)).transpose()?;
         // Queue writes would all execute before a batched submission. Pack each
         // sample's values and copy them immediately before its rendering instead.
         let changes = &mut self.changes;
@@ -780,8 +790,7 @@ impl FrameSlot {
         // Clamped middle times may repeat while either endpoint still changes.
         self.reuse_values &= !previous_changed;
         if let Some(compute)=&s.compute {
-            let current=&self.sample_request;
-            for (index,request) in [current,&self.previous_request].into_iter().enumerate() {
+            for (index,request) in [&current_sample, previous_sample.as_ref().unwrap_or(&current_sample)].into_iter().enumerate() {
                 let mut key = Vec::new();
                 compute.request_key(request)?.append(&mut key);
                 self.reuse_values &= !changes.changed(ChangeKey::ComputeTime(index), &key);
@@ -1178,10 +1187,11 @@ impl FrameSlot {
                             };
                             visibility | buffers::node_matte_flags(&sampled_nodes, root.node)
                         } else { 0 };
+                        let turned = turned(s, root, &poses);
                         if let Some(index) = shared_pose {
                             let input = &mut self.instance_poses.as_mut().unwrap().values[index];
                             input.worlds[pose] = worlds[root.frame()];
-                            input.flags[pose + 1] = u32::from(hidden_scale);
+                            input.flags[pose + 1] = u32::from(hidden_scale) | u32::from(turned) << 1;
                             if current {
                                 // A shared pose publishes its flags to every member object.
                                 let previous = input.flags[0];
@@ -1193,6 +1203,7 @@ impl FrameSlot {
                             continue;
                         }
                         let mut world = root.world(worlds);
+                        if turned { world = world * animation::TURN; }
                         if hidden_scale {
                             world.x_axis = glam::Vec4::ZERO; world.y_axis = glam::Vec4::ZERO; world.z_axis = glam::Vec4::ZERO;
                         }
@@ -1264,8 +1275,13 @@ impl FrameSlot {
                             )
                         }
                     });
+                    // Parts of one skin share its palette, and each has its own side.
+                    let turned = deform.native.is_none() && deform.side.turned(|joint| matrices[joint]);
+                    let over: Vec<_> = if turned { matrices.iter().map(|matrix| animation::TURN * *matrix).collect() } else { Vec::new() };
+                    let matrices: &[glam::Mat4] = if turned { &over } else { matrices };
                     if !displacement_spaces.is_empty() && deform.native.is_none() {
-                        displacement_spaces[deform.job][pose]=poses[&deform.asset.unwrap()].worlds[deform.node];
+                        let space=poses[&deform.asset.unwrap()].worlds[deform.node];
+                        displacement_spaces[deform.job][pose]=if turned {animation::TURN*space} else {space};
                     }
                     let bounds = self.geometry_chain.upload_pose(s,draw_id,pose,matrices,weights,changes)?;
                     if current {local_bounds[deform.job]=bounds;}
@@ -1273,7 +1289,7 @@ impl FrameSlot {
             }
         }
         let displacement_bounds = self.geometry_chain.evaluate(r, s, &self.geometry_bounds, changes,
-            &self.sample_request, &self.previous_request, &mut self.simulation_checkpoint,
+            &current_sample, previous_sample.as_ref(), &mut self.simulation_checkpoint,
             self.materials.as_ref(), &self.object_values, &displacement_spaces, &self.queries,
             time, previous_time, next_time)?;
         // Ordinary rows are initialized from object_values and retained with them.

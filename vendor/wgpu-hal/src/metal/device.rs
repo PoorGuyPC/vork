@@ -460,18 +460,43 @@ pub(crate) fn tlas_instance_to_bytes(instance: TlasInstance) -> Vec<u8> {
     bytemuck::bytes_of(&Desc::wrap(temp)).to_vec()
 }
 
-/// A unique temporary path for binary archive bytes handed between Metal and wgpu.
-fn archive_path() -> std::path::PathBuf {
-    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let next = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    std::env::var_os("VORK_METAL_ARCHIVE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(alloc::format!("wgpu-metal-archive-{}-{next}.bin", std::process::id()))
+/// Where archive files are staged. A supervisor names a folder that it cleans up, because
+/// a process killed during a hand-over can't delete its file.
+fn archive_folder() -> std::path::PathBuf {
+    std::env::var_os("VORK_METAL_ARCHIVE_DIR").map_or_else(std::env::temp_dir, Into::into)
 }
 
-fn file_url(path: &std::path::Path) -> Retained<NSURL> {
-    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+/// One temporary file that hands an archive between Metal and wgpu. Dropping deletes it.
+struct StagedArchive {
+    path: std::path::PathBuf,
+    _staged: parking_lot::RwLockReadGuard<'static, ()>,
+}
+
+impl StagedArchive {
+    fn new() -> Self {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let _staged = super::STAGED_ARCHIVES.read();
+        let next = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let name = alloc::format!("wgpu-metal-archive-{}-{next}.bin", std::process::id());
+        Self { path: archive_folder().join(name), _staged }
+    }
+
+    fn url(&self) -> Retained<NSURL> {
+        NSURL::fileURLWithPath(&NSString::from_str(&self.path.to_string_lossy()))
+    }
+
+    fn map(&self) -> std::io::Result<memmap2::Mmap> {
+        let file = std::fs::File::open(&self.path)?;
+        // SAFETY: the name is private to this process, and neither wgpu nor Metal
+        // writes to a finished archive file.
+        unsafe { memmap2::Mmap::map(&file) }
+    }
+}
+
+impl Drop for StagedArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 type BinaryArchive = ProtocolObject<dyn MTLBinaryArchive>;
@@ -643,7 +668,7 @@ fn through_archive<P>(
             capture: capture.clone(),
         };
         let defer = |addition| cache.deferred.lock().push(addition);
-        let Some(_guard) = cache.files.try_lock() else {
+        let Some(_guard) = cache.segments.try_lock() else {
             defer(addition);
             return Ok(pipeline);
         };
@@ -680,13 +705,16 @@ fn new_archive(device: &ProtocolObject<dyn MTLDevice>) -> Result<Retained<Binary
     device.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
 }
 
-fn serialize_archive(archive: &BinaryArchive) -> Result<std::path::PathBuf, Retained<NSError>> {
-    let path = archive_path();
-    if let Err(error) = archive.serializeToURL_error(&file_url(&path)) {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(path)
+fn serialize_archive(archive: &BinaryArchive) -> Result<memmap2::Mmap, Retained<NSError>> {
+    let staged = StagedArchive::new();
+    archive.serializeToURL_error(&staged.url())?;
+    staged.map().map_err(|error| {
+        // SAFETY: The domain is a valid NSString and there is no user info.
+        unsafe {
+            NSError::errorWithDomain_code_userInfo(
+                ns_string!("NSPOSIXErrorDomain"), error.raw_os_error().unwrap_or_default() as isize, None)
+        }
+    })
 }
 
 fn archive_error(error: &NSError, code: MTLBinaryArchiveError) -> bool {
@@ -708,8 +736,8 @@ fn recover_archives(
     admission: &compile_admission::Admission,
     pending: &mut [ArchiveAddition],
     excluded: &mut [bool],
-    recovered: &mut Vec<(Retained<BinaryArchive>, std::path::PathBuf)>,
-    serialize: &impl Fn(&BinaryArchive, &[ArchiveAddition]) -> Result<std::path::PathBuf, Retained<NSError>>,
+    recovered: &mut Vec<(Retained<BinaryArchive>, memmap2::Mmap)>,
+    serialize: &impl Fn(&BinaryArchive, &[ArchiveAddition]) -> Result<memmap2::Mmap, Retained<NSError>>,
 ) -> Result<(), String> {
     let archive = new_archive(device).map_err(|error| format!("creating a replay archive: {error:?}"))?;
     for (addition, excluded) in pending.iter_mut().zip(excluded.iter_mut()) {
@@ -721,8 +749,8 @@ fn recover_archives(
         return Ok(());
     }
     match serialize(&archive, pending) {
-        Ok(path) => {
-            recovered.push((archive, path));
+        Ok(segment) => {
+            recovered.push((archive, segment));
             Ok(())
         }
         Err(error) if pending.len() > 1 && can_replay_archive(&error) => {
@@ -1425,7 +1453,7 @@ impl super::Device {
 
 impl super::Device {
     /// Seal all outstanding additions. With a previously published segment
-    /// generation, an unchanged checkpoint avoids reading its backing files.
+    /// generation, an unchanged checkpoint avoids copying them.
     pub fn archive_checkpoint(
         &self,
         cache: &super::PipelineCache,
@@ -1438,14 +1466,10 @@ impl super::Device {
         &self,
         cache: &super::PipelineCache,
         published: Option<usize>,
-        serialize: impl Fn(&BinaryArchive, &[ArchiveAddition]) -> Result<std::path::PathBuf, Retained<NSError>>,
+        serialize: impl Fn(&BinaryArchive, &[ArchiveAddition]) -> Result<memmap2::Mmap, Retained<NSError>>,
     ) -> Result<ArchiveCheckpoint, String> {
         autoreleasepool(|_| {
-            let mut files = cache.files.lock();
-            // After release_archive_files_for_exit no backing file may appear.
-            if !super::archive_files_open() {
-                return Err("the process released its Metal binary archive files for exit".into());
-            }
+            let mut segments = cache.segments.lock();
             let device = &self.shared.device;
             let admission = compile_admission::service();
             let archive = {
@@ -1465,7 +1489,7 @@ impl super::Device {
                 let next = new_archive(device).map_err(|error| format!("creating the next archive: {error:?}"))?;
                 let mut excluded = alloc::vec![false; pending.len()];
                 let sealed = match serialize(&archive, &pending) {
-                    Ok(path) => vec![(archive, path)],
+                    Ok(segment) => vec![(archive, segment)],
                     Err(error) => {
                         cache.invalidate_writable();
                         if !can_replay_archive(&error)
@@ -1476,20 +1500,15 @@ impl super::Device {
                         // Replay into clean archives so independently serializable
                         // groups cannot poison each other.
                         let mut recovered = Vec::new();
-                        if let Err(error) = recover_archives(device, admission, &mut pending, &mut excluded, &mut recovered, &serialize) {
-                            for (_, path) in recovered {
-                                let _ = std::fs::remove_file(path);
-                            }
-                            return Err(error);
-                        }
+                        recover_archives(device, admission, &mut pending, &mut excluded, &mut recovered, &serialize)?;
                         recovered
                     }
                 };
                 let mut archives = cache.archives.write();
                 let mut lookup_archives = archives.sealed.clone();
-                for (archive, path) in sealed {
+                for (archive, segment) in sealed {
                     lookup_archives.push(archive);
-                    files.push(path);
+                    segments.push(segment);
                 }
                 *archives = Archives::new(lookup_archives, Some(next));
                 let mut coverage = cache.coverage.lock();
@@ -1504,7 +1523,7 @@ impl super::Device {
                 }
             }
             let coverage = *cache.coverage.lock();
-            let data = if files.is_empty() {
+            let data = if segments.is_empty() {
                 if coverage.excluded == 0 {
                     ArchiveData::Empty
                 } else {
@@ -1513,8 +1532,6 @@ impl super::Device {
             } else if published == Some(coverage.archived) {
                 ArchiveData::Unchanged
             } else {
-                let segments = files.iter().map(std::fs::read).collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| format!("reading sealed Metal binary archives: {error}"))?;
                 ArchiveData::Archived(super::join_archive_segments(&segments))
             };
             Ok(ArchiveCheckpoint { data, coverage })
@@ -2991,11 +3008,6 @@ impl crate::Device for super::Device {
         autoreleasepool(|_| {
             let segments = match desc.data {
                 Some(data) => {
-                    if !super::archive_files_open() {
-                        return Err(crate::PipelineCacheError::Unavailable(
-                            "the process released its Metal binary archive files for exit".into(),
-                        ));
-                    }
                     super::archive_segments(data).ok_or_else(|| {
                         crate::PipelineCacheError::Unavailable("the data is not a set of Metal binary archives".into())
                     })?
@@ -3005,21 +3017,10 @@ impl crate::Device for super::Device {
             if desc.data.is_some() && segments.is_empty() {
                 return Err(crate::PipelineCacheError::Rejected("the Metal binary archive contains no segments".into()));
             }
-            // Registered before the first file exists, so no exit leaves one behind.
-            let files = Arc::new(Mutex::new(Vec::new()));
-            super::register_archive_files(&files);
-            let open = |source: Option<&[u8]>| {
+            let open = |source: Option<&StagedArchive>| {
                 let descriptor = MTLBinaryArchiveDescriptor::new();
-                if let Some(data) = source {
-                    let path = archive_path();
-                    files.lock().push(path.clone());
-                    std::fs::write(&path, data).map_err(|error| {
-                        crate::PipelineCacheError::Unavailable(alloc::format!(
-                            "cannot stage the Metal binary archive at {}: {error}",
-                            path.display()
-                        ))
-                    })?;
-                    descriptor.setUrl(Some(&file_url(&path)));
+                if let Some(staged) = source {
+                    descriptor.setUrl(Some(&staged.url()));
                 }
                 self.shared.device.newBinaryArchiveWithDescriptor_error(&descriptor).map_err(|error| {
                     let reason = alloc::format!(
@@ -3040,19 +3041,23 @@ impl crate::Device for super::Device {
                     }
                 })
             };
-            let opened = segments.iter().map(|segment| open(Some(segment))).collect::<Result<Vec<_>, _>>().and_then(|loaded| Ok((loaded, open(None)?)));
-            let (loaded, archive) = match opened {
-                Ok(opened) => opened,
-                Err(error) => {
-                    for path in files.lock().drain(..) {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    return Err(error);
-                }
+            let load = |data: &[u8]| -> Result<_, crate::PipelineCacheError> {
+                let staged = StagedArchive::new();
+                let cannot_stage = |error: std::io::Error| {
+                    crate::PipelineCacheError::Unavailable(alloc::format!(
+                        "cannot stage the Metal binary archive at {}: {error}",
+                        staged.path.display()
+                    ))
+                };
+                std::fs::write(&staged.path, data).map_err(cannot_stage)?;
+                Ok((open(Some(&staged))?, staged.map().map_err(cannot_stage)?))
             };
+            let loaded = segments.iter().map(|segment| load(segment)).collect::<Result<Vec<_>, _>>()?;
+            let (loaded, segments) = loaded.into_iter().unzip();
+            let archive = open(None)?;
             Ok(super::PipelineCache {
                 archives: parking_lot::RwLock::new(Archives::new(loaded, Some(archive))),
-                files,
+                segments: Mutex::new(segments),
                 pending: Default::default(),
                 deferred: Default::default(),
                 coverage: Default::default(),
@@ -3914,6 +3919,14 @@ mod binary_archive_tests {
     use super::*;
     use crate::Device as _;
 
+    /// Archive files this process has on disk. Other tests may be handing one over,
+    /// so a caller that needs none runs in a process of its own.
+    fn staged_files() -> Vec<std::path::PathBuf> {
+        let prefix = alloc::format!("wgpu-metal-archive-{}-", std::process::id());
+        std::fs::read_dir(archive_folder()).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&prefix)).collect()
+    }
+
     #[test]
     fn archive_add_failure_preserves_the_pipeline_and_later_saves() {
         autoreleasepool(|_| {
@@ -3940,7 +3953,7 @@ mod binary_archive_tests {
                 let cache = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: None }) }.unwrap();
                 let add_attempts = Arc::new(core::sync::atomic::AtomicUsize::new(0));
                 let attempts = add_attempts.clone();
-                let serializing = deferred.then(|| cache.files.lock());
+                let serializing = deferred.then(|| cache.segments.lock());
                 let pipeline = through_archive(
                     Some(&cache), compile_admission::service(),
                     Some("refused"), 0, create(&refused), move |_| {
@@ -4058,7 +4071,7 @@ mod binary_archive_tests {
             assert!(matches!(checkpoint.data, ArchiveData::AllExcluded));
             assert_eq!((checkpoint.coverage.archived, checkpoint.coverage.excluded), (0, 2));
             assert!(captures.iter().all(|capture| capture.admission() == ArchiveAdmission::Excluded));
-            assert!(empty.files.lock().is_empty());
+            assert!(empty.segments.lock().is_empty());
             for _ in 0..3 {
                 let checkpoint = device.checkpoint_archive(&empty, None, |_, _| panic!("exclusions were final")).unwrap();
                 assert!(matches!(checkpoint.data, ArchiveData::AllExcluded));
@@ -4160,7 +4173,7 @@ mod binary_archive_tests {
             through_archive(Some(&cache), compile_admission::service(), None, 0, create(&descriptors[1]), add(&descriptors[1])).unwrap();
             // The third meets a serialization in progress: it is created at once and recorded later.
             {
-                let _serializing = cache.files.lock();
+                let _serializing = cache.segments.lock();
                 assert_eq!(cache.pending.lock().len(), 1);
                 through_archive(Some(&cache), compile_admission::service(), Some("third"), 4096, create(&descriptors[2]), add(&descriptors[2])).unwrap();
                 assert_eq!(cache.deferred.lock().len(), 1);
@@ -4258,17 +4271,10 @@ mod binary_archive_tests {
             create(&render, 3);
             create(&render, 4);
             let prepared = data(&render, "after preparation");
-            let previous = render.files.lock().last().unwrap().clone();
-            assert!(previous.exists());
             held(&prepared, 5, "after preparation");
             create(&render, 5);
             let finished = data(&render, "after a later pipeline");
-            let current = render.files.lock().last().unwrap().clone();
-            assert_ne!(previous, current);
-            assert!(previous.exists(), "the sealed segment was removed");
-            assert!(current.exists());
-            assert_eq!(render.files.lock().len(), 3);
-            assert!(render.files.lock().iter().all(|path| path.exists()));
+            assert_eq!(render.segments.lock().len(), 3);
             for (name, (lookup, _)) in &pipelines {
                 assert!(lookup(Some(&render.lookup()), MTLPipelineOption::FailOnBinaryArchiveMiss).is_ok(),
                     "the live cache lost the pipeline {name} after the next segment was sealed");
@@ -4293,7 +4299,7 @@ mod binary_archive_tests {
         let segments = [b"one".to_vec(), Vec::new(), b"three".to_vec()];
         let data = super::super::join_archive_segments(&segments);
         assert_eq!(super::super::archive_segments(&data).unwrap(), segments.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        assert_eq!(super::super::archive_segments(&super::super::join_archive_segments(&[])).unwrap().len(), 0);
+        assert_eq!(super::super::archive_segments(&super::super::join_archive_segments(&[] as &[&[u8]])).unwrap().len(), 0);
         for malformed in [&data[..data.len() - 1], &[data.as_slice(), b"x"].concat(), &data[..3], &[0xff; 12]] {
             assert!(super::super::archive_segments(malformed).is_none());
         }
@@ -4337,8 +4343,6 @@ mod binary_archive_tests {
             }
             assert!(!data.is_empty());
             let reloaded = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(&data) }) }.unwrap();
-            let staged = reloaded.files.lock()[0].clone();
-            assert!(staged.exists());
             let archives = reloaded.lookup();
             assert!(create(Some(&archives), MTLPipelineOption::FailOnBinaryArchiveMiss).is_ok());
             // A hit neither compiles nor adds to the archive.
@@ -4347,9 +4351,6 @@ mod binary_archive_tests {
             for _ in 0..3 {
                 assert!(unsafe { device.pipeline_cache_get_data(&reloaded) }.expect("a reloaded archive serializes") == data);
             }
-            let files = reloaded.files.lock().clone();
-            drop(reloaded);
-            assert!(files.iter().all(|file| !file.exists()), "dropping the cache removes its files");
 
             let rejected = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(b"not a metal archive") }) };
             match rejected {
@@ -4361,17 +4362,20 @@ mod binary_archive_tests {
         });
     }
 
-    /// A process that ends without destructors (vork's successful one-shot
-    /// `_exit`) releases live caches' backing files first; afterwards nothing new
-    /// is written, while the in-memory archive still serves pipelines. Runs in a
-    /// child process because the release is process-wide and final.
+    /// Open caches keep no file, so a killed process leaves none, and their archives
+    /// still serve pipelines and later saves. An exit that skips destructors waits for
+    /// a file being handed over and lets no other follow. Runs in a child process
+    /// because that is process-wide and final.
     #[test]
-    fn exit_release_removes_backing_files_and_stops_new_ones() {
+    fn open_archives_keep_no_file_and_exit_stops_new_ones() {
         const CHILD: &str = "WGPU_METAL_ARCHIVE_EXIT_CHILD";
         if std::env::var_os(CHILD).is_none() {
+            let folder = std::env::temp_dir().join(alloc::format!("wgpu-archive-folder-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "metal::device::binary_archive_tests::exit_release_removes_backing_files_and_stops_new_ones", "--nocapture"])
-                .env(CHILD, "1").status().unwrap();
+                .args(["--exact", "metal::device::binary_archive_tests::open_archives_keep_no_file_and_exit_stops_new_ones", "--nocapture"])
+                .env(CHILD, "1").env("VORK_METAL_ARCHIVE_DIR", &folder).status().unwrap();
+            std::fs::remove_dir_all(&folder).unwrap();
             assert!(status.success(), "archive exit child failed");
             return;
         }
@@ -4394,21 +4398,24 @@ mod binary_archive_tests {
             through_archive(Some(&empty), compile_admission::service(), None, 0, &create, add(&descriptor)).unwrap();
             let data = unsafe { device.pipeline_cache_get_data(&empty) }.expect("serialized archive");
             let warm = unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(&data) }) }.unwrap();
-            let files: Vec<_> = [empty.files.lock().clone(), warm.files.lock().clone()].concat();
-            assert_eq!(files.len(), 2);
-            assert!(files.iter().all(|file| file.exists()));
+            assert!(staged_files().is_empty(), "{:?}", staged_files());
+            for cache in [&empty, &warm] {
+                through_archive(Some(cache), compile_admission::service(), None, 0, &create, |_| panic!("an archive without its file must still hit")).unwrap();
+                assert!(unsafe { device.pipeline_cache_get_data(cache) }.expect("another save") == data);
+            }
 
-            assert_eq!(super::super::release_archive_files_for_exit(), 2);
-            assert!(files.iter().all(|file| !file.exists()), "exit release left backing files");
-            // The released archive still serves the stored pipeline without compiling.
-            through_archive(Some(&warm), compile_admission::service(), None, 0, &create, |_| panic!("a released archive must still hit")).unwrap();
-            // No new backing file appears after the release.
-            assert!(unsafe { device.pipeline_cache_get_data(&warm) }.is_none());
-            assert!(warm.files.lock().is_empty());
-            assert!(matches!(
-                unsafe { device.create_pipeline_cache(&crate::PipelineCacheDescriptor { label: None, data: Some(&data) }) },
-                Err(crate::PipelineCacheError::Unavailable(_))
-            ));
+            let staged = StagedArchive::new();
+            std::fs::write(&staged.path, b"handing over").unwrap();
+            assert_eq!(staged.path.parent(), std::env::var_os("VORK_METAL_ARCHIVE_DIR").as_ref().map(std::path::Path::new));
+            std::thread::scope(|scope| {
+                let exit = scope.spawn(super::super::finish_archive_files_for_exit);
+                std::thread::sleep(time::Duration::from_millis(50));
+                assert!(!exit.is_finished(), "the exit left a file behind");
+                drop(staged);
+            });
+            assert!(staged_files().is_empty(), "{:?}", staged_files());
+            assert!(super::super::STAGED_ARCHIVES.try_read().is_none(), "a thread could still stage a file");
+            through_archive(Some(&warm), compile_admission::service(), None, 0, &create, |_| panic!("the archive must serve until the end")).unwrap();
         });
     }
 }

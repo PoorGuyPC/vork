@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 const VALUE_RETURN_TYPES: &[&str] = &[
     "float", "float2", "float3", "float4",
@@ -53,7 +54,6 @@ struct FnInfo {
     mutates_off: bool,
     has_control_flow: bool,
     has_preprocessor: bool,
-    has_any_mut_ref: bool,
     is_surface_side: bool,
 }
 
@@ -64,7 +64,6 @@ struct StructInfo {
     struct_end: usize,
     method_bodies: Vec<(usize, usize)>,
     has_preprocessor: bool,
-    has_any_mut_ref: bool,
     ctx_field: Option<String>,
     inputs_field: Option<String>,
     ctx_aliases: HashSet<String>,
@@ -308,6 +307,68 @@ fn is_assignment_op(b: &[u8], j: usize) -> bool {
     (c == b'+' && next == b'+') || (c == b'-' && next == b'-')
 }
 
+/// Whether the identifier at `start` is another variable that a declaration lists: `inputs` in `Inputs a, inputs;`.
+fn is_listed(b: &[u8], start: usize) -> bool {
+    if prev_non_ws(b, start) != Some(b',') {
+        return false;
+    }
+    let mut depth = 0;
+    for i in (0..start).rev() {
+        match b[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'(' => return b[..i].trim_ascii_end().ends_with(b"for"),
+            b'[' => return false,
+            // A block, or the values of an initializer.
+            b'{' => return !matches!(prev_non_ws(b, i), Some(b'=' | b',' | b'(')),
+            b';' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether what starts with the identifier at `start..end` is written there: `v.x = 1.`, `++v`, `(v.x).y += 1.`,
+/// `--(v.x)`. A declaration that hides it counts.
+fn is_written(b: &[u8], start: usize, end: usize) -> bool {
+    let back = |mut i: usize| {
+        while i > 0 && b[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        i
+    };
+    let mut before = back(start);
+    let mut open = 0usize;
+    while before > 0 && b[before - 1] == b'(' {
+        open += 1;
+        before = back(before - 1);
+    }
+    let mut j = end;
+    loop {
+        j = skip_ws(b, j);
+        match b.get(j) {
+            Some(b'.') => {
+                j = skip_ws(b, j + 1);
+                while j < b.len() && is_ident_cont(b[j]) {
+                    j += 1;
+                }
+            }
+            Some(b'[') => match find_matching(b, j, b'[', b']') {
+                Some(close) => j = close + 1,
+                None => return true,
+            },
+            Some(b')') if open > 0 => {
+                open -= 1;
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    // What a value that is only read can stand before. Anything else, such as a word, may be a macro.
+    let read = b.get(j).is_none_or(|c| b")],;}(?:+-*/%<>&|^!=".contains(c));
+    !read || is_listed(b, start) || is_assignment_op(b, j) || b[..before].ends_with(b"++") || b[..before].ends_with(b"--")
+}
+
 /// Returns true if `body` mutates or shadows parameter `var` (including
 /// redeclaration like `Inputs var = ...` / `let var = ...`, field/index
 /// writes, parenthesized lvalues `(var).x = ...`, or nested `struct` blocks).
@@ -331,12 +392,6 @@ fn mutates_or_shadows_param(body: &str, var: &str) -> bool {
                     i += 1;
                     continue;
                 }
-                if prev >= 2
-                    && ((b[prev - 2] == b'+' && b[prev - 1] == b'+')
-                        || (b[prev - 2] == b'-' && b[prev - 1] == b'-'))
-                {
-                    return true;
-                }
                 let mut prev_start = prev;
                 while prev_start > 0 && is_ident_cont(b[prev_start - 1]) {
                     prev_start -= 1;
@@ -348,37 +403,7 @@ fn mutates_or_shadows_param(body: &str, var: &str) -> bool {
                     return true;
                 }
 
-                let mut open_parens_before = 0usize;
-                let mut p = prev;
-                while p > 0 && b[p - 1] == b'(' {
-                    open_parens_before += 1;
-                    p -= 1;
-                    while p > 0 && b[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
-                }
-                let mut j = i + needle.len();
-                loop {
-                    j = skip_ws(b, j);
-                    if j < b.len() && b[j] == b'.' {
-                        j = skip_ws(b, j + 1);
-                        while j < b.len() && is_ident_cont(b[j]) {
-                            j += 1;
-                        }
-                    } else if j < b.len() && b[j] == b'[' {
-                        let Some(close) = find_matching(b, j, b'[', b']') else {
-                            return true;
-                        };
-                        j = close + 1;
-                    } else if j < b.len() && b[j] == b')' && open_parens_before > 0 {
-                        open_parens_before -= 1;
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                j = skip_ws(b, j);
-                if is_assignment_op(b, j) {
+                if is_written(b, i, i + needle.len()) {
                     return true;
                 }
             }
@@ -454,23 +479,21 @@ fn is_entry_point_name(name: &str) -> bool {
 }
 
 /// Parse all parameters of a function or struct method.
-/// Returns `(parsed_params, has_sensitive_mut_ref, has_any_mut_ref)`.
-fn parse_all_params(params: &str) -> (Option<Vec<ParamInfo>>, bool, bool) {
+/// Returns `(parsed_params, has_sensitive_mut_ref)`.
+fn parse_all_params(params: &str) -> (Option<Vec<ParamInfo>>, bool) {
     let trimmed = params.trim();
     if trimmed.is_empty() {
-        return (Some(Vec::new()), false, false);
+        return (Some(Vec::new()), false);
     }
     let mut out = Vec::new();
     let mut parsed_ok = true;
     let mut has_sensitive_mut_ref = false;
-    let mut has_any_mut_ref = false;
 
     for raw_part in split_top_level_commas(trimmed) {
         let part = strip_top_level_default(raw_part);
         let tokens: Vec<&str> = part.split_whitespace().collect();
         let is_mut_ref = tokens.iter().any(|t| matches!(*t, "out" | "inout" | "ref"));
         if is_mut_ref {
-            has_any_mut_ref = true;
             if tokens
                 .iter()
                 .any(|t| matches!(*t, "ShadingContext" | "Inputs") || t.starts_with("Attribute"))
@@ -523,7 +546,7 @@ fn parse_all_params(params: &str) -> (Option<Vec<ParamInfo>>, bool, bool) {
             unmodified: false,
         });
     }
-    (if parsed_ok { Some(out) } else { None }, has_sensitive_mut_ref, has_any_mut_ref)
+    (if parsed_ok { Some(out) } else { None }, has_sensitive_mut_ref)
 }
 
 fn parse_params(params: &str) -> Option<(String, String, Option<String>)> {
@@ -556,6 +579,323 @@ fn has_branch_or_loop(body: &str) -> bool {
         || contains_ident(body, "switch")
 }
 
+/// Words that let a function write its argument. `PNANOVDB_INOUT` is the vendored grid reader's macro for one.
+const WRITABLE: [&str; 4] = ["out", "inout", "ref", "PNANOVDB_INOUT"];
+
+/// Statements that can stand before a parenthesis.
+const STATEMENTS: [&str; 8] = ["if", "while", "for", "switch", "return", "else", "case", "do"];
+
+/// Words before a name that are not its type.
+fn is_no_type(word: &str) -> bool {
+    STATEMENTS.contains(&word) || matches!(word, "in" | "new" | "define")
+}
+
+/// Slang's own functions a material can hand its context to. None is in `SLANG_WRITERS`.
+const SLANG_READERS: &[&str] = &[
+    "float", "float2", "float3", "float4", "float2x2", "float3x3", "float4x4", "int", "int2", "int3", "int4",
+    "uint", "uint2", "uint3", "uint4", "bool", "bool2", "bool3", "bool4", "half", "half2", "half3", "half4",
+    "abs", "acos", "all", "any", "asfloat", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "countbits",
+    "cross", "ddx", "ddy", "degrees", "determinant", "distance", "dot", "exp", "exp2", "faceforward",
+    "firstbithigh", "firstbitlow", "floor", "fmod", "frac", "fwidth", "isfinite", "isinf", "isnan", "ldexp",
+    "length", "lerp", "log", "log10", "log2", "mad", "max", "min", "normalize", "pow", "radians", "rcp",
+    "reflect", "refract", "reversebits", "round", "rsqrt", "saturate", "select", "sign", "sin", "sinh",
+    "smoothstep", "sqrt", "step", "tan", "tanh", "transpose", "trunc",
+];
+
+/// Every function of Slang 2026.21 with an overload that can write an argument, but for those that start with
+/// `__`. A function of a program with such a name may not be the one its calls reach. Listed by
+/// `scripts/slang-writing-functions.py` from the signatures of all 786 functions.
+const SLANG_WRITERS: &[&str] = &[
+    "CallShader", "DispatchMesh", "InterlockedAdd", "InterlockedAddF16Emulated", "InterlockedAddF16x2",
+    "InterlockedAnd", "InterlockedCompareExchange", "InterlockedCompareExchangeFloatBitwise",
+    "InterlockedCompareStore", "InterlockedCompareStoreFloatBitwise", "InterlockedExchange", "InterlockedMax",
+    "InterlockedMin", "InterlockedOr", "InterlockedXor", "Process2DQuadTessFactorsAvg",
+    "Process2DQuadTessFactorsMax", "Process2DQuadTessFactorsMin", "ProcessIsolineTessFactors",
+    "ProcessQuadTessFactorsAvg", "ProcessQuadTessFactorsMax", "ProcessQuadTessFactorsMin",
+    "ProcessTriTessFactorsAvg", "ProcessTriTessFactorsMax", "ProcessTriTessFactorsMin", "TraceMotionRay",
+    "TraceRay", "asuint", "coopVecOuterProductAccumulate", "coopVecReduceSumAccumulate", "frexp", "modf", "mul",
+    "sincos", "unmodified", "unused", "updateDiff", "updatePair", "updatePrimal", "workgroupUniformLoad",
+];
+
+/// Every identifier in `text` with the offset it starts at.
+fn identifiers(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() && !is_ident_cont(b[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && is_ident_cont(b[i]) {
+            i += 1;
+        }
+        (start < i).then(|| (start, &text[start..i]))
+    })
+}
+
+fn writable_words(text: &str) -> usize {
+    identifiers(text).filter(|(_, word)| WRITABLE.contains(word)).count()
+}
+
+/// The identifier `text` ends with, or nothing.
+fn last_word(text: &str) -> &str {
+    &text[text.bytes().rposition(|c| !is_ident_cont(c)).map_or(0, |i| i + 1)..]
+}
+
+/// Every pair of parentheses in `text`, outermost last.
+fn parentheses(text: &str) -> Vec<(usize, usize)> {
+    let mut open = Vec::new();
+    let mut pairs = Vec::new();
+    for (i, c) in text.bytes().enumerate() {
+        match c {
+            b'(' => open.push(i),
+            b')' => pairs.extend(open.pop().map(|start| (start, i))),
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// What is called or declared with the parentheses that open at `paren`, and the text before it: `tweak` in
+/// `tweak(` and in `tweak<T>(`, an empty name for a grouping. `None` where a `>` may be either.
+fn name_before(text: &str, paren: usize) -> Option<(&str, &str)> {
+    let mut head = text[..paren].trim_end();
+    if head.ends_with('>') {
+        let mut depth = 0;
+        let start = head.bytes().enumerate().rev().take_while(|(_, c)| !matches!(c, b';' | b'{' | b'}')).find_map(|(i, c)| {
+            depth += i32::from(c == b'>') - i32::from(c == b'<');
+            (depth == 0).then_some(i)
+        })?;
+        head = head[..start].trim_end();
+        if last_word(head).is_empty() {
+            return None;
+        }
+    }
+    let name = last_word(head);
+    Some((name, head[..head.len() - name.len()].trim_end()))
+}
+
+/// The functions and methods that some source text defines.
+#[derive(Default)]
+struct Functions {
+    defined: HashSet<String>,
+    /// Those with a definition or declaration that can write an argument or the value it is a method of.
+    writing: HashSet<String>,
+}
+
+impl Functions {
+    fn add(&mut self, text: &str) {
+        for (open, close) in parentheses(text) {
+            let Some((name, before)) = name_before(text, open) else { continue };
+            let statement = &before[before.rfind([';', '{', '}']).map_or(0, |i| i + 1)..];
+            if writable_words(&text[open..close]) != 0 || contains_ident(statement, "mutating") {
+                self.writing.insert(name.to_owned());
+            }
+            // `T name(...) {`: no expression has a word, `>` or `]` before a name and a brace after the call.
+            let after = text[close + 1..].trim_start();
+            let ty = last_word(before);
+            if !name.is_empty()
+                && !STATEMENTS.contains(&name)
+                && if ty.is_empty() { before.ends_with(['>', ']']) } else { !is_no_type(ty) }
+                && (after.starts_with('{') || after.starts_with("where"))
+            {
+                self.defined.insert(name.to_owned());
+            }
+        }
+    }
+}
+
+/// The functions of `vork` and of our own modules.
+fn library_functions() -> &'static Functions {
+    static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
+    FUNCTIONS.get_or_init(|| {
+        let abi = vork_slang::Abi::openpbr(0);
+        let mut functions = Functions::default();
+        for source in [abi.native_module(), abi.pick_native_module()]
+            .into_iter()
+            .chain(vork_slang::library_modules().map(|module| module.source.to_owned()))
+        {
+            if let Ok(text) = String::from_utf8(mask_source(&source)) {
+                functions.add(&text);
+            }
+        }
+        functions
+    })
+}
+
+/// Whether a program imports modules other than ours. Nothing is known about what their functions write.
+fn imports_other_modules(source: &str, masked: &str) -> bool {
+    identifiers(masked).filter(|(_, word)| *word == "import").any(|(at, word)| {
+        let start = at + word.len();
+        let name = masked[start..].find(';').and_then(|end| source.get(start..start + end)).unwrap_or_default().trim();
+        !(name == "vork" || vork_slang::library_modules().any(|known| name == known.name.replace('/', ".")))
+    })
+}
+
+/// The functions that a program can hand its context and inputs to without them being changed: its own and
+/// ours, where no function of that name can write an argument, be it Slang's, and Slang's in `SLANG_READERS`.
+struct Readers<'a> {
+    own: Functions,
+    structs: &'a HashMap<String, usize>,
+}
+
+impl Readers<'_> {
+    fn contains(&self, name: &str) -> bool {
+        let library = library_functions();
+        !self.own.writing.contains(name)
+            && !library.writing.contains(name)
+            && !name.starts_with("__")
+            && !SLANG_WRITERS.contains(&name)
+            && (self.own.defined.contains(name)
+                || self.structs.contains_key(name)
+                || library.defined.contains(name)
+                || SLANG_READERS.contains(&name))
+    }
+
+    /// Whether `body` gives nothing away that a function could write, except to one of these functions. A new
+    /// value can go anywhere, and so can a local number, because it holds no context.
+    fn receive_all_of(&self, body: &str) -> bool {
+        let b = body.as_bytes();
+        let takes_address = body.match_indices('&').any(|(i, _)| {
+            let before = body[..i].trim_end();
+            let word = last_word(before);
+            !matches!(b.get(i + 1), Some(b'&')) && !before.ends_with('&')
+                && if word.is_empty() { !before.ends_with([')', ']']) } else { is_no_type(word) }
+        });
+        !takes_address && parentheses(body).into_iter().all(|(open, close)| {
+            if let Some((name, before)) = name_before(body, open) {
+                let grouping = name.is_empty()
+                    && (before.is_empty() || before.ends_with(|c: char| "([{};,=+-*/%<>!?:&|^~".contains(c)));
+                // The type a method belongs to is not known here, and Slang's own types have some that write.
+                let method = before.ends_with('.');
+                let known = self.contains(name);
+                if method && !known {
+                    return false;
+                }
+                if grouping || STATEMENTS.contains(&name) || known && !method {
+                    return true;
+                }
+            }
+            split_top_level_commas(&body[open + 1..close]).into_iter()
+                .all(|arg| is_new_value(arg) || is_local_number(body, arg))
+        })
+    }
+}
+
+/// Whether an argument is certainly a new value and not something that exists and can be written: nothing at
+/// all, a literal, a negation, the result of an arithmetic operator or of a function, or a member of that.
+fn is_new_value(arg: &str) -> bool {
+    let arg = arg.trim();
+    let b = arg.as_bytes();
+    let Some(&first) = b.first() else { return true };
+    // An assignment is the variable it wrote.
+    if arg.contains('=') || arg.contains("++") || arg.contains("--") {
+        return false;
+    }
+    if first.is_ascii_digit() || matches!(first, b'.' | b'-' | b'+' | b'!' | b'~' | b'{') || matches!(arg, "true" | "false") {
+        return true;
+    }
+    let path = arg.trim_start_matches(|c: char| c == '_' || c == '.' || c.is_ascii_alphanumeric());
+    if is_ident_start(first) && path.starts_with('(') {
+        return true;
+    }
+    let mut depth = 0;
+    b.iter().enumerate().any(|(i, c)| {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            // In front, a `*` reads through a pointer.
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'?' => return depth == 0 && i > 0,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Whether every declaration of `name` in `body` makes it a number or a vector, and there is one.
+fn is_local_number(body: &str, name: &str) -> bool {
+    let mut declared = identifiers(body)
+        .filter(|(_, word)| *word == name)
+        .map(|(at, _)| last_word(body[..at].trim_end()))
+        .filter(|before| !before.is_empty() && !is_no_type(before))
+        .peekable();
+    declared.peek().is_some() && declared.all(|ty| VALUE_RETURN_TYPES.contains(&ty))
+}
+
+/// Whether the file can write a value where this parser does not look: through an included file, a macro,
+/// an extension or a mutating method, or with a name it cannot read. Such a program is compiled as written.
+fn writes_out_of_sight(masked: &str) -> bool {
+    if !masked.is_ascii() || masked.contains('\\') {
+        return true;
+    }
+    let mut empty = HashSet::new();
+    for line in masked.lines() {
+        let define = line.trim_start().strip_prefix('#').and_then(|d| d.trim_start().strip_prefix("define"));
+        let Some(define) = define.map(str::trim_start) else { continue };
+        let value = define.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let name = &define[..define.len() - value.len()];
+        let number = value.trim().trim_start_matches('-');
+        if value.trim().is_empty() {
+            empty.insert(name);
+        } else if !(value.starts_with(char::is_whitespace)
+            && number.strip_prefix('.').unwrap_or(number).starts_with(|c: char| c.is_ascii_digit())
+            && number.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+        {
+            return true;
+        }
+    }
+    masked.lines().filter(|line| !line.trim_start().starts_with('#')).flat_map(identifiers).any(|(_, word)| {
+        // A flag is there to be asked for; in code it would vanish between a value and its member.
+        empty.contains(word)
+            || matches!(
+                word,
+                "extension" | "mutating" | "implementing" | "__include" | "__import" | "spirv_asm" | "__intrinsic_asm"
+            )
+    }) || masked.lines().any(|line| {
+        line.trim_start().strip_prefix('#').is_some_and(|directive| directive.trim_start().starts_with("include"))
+    })
+}
+
+/// All functions in an order with each after those it calls, and which of them are on a cycle of the call graph.
+/// Functions that are already in such an order in the file keep it.
+fn callees_first(calls: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
+    let mut order = Vec::with_capacity(calls.len());
+    let mut seen = vec![false; calls.len()];
+    for root in 0..calls.len() {
+        let mut stack = vec![(root, 0)];
+        if std::mem::replace(&mut seen[root], true) {
+            continue;
+        }
+        while let Some((at, next)) = stack.last_mut() {
+            if let Some(&callee) = calls[*at].get(*next) {
+                *next += 1;
+                if !std::mem::replace(&mut seen[callee], true) {
+                    stack.push((callee, 0));
+                }
+            } else {
+                order.push(*at);
+                stack.pop();
+            }
+        }
+    }
+    let on_cycle = (0..calls.len())
+        .map(|start| {
+            let mut seen = vec![false; calls.len()];
+            let mut stack = calls[start].clone();
+            while let Some(at) = stack.pop() {
+                if at == start {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[at], true) {
+                    stack.extend(&calls[at]);
+                }
+            }
+            false
+        })
+        .collect();
+    (order, on_cycle)
+}
+
 /// Find every call `<callee>(args...)` inside `scope` (excluding `decl_start`).
 fn find_calls<'a>(scope: &'a str, base_offset: usize, callee: &str, decl_start: usize) -> Option<Vec<Vec<&'a str>>> {
     let b = scope.as_bytes();
@@ -580,160 +920,39 @@ fn find_calls<'a>(scope: &'a str, base_offset: usize, callee: &str, decl_start: 
     Some(out)
 }
 
-/// Collect identifiers inside `method_bodies` proven to be unmodified local copies
-/// of struct field `field` (initialized strictly as `let <id> = <field>;` or
-/// `<ty_name> <id> = <field>;` and never mutated or redeclared anywhere in the struct).
-fn collect_struct_field_aliases(
-    method_bodies: &[&str],
-    method_param_names: &HashSet<String>,
-    field: &str,
-    ty_name: &str,
-) -> HashSet<String> {
-    let mut aliases = HashSet::new();
-    aliases.insert(field.to_owned());
-
-    let mut candidates: HashSet<String> = HashSet::new();
-    for &body in method_bodies {
-        let b = body.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if let Some((kw, after_kw)) = read_ident(b, i) {
-                if kw == "let" || kw == ty_name {
-                    if let Some((id, after_id)) = read_ident(b, after_kw) {
-                        let eq = skip_ws(b, after_id);
-                        if eq < b.len() && b[eq] == b'=' && b.get(eq + 1) != Some(&b'=') {
-                            if let Some((rhs, after_rhs)) = read_ident(b, eq + 1) {
-                                let semi = skip_ws(b, after_rhs);
-                                if rhs == field && semi < b.len() && b[semi] == b';' {
-                                    if id != field && !method_param_names.contains(id) {
-                                        candidates.insert(id.to_owned());
-                                    }
-                                    i = semi + 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-                i = after_kw;
-            } else {
-                i += 1;
+/// The names under which the methods of a struct read its `field` as it is: its own, and that of a constant
+/// (`let ctx = context;`), which Slang does not let anyone write, if every method that has the name begins with it.
+fn unmodified_names(method_bodies: &[&str], method_param_names: &HashSet<String>, field: &str) -> HashSet<String> {
+    // The constants a method begins with, so that they hold in all of it.
+    let constants = |body: &'_ str| -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while let Some(("let", after)) = read_ident(body.as_bytes(), at) {
+            let Some((name, after)) = read_ident(body.as_bytes(), after) else { break };
+            let Some(end) = body[after..].find(';').map(|end| after + end) else { break };
+            if body[after..end].trim_start().strip_prefix('=').is_some_and(|value| value.trim() == field) {
+                found.push((after - name.len(), name.to_owned()));
             }
+            at = end + 1;
         }
-    }
-
-    for cand in candidates {
-        let mut ok = true;
-        for &body in method_bodies {
-            if contains_ident(body, "struct") {
-                ok = false;
-                break;
-            }
-            let b = body.as_bytes();
-            let needle = cand.as_bytes();
-            let mut i = 0;
-            while i + needle.len() <= b.len() {
-                if &b[i..i + needle.len()] == needle {
-                    let before_ok = i == 0 || !is_ident_cont(b[i - 1]);
-                    let after_ok =
-                        i + needle.len() == b.len() || !is_ident_cont(b[i + needle.len()]);
-                    if before_ok && after_ok {
-                        let mut prev = i;
-                        while prev > 0 && b[prev - 1].is_ascii_whitespace() {
-                            prev -= 1;
-                        }
-                        if prev > 0 && b[prev - 1] == b'.' {
-                            i += 1;
-                            continue;
-                        }
-                        if prev >= 2
-                            && ((b[prev - 2] == b'+' && b[prev - 1] == b'+')
-                                || (b[prev - 2] == b'-' && b[prev - 1] == b'-'))
-                        {
-                            ok = false;
-                            break;
-                        }
-                        let mut prev_start = prev;
-                        while prev_start > 0 && is_ident_cont(b[prev_start - 1]) {
-                            prev_start -= 1;
-                        }
-                        let prev_word = std::str::from_utf8(&b[prev_start..prev]).unwrap_or("");
-                        let is_valid_init = if prev_word == "let" || prev_word == ty_name {
-                            let eq = skip_ws(b, i + needle.len());
-                            if eq < b.len() && b[eq] == b'=' && b.get(eq + 1) != Some(&b'=') {
-                                if let Some((rhs, after_rhs)) = read_ident(b, eq + 1) {
-                                    let semi = skip_ws(b, after_rhs);
-                                    rhs == field && semi < b.len() && b[semi] == b';'
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if is_valid_init {
-                            i += needle.len();
-                            continue;
-                        }
-                        if !prev_word.is_empty()
-                            && !matches!(prev_word, "return" | "else" | "case" | "new" | "in")
-                        {
-                            ok = false;
-                            break;
-                        }
-                        let mut open_parens_before = 0usize;
-                        let mut p = prev;
-                        while p > 0 && b[p - 1] == b'(' {
-                            open_parens_before += 1;
-                            p -= 1;
-                            while p > 0 && b[p - 1].is_ascii_whitespace() {
-                                p -= 1;
-                            }
-                        }
-                        let mut j = i + needle.len();
-                        loop {
-                            j = skip_ws(b, j);
-                            if j < b.len() && b[j] == b'.' {
-                                j = skip_ws(b, j + 1);
-                                while j < b.len() && is_ident_cont(b[j]) {
-                                    j += 1;
-                                }
-                            } else if j < b.len() && b[j] == b'[' {
-                                let Some(close) = find_matching(b, j, b'[', b']') else {
-                                    ok = false;
-                                    break;
-                                };
-                                j = close + 1;
-                            } else if j < b.len() && b[j] == b')' && open_parens_before > 0 {
-                                open_parens_before -= 1;
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if !ok {
-                            break;
-                        }
-                        j = skip_ws(b, j);
-                        if is_assignment_op(b, j) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            if !ok {
-                break;
-            }
-        }
-        if ok {
-            aliases.insert(cand);
-        }
-    }
-    aliases
+        found
+    };
+    let holds = |body: &str, name: &str| {
+        let declared = constants(body).into_iter().find(|(_, constant)| constant == name).map(|(at, _)| at);
+        identifiers(body)
+            .filter(|&(at, word)| word == name && !body[..at].trim_end().ends_with('.'))
+            .all(|(at, _)| Some(at) == declared || declared.is_some_and(|declared| declared < at) && {
+                let before = last_word(body[..at].trim_end());
+                (before.is_empty() || STATEMENTS.contains(&before)) && !is_written(body.as_bytes(), at, at + name.len())
+            })
+    };
+    let mut names: HashSet<String> = method_bodies.iter().flat_map(|body| constants(body)).map(|(_, name)| name).collect();
+    names.retain(|name| {
+        !method_param_names.contains(name)
+            && method_bodies.iter().all(|body| !contains_ident(body, "struct") && holds(body, name))
+    });
+    names.insert(field.to_owned());
+    names
 }
 
 /// Parse a non-`Inputs` struct body into its `ShadingContext`/`Inputs` fields,
@@ -756,7 +975,6 @@ fn parse_struct_info(
     let mut method_bodies: Vec<(usize, usize)> = Vec::new();
     let mut method_param_names: HashSet<String> = HashSet::new();
     let mut has_sensitive_mut_ref = false;
-    let mut has_any_mut_ref = false;
     let mut ctx_fields: Vec<String> = Vec::new();
     let mut inputs_fields: Vec<String> = Vec::new();
 
@@ -803,9 +1021,8 @@ fn parse_struct_info(
         } else if b[i] == b'(' {
             let close_paren = find_matching(b, i, b'(', b')')?;
             let params_str = &body[i + 1..close_paren];
-            let (parsed_params, sens, any_mr) = parse_all_params(params_str);
+            let (parsed_params, sens) = parse_all_params(params_str);
             has_sensitive_mut_ref |= sens;
-            has_any_mut_ref |= any_mr;
             if let Some(params) = parsed_params {
                 for p in params {
                     method_param_names.insert(p.name);
@@ -833,7 +1050,7 @@ fn parse_struct_info(
         .map(|&(s, e)| &masked_str[s..e])
         .collect();
 
-    let ctx_field = if !has_preprocessor && !has_any_mut_ref && ctx_fields.len() == 1 {
+    let ctx_field = if !has_preprocessor && ctx_fields.len() == 1 {
         let f = &ctx_fields[0];
         if !method_param_names.contains(f)
             && method_strs.iter().all(|mb| !mutates_or_shadows_param(mb, f))
@@ -846,7 +1063,7 @@ fn parse_struct_info(
         None
     };
 
-    let inputs_field = if !has_preprocessor && !has_any_mut_ref && inputs_fields.len() == 1 {
+    let inputs_field = if !has_preprocessor && inputs_fields.len() == 1 {
         let f = &inputs_fields[0];
         if !method_param_names.contains(f)
             && method_strs.iter().all(|mb| !mutates_or_shadows_param(mb, f))
@@ -860,11 +1077,11 @@ fn parse_struct_info(
     };
 
     let ctx_aliases = match ctx_field.as_deref() {
-        Some(f) => collect_struct_field_aliases(&method_strs, &method_param_names, f, "ShadingContext"),
+        Some(f) => unmodified_names(&method_strs, &method_param_names, f),
         None => HashSet::new(),
     };
     let inputs_aliases = match inputs_field.as_deref() {
-        Some(f) => collect_struct_field_aliases(&method_strs, &method_param_names, f, "Inputs"),
+        Some(f) => unmodified_names(&method_strs, &method_param_names, f),
         None => HashSet::new(),
     };
 
@@ -875,7 +1092,6 @@ fn parse_struct_info(
             struct_end,
             method_bodies,
             has_preprocessor,
-            has_any_mut_ref,
             ctx_field,
             inputs_field,
             ctx_aliases,
@@ -914,15 +1130,14 @@ fn is_bump_first_arg(body: &[u8], pos: usize, ident_len: usize) -> bool {
     after < body.len() && (body[after] == b',' || body[after] == b')')
 }
 
-/// Verify every instantiation and use of `struct S` across `masked_str` so we know
-/// whether its `ShadingContext` and `Inputs` fields are exclusively initialized from
-/// plain identifiers in calling functions (with no aliasing copy `let h2 = h;`,
-/// sub-field mutation `h.parameters.uv_0 = ...`, or unverified construction).
+/// Find where the `ShadingContext` and `Inputs` fields of every instance of `struct S` come from: a plain
+/// identifier in the function that declares it, assigned right after the declaration (`S h = {}; h.context = ctx;`)
+/// and unchanged from there on.
 fn verify_struct_carrier(
     s: &mut StructInfo,
     masked_str: &str,
     fns: &[FnInfo],
-    fn_calls_mut_ref: &[bool],
+    gives_away: &[bool],
     struct_counts: &HashMap<String, usize>,
 ) {
     let Some(struct_name) = s.name.as_deref() else {
@@ -930,7 +1145,6 @@ fn verify_struct_carrier(
     };
     if struct_counts.get(struct_name).copied().unwrap_or(0) != 1
         || s.has_preprocessor
-        || s.has_any_mut_ref
         || (s.ctx_field.is_none() && s.inputs_field.is_none())
     {
         return;
@@ -957,7 +1171,7 @@ fn verify_struct_carrier(
                     return;
                 };
                 let caller = &fns[caller_idx];
-                if caller.has_preprocessor || fn_calls_mut_ref[caller_idx] {
+                if caller.has_preprocessor || gives_away[caller_idx] {
                     return;
                 }
                 let rel_pos = pos - caller.body_start;
@@ -1006,159 +1220,50 @@ fn verify_struct_carrier(
         return;
     }
 
-    let mut ctx_ok = s.ctx_field.is_some();
-    let mut inputs_ok = s.inputs_field.is_some();
-    let mut ctx_sources: Vec<(usize, String)> = Vec::new();
-    let mut inputs_sources: Vec<(usize, String)> = Vec::new();
-
-    // Ensure no two instantiations in the same caller reuse the same variable name.
-    let mut seen_caller_vars: HashSet<(usize, &str)> = HashSet::new();
-    for (caller_idx, var_name, _) in &instantiations {
-        if !seen_caller_vars.insert((*caller_idx, var_name.as_str())) {
-            return;
-        }
-    }
-
-    for &(caller_idx, ref var_name, decl_rel_pos) in &instantiations {
+    let mut ctx_sources = Vec::new();
+    let mut inputs_sources = Vec::new();
+    for &(caller_idx, ref var, declared) in &instantiations {
         let caller = &fns[caller_idx];
-        let caller_body = &masked_str[caller.body_start..caller.body_end];
-        if contains_ident(caller_body, "struct") {
+        let body = &masked_str[caller.body_start..caller.body_end];
+        let b = body.as_bytes();
+        // Two of one name could not be told apart.
+        if instantiations.iter().filter(|(idx, name, _)| *idx == caller_idx && name == var).count() != 1
+            || contains_ident(body, "struct")
+        {
             return;
         }
-        let cb = caller_body.as_bytes();
-        let vneedle = var_name.as_bytes();
-        let mut wrote_ctx = false;
-        let mut wrote_inputs = false;
-
-        let mut i = 0usize;
-        while i + vneedle.len() <= cb.len() {
-            if &cb[i..i + vneedle.len()] == vneedle {
-                let before_ok = i == 0 || !is_ident_cont(cb[i - 1]);
-                let after_ok =
-                    i + vneedle.len() == cb.len() || !is_ident_cont(cb[i + vneedle.len()]);
-                if before_ok && after_ok {
-                    if i == decl_rel_pos {
-                        i += vneedle.len();
-                        continue;
-                    }
-                    if prev_non_ws(cb, i) == Some(b'.') {
-                        i += 1;
-                        continue;
-                    }
-                    // Reject any shadowing or prefix inc/dec.
-                    let mut prev = i;
-                    while prev > 0 && cb[prev - 1].is_ascii_whitespace() {
-                        prev -= 1;
-                    }
-                    if prev >= 2
-                        && ((cb[prev - 2] == b'+' && cb[prev - 1] == b'+')
-                            || (cb[prev - 2] == b'-' && cb[prev - 1] == b'-'))
-                    {
-                        return;
-                    }
-                    let mut prev_start = prev;
-                    while prev_start > 0 && is_ident_cont(cb[prev_start - 1]) {
-                        prev_start -= 1;
-                    }
-                    let prev_word = std::str::from_utf8(&cb[prev_start..prev]).unwrap_or("");
-                    if !prev_word.is_empty()
-                        && !matches!(prev_word, "return" | "else" | "case" | "new" | "in")
-                    {
-                        return;
-                    }
-
-                    let after = skip_ws(cb, i + vneedle.len());
-                    if after < cb.len() && cb[after] == b'.' {
-                        let Some((field, after_field)) = read_ident(cb, after + 1) else {
-                            return;
-                        };
-                        let mut j = after_field;
-                        let mut has_nested_postfix = false;
-                        loop {
-                            j = skip_ws(cb, j);
-                            if j < cb.len() && cb[j] == b'.' {
-                                has_nested_postfix = true;
-                                j = skip_ws(cb, j + 1);
-                                while j < cb.len() && is_ident_cont(cb[j]) {
-                                    j += 1;
-                                }
-                            } else if j < cb.len() && cb[j] == b'[' {
-                                has_nested_postfix = true;
-                                let Some(close) = find_matching(cb, j, b'[', b']') else {
-                                    return;
-                                };
-                                j = close + 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        j = skip_ws(cb, j);
-                        if is_assignment_op(cb, j) {
-                            let is_ctx = s.ctx_field.as_deref() == Some(field);
-                            let is_inputs = s.inputs_field.as_deref() == Some(field);
-                            if is_ctx || is_inputs {
-                                let plain_eq = !has_nested_postfix
-                                    && cb[j] == b'='
-                                    && cb.get(j + 1) != Some(&b'=');
-                                let rhs_ok = if plain_eq {
-                                    if let Some((rhs, after_rhs)) = read_ident(cb, j + 1) {
-                                        let semi = skip_ws(cb, after_rhs);
-                                        if semi < cb.len() && cb[semi] == b';' {
-                                            Some(rhs.to_owned())
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                                match rhs_ok {
-                                    Some(rhs_id) => {
-                                        if is_ctx {
-                                            ctx_sources.push((caller_idx, rhs_id));
-                                            wrote_ctx = true;
-                                        } else {
-                                            inputs_sources.push((caller_idx, rhs_id));
-                                            wrote_inputs = true;
-                                        }
-                                    }
-                                    None => {
-                                        if is_ctx {
-                                            ctx_ok = false;
-                                        }
-                                        if is_inputs {
-                                            inputs_ok = false;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if is_bump_first_arg(cb, i, vneedle.len()) {
-                        // Passing `h` directly to `bump(h, ...)` does not escape or mutate `h`.
-                    } else {
-                        // Any other use (`let h2 = h;`, `foo(h)`, `h = ...`) could alias or mutate.
-                        return;
-                    }
-                }
+        // The fields are filled right after the declaration, so nothing can skip or repeat it.
+        let mut filled = vec![declared];
+        let mut fields = HashMap::new();
+        let mut at = body[declared..].find(';').map_or(b.len(), |end| declared + end + 1);
+        while let Some((word, after)) = read_ident(b, at) {
+            let Some(end) = body[after..].find(';').map(|end| after + end) else { break };
+            let Some((field, value)) = body[after..end].trim_start().strip_prefix('.').and_then(|rest| rest.split_once('=')) else { break };
+            if word != var {
+                break;
             }
-            i += 1;
+            let (field, value) = (field.trim(), value.trim());
+            if !is_plain_ident(field) || value.contains(['=', '{']) || fields.insert(field, value).is_some() {
+                return;
+            }
+            filled.push(after - word.len());
+            at = end + 1;
         }
-        if !wrote_ctx {
-            ctx_ok = false;
+        // From there on it is only handed to `bump`, which cannot write it.
+        if identifiers(body)
+            .filter(|&(i, name)| name == var && prev_non_ws(b, i) != Some(b'.') && !filled.contains(&i))
+            .any(|(i, name)| i < at || !is_bump_first_arg(b, i, name.len()))
+        {
+            return;
         }
-        if !wrote_inputs {
-            inputs_ok = false;
+        for (field, sources) in [(&s.ctx_field, &mut ctx_sources), (&s.inputs_field, &mut inputs_sources)] {
+            let value = field.as_deref().and_then(|field| fields.get(field)).filter(|value| is_plain_ident(value));
+            sources.extend(value.map(|value| (caller_idx, (*value).to_owned())));
         }
     }
-
-    if ctx_ok && !ctx_sources.is_empty() {
-        s.ctx_sources = Some(ctx_sources);
-    }
-    if inputs_ok && !inputs_sources.is_empty() {
-        s.inputs_sources = Some(inputs_sources);
-    }
+    // Every instance must have its field from the function it is in.
+    s.ctx_sources = Some(ctx_sources).filter(|sources| sources.len() == instantiations.len());
+    s.inputs_sources = Some(inputs_sources).filter(|sources| sources.len() == instantiations.len());
 }
 
 /// Rewrite pure multi-caller helpers in `program_{tag}` to precompute their
@@ -1176,8 +1281,12 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
     let user_src = &source[..user_end];
     let masked = mask_source(user_src);
     let masked_str = std::str::from_utf8(&masked).ok()?;
+    if writes_out_of_sight(masked_str) || imports_other_modules(user_src, masked_str) {
+        return None;
+    }
 
     let mut i = 0usize;
+    let mut parsed_writable = 0usize;
     let mut fn_counts: HashMap<String, usize> = HashMap::new();
     let mut struct_counts: HashMap<String, usize> = HashMap::new();
     let mut fns: Vec<FnInfo> = Vec::new();
@@ -1322,7 +1431,8 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
         let raw_body = &user_src[brace + 1..close_brace];
         let has_preprocessor = raw_body.contains('#');
 
-        let (mut all_params, has_sensitive_mut_ref, has_any_mut_ref) = parse_all_params(params_str);
+        parsed_writable += writable_words(params_str);
+        let (mut all_params, has_sensitive_mut_ref) = parse_all_params(params_str);
         if has_sensitive_mut_ref {
             return None;
         }
@@ -1381,7 +1491,6 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
             mutates_off,
             has_control_flow: has_branch_or_loop(body_str),
             has_preprocessor,
-            has_any_mut_ref,
             is_surface_side,
         });
         i = fn_end;
@@ -1390,29 +1499,21 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
     if !fns.iter().any(|f| f.pure_candidate) && inputs_attrs.is_empty() {
         return None;
     }
+    // A writable parameter anywhere but on the functions above (a generic function, a method) has callers
+    // that are not checked below.
+    if writable_words(masked_str) != parsed_writable {
+        return None;
+    }
 
-    // If a function body calls any user-defined function that has an `out`/`inout`/`ref`
-    // parameter (e.g. `void tweak(inout float3 p)` called on `ctx.POSITION`), we cannot
-    // assume its `ShadingContext`/`Inputs` parameters remain unmodified.
-    let mut_ref_fn_names: Vec<String> = fns
-        .iter()
-        .filter(|f| f.has_any_mut_ref)
-        .map(|f| f.name.clone())
-        .collect();
-    let fn_calls_mut_ref: Vec<bool> = fns
-        .iter()
-        .map(|f| {
-            let body = &masked_str[f.body_start..f.body_end];
-            mut_ref_fn_names.iter().any(|mn| contains_ident(body, mn))
-        })
-        .collect();
-    for (idx, f) in fns.iter_mut().enumerate() {
-        if fn_calls_mut_ref[idx] {
-            if let Some(ref mut ps) = f.params {
-                for p in ps.iter_mut() {
-                    p.unmodified = false;
-                }
-            }
+    // A function that gives its context or inputs to anything but a reader may not have them unmodified after.
+    let mut own = Functions::default();
+    own.add(masked_str);
+    let readers = Readers { own, structs: &struct_counts };
+    let gives_away: Vec<bool> =
+        fns.iter().map(|f| !readers.receive_all_of(&masked_str[f.body_start..f.body_end])).collect();
+    for (f, _) in fns.iter_mut().zip(&gives_away).filter(|(_, gives_away)| **gives_away) {
+        for p in f.params.iter_mut().flatten() {
+            p.unmodified = false;
         }
     }
 
@@ -1426,15 +1527,11 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
     // Verify carrier structs (e.g. `Bump_0 : BumpHeight`) whose `ShadingContext` and
     // `Inputs` fields are proven to be initialized solely from calling functions' identifiers.
     for s in &mut structs {
-        let struct_calls_mut_ref = s.method_bodies.iter().any(|&(ms, me)| {
-            let mb = &masked_str[ms..me];
-            mut_ref_fn_names.iter().any(|mn| contains_ident(mb, mn))
-        });
-        if struct_calls_mut_ref {
+        if !s.method_bodies.iter().all(|&(start, end)| readers.receive_all_of(&masked_str[start..end])) {
             s.ctx_aliases.clear();
             s.inputs_aliases.clear();
         } else {
-            verify_struct_carrier(s, masked_str, &fns, &fn_calls_mut_ref, &struct_counts);
+            verify_struct_carrier(s, masked_str, &fns, &gives_away, &struct_counts);
         }
     }
 
@@ -1511,15 +1608,17 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
         }
     }
 
+    // Every mention of a function other than its definition must be one of the calls found above.
+    let mut mentions: HashMap<&str, usize> = HashMap::new();
+    for (at, word) in identifiers(masked_str) {
+        if prev_non_ws(&masked, at) != Some(b'.') {
+            *mentions.entry(word).or_insert(0) += 1;
+        }
+    }
     let unaccounted_calls: Vec<bool> = fns
         .iter()
         .enumerate()
-        .map(|(idx, f)| {
-            let Some(all) = find_calls(masked_str, 0, &f.name, f.name_start) else {
-                return true;
-            };
-            all.len() != fn_calls_to[idx].len() + struct_calls_to[idx].len()
-        })
+        .map(|(idx, f)| mentions[f.name.as_str()] != 1 + fn_calls_to[idx].len() + struct_calls_to[idx].len())
         .collect();
 
     // Propagate `may_nonzero` transitively.
@@ -1744,12 +1843,36 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
         }
     }
 
+    // A shared helper returns a value computed beforehand, so what it reads must be computed before it.
+    let calls: Vec<Vec<usize>> = fns
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let body = &masked_str[f.body_start..f.body_end];
+            let through_structs = structs
+                .iter()
+                .zip(&struct_callees)
+                .filter(|(s, _)| s.name.as_deref().is_some_and(|name| contains_ident(body, name)))
+                .flat_map(|(_, callees)| callees);
+            let mut calls: Vec<usize> = callees[idx].iter().map(|(callee, _)| callee).chain(through_structs).copied().collect();
+            if fn_calls_to[idx].iter().any(|(caller, _)| *caller == idx) {
+                calls.push(idx);
+            }
+            calls.sort_unstable();
+            calls.dedup();
+            calls
+        })
+        .collect();
+    let (order, on_cycle) = callees_first(&calls);
+
     // Select candidates that are pure, single-definition, unconditionally reached
     // from `surface`, proven to receive unmodified entry `(ctx, inputs)` at every
-    // call site, and called >= 2 times.
+    // call site, not on a cycle, and called >= 2 times, in the order to compute them.
     let mut selected: Vec<usize> = Vec::new();
-    for (idx, cand) in fns.iter().enumerate() {
+    for idx in order {
+        let cand = &fns[idx];
         if !cand.pure_candidate
+            || on_cycle[idx]
             || fn_counts.get(&cand.name).copied().unwrap_or(0) != 1
             || !uncond_reachable.contains(&idx)
             || !entry_ctx[idx].first().copied().unwrap_or(false)
@@ -1904,8 +2027,7 @@ pub(crate) fn memoize_surface_helpers(source: &str, tag: &str) -> Option<String>
     insert_offsets.dedup();
 
     // Build `_vork_precompute_memo(ctx, inputs)`: first precompute repeated attributes,
-    // then precompute selected helper functions in source (bottom-up topological) order.
-    selected.sort_unstable();
+    // then the selected helper functions, each after those it reads.
     let mut precompute = String::from("\nvoid _vork_precompute_memo(ShadingContext ctx,Inputs inputs) {");
     for (field, _) in &selected_attrs {
         let _ = write!(
@@ -2427,5 +2549,266 @@ public void vork_surface_vbmp(float4 a[4], uint base, out float4 r[4]) {
         assert!(rewritten.contains("static AttributeSample<float2> _vork_mattr_uv_0;"));
         assert!(rewritten.contains("let uv = _vork_mattr_uv_0;"));
         assert!(rewritten.contains("static float3 _vork_mval_node_h;"));
+    }
+
+    /// A material whose `surface` calls every helper often enough to be selected.
+    fn material(helpers: &str, body: &str) -> String {
+        format!(
+            "import vork;\nstruct Inputs {{ float scale; }};\n{helpers}\n\
+             Closure surface(ShadingContext ctx, Inputs inputs) {{\n{body}\n}}\n\
+             #line 1 \"<vork program wrapper>\"\n\
+             public void vork_surface_t(float4 a[4], uint base, out float4 r[4]) {{\n    \
+             ShadingContext ctx = {{}}; Inputs inputs = {{}};\n    Closure c = surface(ctx, inputs);\n}}\n"
+        )
+    }
+
+    /// The names `_vork_precompute_memo` computes, in the order it computes them.
+    fn computed(rewritten: &str) -> Vec<&str> {
+        let start = rewritten.find("void _vork_precompute_memo(").unwrap();
+        let line = rewritten[start..].lines().next().unwrap();
+        line.split("_vork_mval_").skip(1).map(|t| t.split('=').next().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_helper_is_computed_after_every_helper_it_reads() {
+        // `a` reads `b` directly; `d` reads `b` through a helper that is not repeated.
+        let src = material(
+            "float a(ShadingContext ctx, Inputs inputs) { return b(ctx, inputs) * 2.; }\n\
+             float d(ShadingContext ctx, Inputs inputs) { return once(ctx, inputs) + 1.; }\n\
+             float once(ShadingContext ctx, Inputs inputs) { return b(ctx, inputs) * 3.; }\n\
+             float b(ShadingContext ctx, Inputs inputs) { return sin(ctx.POSITION.x * inputs.scale); }",
+            "return unlit(float3(a(ctx, inputs) + a(ctx, inputs), d(ctx, inputs) + d(ctx, inputs), b(ctx, inputs)));",
+        );
+        let rewritten = memoize_surface_helpers(&src, "t").unwrap();
+        assert_eq!(computed(&rewritten), ["b", "a", "d"]);
+
+        // Through the method of a height a bump evaluates.
+        let src = material(
+            "float3 n(ShadingContext ctx, Inputs inputs, float2 off) {\n\
+             Height h = {}; h.context = ctx; h.parameters = inputs; h.origin = off;\n\
+             return bump(h, ctx.NORMAL, ctx.position_dx, ctx.position_dy); }\n\
+             struct Height : BumpHeight { ShadingContext context; Inputs parameters; float2 origin;\n\
+             float evaluate(float2 delta) { return height(context, parameters, origin + delta); } };\n\
+             float height(ShadingContext ctx, Inputs inputs, float2 off) { return sin(ctx.POSITION.x + off.x); }",
+            "Closure c = {}; c.geometry_normal = n(ctx, inputs, float2(0.)); c.coat_normal = n(ctx, inputs, float2(0.));\n\
+             c.base_color = float3(height(ctx, inputs, float2(0.))); return c;",
+        );
+        let rewritten = memoize_surface_helpers(&src, "t").unwrap();
+        assert_eq!(computed(&rewritten), ["height", "n"]);
+    }
+
+    #[test]
+    fn a_bump_whose_context_was_written_shares_nothing() {
+        let source = |write: &str| material(
+            &format!("float height(ShadingContext ctx, Inputs inputs, float2 off) {{ return sin(ctx.POSITION.x + off.x); }}\n\
+             struct Height : BumpHeight {{ ShadingContext context; Inputs parameters; float2 origin;\n\
+             float evaluate(float2 delta) {{ return height(context, parameters, origin + delta); }} }};\n\
+             float3 n(ShadingContext ctx, Inputs inputs, float2 off) {{\n\
+             Height h = {{}}; h.context = ctx; h.parameters = inputs; h.origin = off; {write}\n\
+             return bump(h, ctx.NORMAL, ctx.position_dx, ctx.position_dy); }}"),
+            "Closure c = {}; c.geometry_normal = n(ctx, inputs, float2(0.)); c.base_color = float3(height(ctx, inputs, float2(0.))); return c;",
+        );
+        assert!(memoize_surface_helpers(&source(""), "t").is_some());
+        for write in ["if (ctx.front_facing) h.context = ctx;", "h.context = ctx;", "{ h.origin = off; }", "Height g = h;", "h.context.time = 1.;", "(h.context.time) = 1.;", "++(h.context.time);", "(h.context).time += 1.;", "++h.context.time;"] {
+            assert!(memoize_surface_helpers(&source(write), "t").is_none(), "{write}");
+        }
+    }
+
+    #[test]
+    fn a_bump_that_may_not_have_its_inputs_shares_nothing() {
+        let source = |fill: &str| material(
+            &format!("float height(ShadingContext ctx, Inputs inputs, float2 off) {{ return sin(ctx.POSITION.x + off.x) * inputs.scale; }}\n\
+             struct Height : BumpHeight {{ ShadingContext context; Inputs parameters; float2 origin;\n\
+             float evaluate(float2 delta) {{ return height(context, parameters, origin + delta); }} }};\n\
+             float3 n(ShadingContext ctx, Inputs inputs, float2 off) {{\n\
+             Height h = {{}}; {fill} return bump(h, ctx.NORMAL, ctx.position_dx, ctx.position_dy); }}"),
+            "Closure c = {}; c.geometry_normal = n(ctx, inputs, float2(0.)); c.base_color = float3(height(ctx, inputs, float2(0.))); return c;",
+        );
+        let shares = |fill: &str| memoize_surface_helpers(&source(fill), "t").is_some();
+        assert!(shares("h.context=ctx; h . parameters = inputs; h.origin = off + float2(0., 0.);"));
+        for fill in [
+            "h.context = ctx;",
+            "h.context = ctx; if (ctx.front_facing) h.parameters = inputs;",
+            "h.context = ctx; if (ctx.front_facing) { h.parameters = inputs; }",
+            "h.context = ctx; while (false) h.parameters = inputs;",
+            "h.context = ctx; h.parameters = inputs; h.parameters = {};",
+            "h.context = ctx; h.parameters.scale = inputs.scale;",
+            "Inputs other = {}; h.context = ctx; h.parameters = other;",
+        ] {
+            assert!(!shares(fill), "{fill}");
+        }
+    }
+
+    #[test]
+    fn a_bump_shares_only_what_it_reads_unmodified() {
+        let source = |body: &str| material(
+            &format!("float height(ShadingContext ctx, Inputs inputs, float2 off) {{ return sin(ctx.POSITION.x + off.x) * inputs.scale; }}\n\
+             struct Height : BumpHeight {{ ShadingContext context; Inputs parameters; float2 origin;\n\
+             float evaluate(float2 delta) {{ {body} }} }};\n\
+             float3 n(ShadingContext ctx, Inputs inputs, float2 off) {{\n\
+             Height h = {{}}; h.context = ctx; h.parameters = inputs; h.origin = off;\n\
+             return bump(h, ctx.NORMAL, ctx.position_dx, ctx.position_dy); }}"),
+            "Closure c = {}; c.geometry_normal = n(ctx, inputs, float2(0.)); c.base_color = float3(height(ctx, inputs, float2(0.))); return c;",
+        );
+        let shares = |body: &str| memoize_surface_helpers(&source(body), "t").is_some_and(|text| text.contains("_vork_mval_height"));
+        assert!(shares("return height(context, parameters, origin + delta);"));
+        assert!(shares("let c = context; let p = parameters; let o = origin + delta; return height(c, p, o);"));
+        for body in [
+            "Inputs p = parameters; float a = height(context, p, origin + delta); ++(p.scale); return height(context, p, origin + delta) - a;",
+            "Inputs p = parameters; p.scale = 2.; return height(context, p, origin + delta);",
+            "var p = parameters; (p.scale) += 2.; return height(context, p, origin + delta);",
+            "let p = parameters; { Inputs p = {}; return height(context, p, origin + delta); }",
+            "let p = parameters; { Inputs a, p; return height(context, p, origin + delta); }",
+            "float a; { let p = parameters; a = height(context, p, origin + delta); } return a - height(context, p, origin + delta);",
+            "{ Inputs a, parameters; return height(context, parameters, origin + delta); }",
+        ] {
+            assert!(!shares(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_helper_mentioned_other_than_in_a_call_is_left_alone() {
+        let source = |other: &str| material(
+            &format!("float h(ShadingContext ctx, Inputs inputs) {{ return sin(ctx.POSITION.x); }}\n\
+             float changed(ShadingContext ctx, Inputs inputs) {{ ctx.POSITION.x = 1.; return {other}; }}"),
+            "return unlit(float3(h(ctx, inputs), h(ctx, inputs), changed(ctx, inputs)));",
+        );
+        assert!(memoize_surface_helpers(&source("ctx.POSITION.x"), "t").is_some());
+        for other in ["h(ctx, inputs)", "\n#if 1\nh\n#else\nsin\n#endif\n(ctx, inputs)", "(h)(ctx, inputs)", "call(h, ctx, inputs)"] {
+            assert!(memoize_surface_helpers(&source(other), "t").is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn helpers_already_in_order_keep_it() {
+        let src = material(
+            "float x(ShadingContext ctx, Inputs inputs) { return sin(ctx.POSITION.x); }\n\
+             float y(ShadingContext ctx, Inputs inputs) { return sin(ctx.POSITION.y); }\n\
+             float z(ShadingContext ctx, Inputs inputs) { return y(ctx, inputs) + x(ctx, inputs); }",
+            "return unlit(float3(x(ctx, inputs), y(ctx, inputs), z(ctx, inputs) + z(ctx, inputs)));",
+        );
+        assert_eq!(computed(&memoize_surface_helpers(&src, "t").unwrap()), ["x", "y", "z"]);
+    }
+
+    #[test]
+    fn a_helper_that_reaches_itself_is_left_alone() {
+        let src = material(
+            "float a(ShadingContext ctx, Inputs inputs) { return b(ctx, inputs) * 2.; }\n\
+             float b(ShadingContext ctx, Inputs inputs) { return a(ctx, inputs) * .5; }\n\
+             float own(ShadingContext ctx, Inputs inputs) { return own(ctx, inputs) * .5; }\n\
+             float c(ShadingContext ctx, Inputs inputs) { return sin(ctx.POSITION.x); }",
+            "return unlit(float3(a(ctx, inputs) + a(ctx, inputs), b(ctx, inputs) + own(ctx, inputs), c(ctx, inputs) + c(ctx, inputs)));",
+        );
+        assert_eq!(computed(&memoize_surface_helpers(&src, "t").unwrap()), ["c"]);
+    }
+
+    /// Whether `h`, read before and after `statement`, is computed once.
+    fn shared(extra: &str, statement: &str) -> bool {
+        let helper = format!("{extra}\nfloat h(ShadingContext ctx, Inputs inputs) {{ return sin(ctx.POSITION.x); }}");
+        let body = format!("float before = h(ctx, inputs); {statement} return unlit(float3(before, h(ctx, inputs), 0.));");
+        memoize_surface_helpers(&material(&helper, &body), "t").is_some()
+    }
+
+    #[test]
+    fn nothing_is_shared_when_a_call_may_write_the_context() {
+        assert!(shared("", ""));
+        let pair = "struct Pair<A, B> { A a; B b; };\nvoid second(Pair<float, float> a, inout float3 p) { p.x += a.a; }";
+        for (what, extra, statement) in [
+            ("a function", "void tweak(inout float3 p) { p.x += 1.; }", "tweak(ctx.POSITION);"),
+            ("parentheses", "void tweak(inout float3 p) { p.x += 1.; }", "tweak((ctx.POSITION));"),
+            ("a member of parentheses", "void tweak(inout float3 p) { p.x += 1.; }", "tweak((ctx).POSITION);"),
+            ("a choice in parentheses", "void tweak(inout float3 p) { p.x += 1.; }", "tweak((before > 0. ? ctx : ctx).POSITION);"),
+            ("an element of parentheses", "void tweak(inout float2 p) { p.x += 1.; }", "tweak((ctx.duv_dx)[0]);"),
+            ("a cast", "void tweak(inout float3 p) { p.x += 1.; }", "tweak((float3)ctx.POSITION);"),
+            ("a pointer", "void tweak(inout float3 p) { p.x += 1.; }", "tweak(*ctx.POSITION);"),
+            ("a name that is a word elsewhere", "void define(inout float3 p) { p.x += 1.; }", "define(ctx.POSITION);"),
+            ("a name with other letters", "void \u{e9}(inout float3 p) { p.x += 1.; }", "\u{e9}(ctx.POSITION);"),
+            ("a name over two lines", "void tweak(inout float3 p) { p.x += 1.; }", "twe\\\nak(ctx.POSITION);"),
+            ("an element", "void tweak(inout float2 p) { p.x += 1.; }", "tweak(ctx.duv_dx[0]);"),
+            ("a generic function", "void tweak<T>(inout T value) {}\nstruct Close {};", "tweak(ctx);"),
+            ("explicit type arguments", "void tweak<T>(inout T value) {}\nstruct Close {};", "tweak<float3>(ctx.POSITION);"),
+            ("a generic parameter type", pair, "Pair<float, float> a = {}; second(a, ctx.POSITION);"),
+            ("a generic argument", pair, "second(Pair<float, float>(1., 2.), ctx.POSITION);"),
+            ("a default value", "void third(float a, bool b = 1 < 2, inout float3 p = {}) { p.x += a; }", "third(1., true, ctx.POSITION);"),
+            ("a function with a generic result", "Optional<float> tweak(inout ShadingContext c) { c.POSITION.x += 1.; return none; }\nstruct Close {};", "tweak(ctx);"),
+            ("a method", "struct Mover { void tweak(inout float3 p) { p.x += 1.; } };", "Mover m = {}; m.tweak(ctx.POSITION);"),
+            ("a constructor", "struct Maker { __init(inout float3 p) { p.x += 1.; } };", "Maker m = Maker(ctx.POSITION);"),
+            ("an overload", "float tweak(float p) { return p; }\nvoid tweak(inout float3 p) { p.x += 1.; }", "tweak(ctx.POSITION);"),
+            ("Slang's function of the same name", "struct Wave { float sincos(float x) { return x; } };", "float s; sincos(1., s, ctx.POSITION.x);"),
+            ("Slang's function of the same name as a function", "float modf(float x) { return x; }", "modf(1., ctx.POSITION.x);"),
+            ("a method that may be Slang's", "struct Wave { float at(float3 p) { return p.x; } };", "Wave w = {}; w.at(ctx.POSITION);"),
+            ("another variable of its name", "", "{ ShadingContext a, ctx; before += h(ctx, inputs); }"),
+            ("another variable of its name in a loop", "", "for (ShadingContext a, ctx; before < 1.;) before += h(ctx, inputs);"),
+            ("an increment", "", "++ctx.POSITION.x;"),
+            ("an increment of parentheses", "", "++(ctx.POSITION.x);"),
+            ("a decrement of nested parentheses", "", "--((ctx.POSITION).x);"),
+            ("an increment after parentheses", "", "(ctx.POSITION.x)++;"),
+            ("an assignment to parentheses", "", "((ctx).POSITION).x = 1.;"),
+            ("a function named as one of Slang's", "float sin(inout float3 p) { p.x += 1.; return p.x; }", "sin(ctx.POSITION);"),
+            ("an extension", "extension ShadingContext { [mutating] void tweak() { this.POSITION.x += 1.; } }\nstruct Close {};", "ctx.tweak();"),
+            ("a method nobody knows", "", "ctx.tweak();"),
+            ("a macro", "#define TWEAK(c) c.POSITION.x += 1.", "TWEAK(ctx);"),
+            ("a macro that renames", "#define change swap_in\nvoid swap_in(inout float3 p) { p.x += 1.; }", "change(ctx.POSITION);"),
+            ("a macro that selects a member", "#define CHANNEL .x", "ctx.POSITION CHANNEL = 1.;"),
+            ("a macro that is nothing", "#define NOTHING", "ctx.POSITION NOTHING .x = 1.;"),
+            ("a macro that assigns", "#define SET = 1.", "ctx.POSITION.x SET;"),
+            ("a word that may be a macro of the compiler", "", "ctx.POSITION SOMETHING;"),
+            ("an included file", "#include \"mine.slang\"", "tweak(ctx);"),
+            ("a library function", "import std.normal_filter;", "face_tangent(ctx.front_facing, ctx.TANGENT, ctx.tangent_sign);"),
+            ("a Slang function", "", "float s; sincos(1., s, ctx.POSITION.x);"),
+            ("a function nobody knows", "", "tweak(ctx.POSITION);"),
+            ("its address", "", "let p = &ctx.POSITION; *p = float3(0.);"),
+            ("its address in a call", "", "float before2 = max(1., 2.); __atomic_add(&ctx.POSITION.x, 1.);"),
+        ] {
+            assert!(!shared(extra, statement), "written through {what}");
+        }
+    }
+
+    /// What such a module holds is not looked at: its functions can write, and can have the names of ours.
+    #[test]
+    fn nothing_is_shared_with_a_module_of_the_user() {
+        for import in ["import mine;", "import \"mine.slang\";", "import lib.mine;", "__exported import mine;", "import std.mine;", "import mine"] {
+            assert!(!shared(import, "tweak(ctx.POSITION);"), "{import}");
+            assert!(!shared(import, ""), "{import}");
+        }
+        assert!(shared("import std.normal_filter;\nimport blender.vector;", ""));
+    }
+
+    #[test]
+    fn a_reader_receives_the_context() {
+        assert!(shared("float f(float3 p) { return p.x; }", "before += f(ctx.POSITION) + f((ctx.POSITION));"));
+        assert!(shared("float f<T>(T p) { return 1.; }\nstruct Close {};", "before += f<float3>(ctx.POSITION);"));
+        assert!(shared("struct Noise { float at(float3 p) { return p.x; } };", "Noise n = {}; before += n.at(ctx.POSITION * 1.);"));
+        assert!(shared("", "before += float(ctx.front_facing && ctx.POSITION.x > ctx.POSITION.y) + float(ctx.object_id & 3u);"));
+        assert!(shared("void tweak(inout float3 p) { p.x += 1.; }", "float3 p = ctx.POSITION; tweak(p); before += p.x;"));
+        assert!(shared("void tweak(inout float3 p) { p.x += 1.; }", "tweak(ctx.POSITION + 1.);"), "a new value");
+        // Not a number, so it may hold the context; the copy itself is what is written.
+        assert!(!shared("", "ShadingContext moved = ctx; tweak(moved);"));
+    }
+
+    /// The list can only be right if no name on it is also a function that writes.
+    #[test]
+    fn no_reader_has_the_name_of_a_function_that_writes() {
+        let library = library_functions();
+        for name in ["sample", "read_attribute", "unlit", "bump", "blend"] {
+            assert!(library.defined.contains(name) && !library.writing.contains(name), "{name}");
+        }
+        for name in ["face_tangent", "write_aov"] {
+            assert!(library.writing.contains(name), "{name}");
+        }
+        assert!(!library.writing.contains(""), "an operator of ours writes its operand");
+        assert!(SLANG_READERS.iter().all(|name| !SLANG_WRITERS.contains(name)));
+        assert_eq!(vork_slang::VERSION, "2026.21", "run scripts/slang-writing-functions.py for the new Slang");
+    }
+
+    #[test]
+    fn writing_a_local_does_not_stop_sharing() {
+        let src = material(
+            "import std.normal_filter;\n#define STEPS 4u\n#define STD_ATTRIBUTE_color\n\
+             float h(ShadingContext ctx, Inputs inputs) { float s; float c; sincos(ctx.POSITION.x * 2., s, c); return s; }",
+            "float3 t = ctx.TANGENT; float w = 1.; face_tangent(!ctx.front_facing, t, w);\n\
+             return unlit(float3(h(ctx, inputs), h(ctx, inputs), w));",
+        );
+        assert_eq!(computed(&memoize_surface_helpers(&src, "t").unwrap()), ["h"]);
     }
 }

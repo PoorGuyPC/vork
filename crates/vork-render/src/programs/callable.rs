@@ -531,7 +531,7 @@ struct Programs : IProgram {{
         q.hit=uint4(instance,primitive,object,asuint(vork_path_wavelength));
         q.point=float4(location.xy,pixel);
         q.local_z=location.z;
-        q.ray=float4(direction,material_texture_scale);
+        q.ray=float4(direction,program_texture_scale(material_record(object),MATERIAL_AT_POINT));
         if(emission) {{
             let slot=material_words[material_records[material_record(object)].tag.w-1u];
             if(slot==0xffffffffu) {{

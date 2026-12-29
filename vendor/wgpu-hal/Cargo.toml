@@ -116,6 +116,7 @@ metal = [
     "dep:bytemuck",
     "dep:hashbrown",
     "dep:libc",
+    "dep:memmap2",
     "dep:objc2",
     "dep:objc2-core-foundation",
     "dep:objc2-foundation",
@@ -329,6 +330,10 @@ features = [
     "extern_crate_alloc",
     "min_const_generics",
 ]
+optional = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies.memmap2]
+version = "0.9"
 optional = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2]

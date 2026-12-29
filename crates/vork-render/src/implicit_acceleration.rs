@@ -80,11 +80,12 @@ impl Acceleration {
 @group(0) @binding(0) var<storage,read> blocks:array<u32>;
 @group(0) @binding(1) var<storage,read_write> errors:array<atomic<u32>>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
-    if(id.x+1u<arrayLength(&blocks) && (blocks[id.x+1u]&4u)!=0u) {{
+    let block=id.x+id.y*{row}u+1u;
+    if(block<arrayLength(&blocks) && (blocks[block]&4u)!=0u) {{
         atomicMax(&errors[0],{invalid}u);atomicMin(&errors[1],{object}u);
     }}
 }}
-"#,invalid=vork_slang::registry::IMPLICIT_INVALID);
+"#,invalid=vork_slang::registry::IMPLICIT_INVALID,row=crate::constants::DISPATCH_ROW*64);
         let module=crate::timing::shader_module(&r.device,wgpu::ShaderModuleDescriptor {label:Some("implicit validation publication"),source:wgpu::ShaderSource::Wgsl(source.into())});
         // The diagnostic records the installed object index embedded above.
         crate::setup_audit::scene_dependent(&r.device, &module);
@@ -103,7 +104,8 @@ impl Acceleration {
         ]});
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("implicit validation publication"),timestamp_writes:None});
         pass.set_pipeline(&self.diagnostics_pipeline);pass.set_bind_group(0,&bind,&[]);
-        pass.dispatch_workgroups(self.blocks.into_iter().product::<u32>().div_ceil(64),1,1);
+        let [groups,rows]=crate::constants::group_rows(self.blocks.into_iter().product(),64);
+        pass.dispatch_workgroups(groups,rows,1);
     }
     // Called under the installed submission lock. The shared change tracker,
     // rather than sample-value reuse or a frame slot, owns publication history.

@@ -273,7 +273,7 @@ fn record_vdb_manifest(executable: &Path, ready_key: Option<&str>) -> Result<()>
         .and_then(|n| n.to_str())
         .context("invalid OpenVDB setup lock name")?
         .to_string();
-    let mut files = vec![state_name, lock_name];
+    let mut files = vec![state_name];
     let mut dirs = Vec::new();
     if let Some(key) = ready_key {
         let helper = vdb_helper_path(executable, key);
@@ -296,7 +296,7 @@ fn record_vdb_manifest(executable: &Path, ready_key: Option<&str>) -> Result<()>
             }
         }
     }
-    record_component_manifest(directory, &files, &dirs)
+    record_component_manifest(directory, &lock_name, &files, &dirs)
 }
 
 fn record_state(executable: &Path, state: &VdbSetupState) -> Result<()> {

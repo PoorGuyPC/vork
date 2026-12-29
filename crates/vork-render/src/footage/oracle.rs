@@ -240,7 +240,7 @@ fn compare_generated(mode: &str) -> Result<()> {
                 assert_eq!(video.index.anchor(12)?, None);
                 // Exercise the portable guard even if handed the unsafe container hint.
                 let (_child, _, start) =
-                    video.start_pixels(Some((12, video.index.pts(12)?.unwrap())), None, false)?;
+                    video.start_pixels(Some((12, video.index.pts(12)?.unwrap())), None, false, video.force_hd_default(12)?)?;
                 ensure!(
                     start == 0,
                     "accepted delayed recovery as the twelfth picture"

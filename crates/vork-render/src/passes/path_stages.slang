@@ -465,12 +465,19 @@ enum CameraPlane : uint { PATH_CAMERA_COLUMNS }
 uint survival_word(uint slot) {
     return path_settings.queue_layout.z-path_settings.propagation.y+slot;
 }
+// Whether paths can end before the next hit is shaded. Every path records its
+// survival, whichever point it can end at.
 bool early_surface_gate() {
     return !has_media() && !has_catcher_film() && !arrival_sensor();
 }
 float2 contribution_limits(uint slot) {
-    // Clamp physical throughput, then compensate the surviving sample.
     return scene_clamp_limits() * asfloat(path_pixels[survival_word(slot)]);
+}
+// A survivor carries 1/keep times its light. Raise its limit by the same factor:
+// the limit then removes the same light whether or not paths end at random.
+void record_survival(uint slot, float keep) {
+    let word = survival_word(slot);
+    path_pixels[word] = asuint(asfloat(path_pixels[word]) / keep);
 }
 uint optional_word(uint slot, uint plane) {
     return path_settings.queue_layout.z - (plane+2u)*path_settings.propagation.y + slot;
@@ -1667,11 +1674,19 @@ static const uint medium_scatter_bit=1u<<30u;
 static const uint medium_direct_bit=1u<<29u;
 static const uint medium_rgb_bit=1u<<28u;
 static const uint medium_slot_mask=~(medium_rgb_bit|medium_segment_bit|medium_scatter_bit|medium_direct_bit);
-void queue_medium(uint word,uint column,uint slot) {
+uint queue_medium(uint word,uint column,uint slot) {
     uint base=0u;
     let n=WaveActiveCountBits(true);
     if(WaveIsFirstLane()) reserve_queue(word,n,base);
-    path_pixels[medium_word_at(column,WaveReadLaneFirst(base)+queue_lane_offset())]=slot;
+    let position=WaveReadLaneFirst(base)+queue_lane_offset();
+    path_pixels[medium_word_at(column,position)]=slot;
+    return position;
+}
+// Paths can end at the vertex behind a segment before that segment's light
+// resolves. Keep the survival its light was gathered with beside the entry.
+void queue_medium_resolve(uint entry) {
+    let position=queue_medium(PATH_QUEUE_MEDIUM_RESOLVE,MediumColumn.ResolveSlots,entry);
+    path_pixels[medium_word_at(MediumColumn.ResolveSurvival,position)]=path_pixels[survival_word(entry&medium_slot_mask)];
 }
 bool has_world_medium() {
     return (frame.medium.w&1u)!=0u && material_words[frame.medium.x+2u]!=~0u;
@@ -1727,8 +1742,8 @@ uint closest_slot(uint3 dispatch_id) {
 // A negative result requests the material evaluator with a point footprint.
 float fixed_triangle_coverage(PathGeometry g,RayIntersection hit,uint r) {
     let record=material_records[r];
-    if(material_blocks_connection(r) || (record.tag.x!=0u && record.extra.y>0. && !material_has_coverage_program(record))) return 1.;
-    if(record.extra.y<=0. || (record.tag.x==0u && !material_alpha_attribute(r))) return ray_candidate_opacity<PathGeometry>(g,g.words,hit,r);
+    if(material_blocks_connection(r) || (record.tag.x!=0u && material_coverage(record).partial() && !material_has_coverage_program(record))) return 1.;
+    if(!material_coverage(record).partial() || (record.tag.x==0u && !material_alpha_attribute(r))) return ray_candidate_opacity<PathGeometry>(g,g.words,hit,r);
     return -1.;
 }
 #ifdef VORK_FILTERED_TRIANGLE_CLOSEST
@@ -2516,8 +2531,7 @@ bool survive_opaque_hit(uint slot, uint object, uint flags) {
     }
     store_vector(PathColumn.ThroughputR, slot, throughput / keep);
     if (deferred_spectrum()) scale_prefix(slot, 1. / keep);
-    let word = survival_word(slot);
-    path_pixels[word] = asuint(asfloat(path_pixels[word]) / keep);
+    record_survival(slot, keep);
     return true;
 }
 bool terminate_opaque_photon(uint slot,uint flags) {
@@ -3695,7 +3709,7 @@ bool collect_blockers<P:IProgram,let N:int,let defer_procedural:bool=false,let o
         // Authored null-connection hits (e.g. Blend glass) are shaded in
         // apply_blocker, where surface_at already returns the exact root
         // opacity; skip a duplicate evaluation inside collect_blockers.
-        if((mat.tag.z&REG_FLAG_NULL_CONNECTION)!=0u && mat.tag.x!=0u && mat.extra.y>0.
+        if((mat.tag.z&REG_FLAG_NULL_CONNECTION)!=0u && mat.tag.x!=0u && material_coverage(mat).partial()
             && material_has_coverage_program(mat)) {
             blocker.opacity=-1.;
             retain_blocker<N>(blocker,batch,count,more);
@@ -5837,7 +5851,7 @@ void measure_surface_optics(uint3 dispatch_id) {
     uint slot=path_pixels[column_address(slots,dispatch_id.x)];
     bool exit_surface=path_settings.propagation.z==PATH_MARKER_WALK_EXIT_OPTICS;
     if(!exit_surface) {
-        path_pixels[camera_word(slot,CameraPlane.EmissionBounce)]=0u;
+        path_pixels[camera_word(slot,CameraPlane.EmissionLimit)]=0u;
         if(tracks_optics() && path_pixels[column_address(PathColumn.Interface,slot)]!=0u) return;
     }
     let hit=load_hit(slot);
@@ -6088,10 +6102,7 @@ bool survive_surface_scatter(uint slot,uint bounce,float3 normal,float3 directio
     let keep=clamp(sqrt(max(0.,energy)),REG_PATH_ROULETTE_MIN,1.);
     if(early) sampler.vertex=bounce;
     if(path_roulette(sampler)>keep) return false;
-    if(early) {
-        let word=survival_word(slot);
-        path_pixels[word]=asuint(asfloat(path_pixels[word])/keep);
-    }
+    record_survival(slot,keep);
     weight/=keep;
     if(deferred_spectrum()) scale_prefix(slot,1./keep);
     return true;
@@ -7276,7 +7287,7 @@ void prepare_authored_surface<P:IProgram>(uint3 dispatch_id) {
 #endif
     data.bank[0]=asfloat(uint4(h.k.triangle_id,h.v.object,asuint(vork_path_wavelength)));
     data.bank[1]=float4(h.k.bary_pixel.xy,pixel_size);
-    data.bank[2]=float4(-h.k.incoming,material_texture_scale);
+    data.bank[2]=float4(-h.k.incoming,program_texture_scale(material_record(hit.object),h.k.opacity_use));
     [ForceUnroll] for(uint i=0;i<3;i++) data.bank[3+i]=float4(h.k.normal_matrix[i],h.v.rest[i]);
     data.bank[6]=float4(geometric,0.);
     data.bank[7]=float4(h.k.material_filter,0.);
@@ -7387,12 +7398,7 @@ void photon_surface_pass(uint slot, DielectricHit hit, HitSurface h, float3 worl
         let trans = transport_delta_transmittance(c, view, null_prepared);
         let next = throughput * trans;
         bool live = live_null_throughput(next) || (deferred_spectrum() && any(prefix_weight(slot) > float3(0.)));
-        if (live) {
-            let at_c = column_address(PathColumn.TransparentCount, slot);
-            uint budget = connection_crossings(slot);
-            live = take_crossing(budget, !c.geometry_thin_walled, hit.object);
-            if (live) path_pixels[at_c] += c.geometry_thin_walled ? 1u : (1u << 16u);
-        }
+        live = live && take_path_crossing(slot, !c.geometry_thin_walled, hit.object);
         if (live) {
             if (deferred_spectrum()) {
                 BsdfSample null_sample = {};
@@ -7792,7 +7798,9 @@ void shade_surface_work<P:IProgram>(uint slot,inout CameraEndpoint endpoint) {
         if (arrival_sensor()) {
             store_camera_vector(slot,CameraPlane.Emission,contribution);
             store_camera_value(slot,CameraPlane.EmissionLength,camera_value(slot,CameraPlane.OpticalLength));
-            path_pixels[camera_word(slot,CameraPlane.EmissionBounce)]=1u+bounce;
+            // Zero marks no emission, so an absent limit is negative.
+            let emission_limit=emitter_hit_limit(bounce,contribution_limits(slot));
+            store_camera_value(slot,CameraPlane.EmissionLimit,emission_limit>0. ? emission_limit : -1.);
         } else {
             let response=vork_path_wavelength>0. ? spectral_factors(4u) : float3(1.);
             let contrib = clamp_sample(contribution*response,emitter_hit_limit(bounce,contribution_limits(slot)),dropped);
@@ -8419,7 +8427,7 @@ void resolve_lit<P:IProgram>(uint3 dispatch_id) {
     SurfaceLighting input=SurfaceLighting(float3(0.),first.closure.geometry_opacity,float3(0.));
 #endif
     if((flags&REG_FLAG_LIT_IGNORES_RGB)==0u) resolve_receiver_lighting(slot,input);
-    let result=P.apply_lit(h.v,first,h.k,input);
+    let result=apply_lit_stage<P>(h.v,first,h.k,input);
     RgbClosure rgb={surface_response<Unspecialized>(result).closure};
     // Both lit dispatch ABIs clear transmission. Lighting uses the wavelength at arrival.
     let sampled=prepare_for_wavelength(rgb);
@@ -8450,14 +8458,13 @@ void weight_vertex_arrivals(uint3 dispatch_id) {
     uint slot=path_pixels[column_address(PathColumn.SurfaceSlots,dispatch_id.x)];
     uint dropped=0u;
     uint published=path_pixels[column_address(PathColumn.ConnectionMask,slot)];
-    let limit=(published>>connection_first_vertex_shift)!=0u ? scene_clamp_limits().x : scene_clamp_limits().y;
     if((published&surface_connection_mask)==0u && !arrival_sensor()) return;
     if (spectral_camera()) restore_wavelength(slot);
     if (arrival_sensor()) {
-        uint saved=path_pixels[camera_word(slot,CameraPlane.EmissionBounce)];
-        if (saved!=0u) {
+        let emission_limit=camera_value(slot,CameraPlane.EmissionLimit);
+        if (emission_limit!=0.) {
             let emitted=camera_vector(slot,CameraPlane.Emission)*arrival(slot,camera_value(slot,CameraPlane.EmissionLength));
-            let term=clamp_sample(emitted,emitter_hit_limit(saved-1u,scene_clamp_limits()),dropped);
+            let term=clamp_sample(emitted,emission_limit,dropped);
             store_vector(PathColumn.RadianceR,slot,load_vector(PathColumn.RadianceR,slot)+term);
         }
         // Lit publishes no surface terms. Retain its sensor response in their
@@ -10341,7 +10348,7 @@ void finish_medium_sources<P:IProgram>(uint entry,float3 world,float3 incident,P
     if(published!=0u)
         path_pixels[column_address(PathColumn.ConnectionMask,slot)]=published;
     if(published!=0u || (entry&medium_segment_bit)!=0u)
-        queue_medium(PATH_QUEUE_MEDIUM_RESOLVE,MediumColumn.ResolveSlots,(entry&~medium_scatter_bit)|(published!=0u ? medium_scatter_bit : 0u));
+        queue_medium_resolve((entry&~medium_scatter_bit)|(published!=0u ? medium_scatter_bit : 0u));
     var rng=path_pixels[column_address(PathColumn.Rng,slot)];
     if(arrival_sensor()) advance_optics(slot,world,boundary_ior(occupancy(slot).current()));
     if(continuation) {
@@ -10355,6 +10362,7 @@ void finish_medium_sources<P:IProgram>(uint entry,float3 world,float3 incident,P
             let survives=path_roulette(sampler)<=keep;
             if(deferred_spectrum()) scale_prefix(slot,survives ? 1./keep : 0.);
             weight=survives ? weight/keep : float3(0.);
+            if(survives) record_survival(slot,keep);
         }
         if(any(weight>0.) || (deferred_spectrum() && any(prefix_weight(slot)>float3(0.)))) {
             store_vector(PathColumn.ThroughputR,slot,weight);
@@ -10405,7 +10413,7 @@ void medium_light_sources<P:IProgram>(uint3 dispatch_id) {
         if(transport_stalled) {
             record_medium_stall(slot);
             if(!segment) {
-                if((entry&medium_segment_bit)!=0u) queue_medium(PATH_QUEUE_MEDIUM_RESOLVE,MediumColumn.ResolveSlots,entry&~medium_scatter_bit);
+                if((entry&medium_segment_bit)!=0u) queue_medium_resolve(entry&~medium_scatter_bit);
                 route_after_surface(slot,false,false);
                 return;
             }
@@ -10427,7 +10435,7 @@ void medium_light_sources<P:IProgram>(uint3 dispatch_id) {
             return;
         }
         if((entry&medium_scatter_bit)==0u) {
-            queue_medium(PATH_QUEUE_MEDIUM_RESOLVE,MediumColumn.ResolveSlots,entry);
+            queue_medium_resolve(entry);
             return;
         }
         segment=false;
@@ -10486,7 +10494,8 @@ void resolve_segment_light(uint3 dispatch_id) {
     var seg_analytic=float3(0.);
     var scat_analytic=float3(0.);
     var light=float3(0.);
-    let limit=(entry&medium_direct_bit)!=0u ? scene_clamp_limits().x : scene_clamp_limits().y;
+    let limits=scene_clamp_limits()*asfloat(path_pixels[medium_word_at(MediumColumn.ResolveSurvival,dispatch_id.x)]);
+    let limit=(entry&medium_direct_bit)!=0u ? limits.x : limits.y;
     uint dropped=0u;
     uint conn_lg = light_group_count() != 0u ? path_pixels[column_address(PathColumn.ConnectionGroups,slot)] : 0x3fffffffu;
     if((entry&medium_segment_bit)!=0u) {

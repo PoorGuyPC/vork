@@ -5,9 +5,11 @@ struct Pose { worlds: array<mat4x4<f32>, 3>, flags: vec4<u32> }
 @group(0) @binding(1) var<storage, read> poses: array<Pose>;
 @group(0) @binding(2) var<storage, read_write> objects: array<GpuObject>;
 
-fn model(parent: mat4x4<f32>, local: mat4x4<f32>, hidden: u32) -> mat4x4<f32> {
+fn model(parent: mat4x4<f32>, local: mat4x4<f32>, flags: u32) -> mat4x4<f32> {
     var m = parent * local;
-    if hidden != 0u {
+    // animation::TURN
+    if (flags & 2u) != 0u { m[0] = -m[0]; }
+    if (flags & 1u) != 0u {
         m[0] = vec4<f32>(0.0);
         m[1] = vec4<f32>(0.0);
         m[2] = vec4<f32>(0.0);

@@ -131,10 +131,10 @@ pub(crate) fn elapsed_ms(begin: u64, end: u64, period: f32) -> Option<f64> {
 }
 
 /// A mapped readback range is only as aligned as its driver allocation (4 bytes
-/// on AMD's proprietary Vulkan driver); read a 64-bit timestamp pair without
+/// on AMD's proprietary Vulkan driver); read its 64-bit timestamps without
 /// assuming 8-byte alignment.
-pub(crate) fn read_pair(bytes: &[u8]) -> [u64; 2] {
-    bytemuck::pod_read_unaligned(&bytes[..16])
+pub(crate) fn samples(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.chunks_exact(8).map(bytemuck::pod_read_unaligned)
 }
 
 #[cfg(test)]
@@ -205,14 +205,14 @@ mod tests {
     }
 
     #[test]
-    fn read_pair_handles_four_byte_aligned_mapped_ranges() {
+    fn samples_read_four_byte_aligned_mapped_ranges() {
         let mut backing = [0u64; 4];
         let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut backing);
         let unaligned = &mut bytes[4..20];
         assert_eq!((unaligned.as_ptr() as usize) % 8, 4);
         unaligned[..8].copy_from_slice(&123u64.to_ne_bytes());
         unaligned[8..16].copy_from_slice(&456u64.to_ne_bytes());
-        assert_eq!(super::read_pair(unaligned), [123, 456]);
+        assert!(super::samples(unaligned).eq([123, 456]));
     }
 }
 
@@ -277,6 +277,10 @@ impl Marker {
             label: Some("timestamp boundary marker"),
             timestamp_writes: Some(timestamps),
         });
+        self.store(&mut pass);
+    }
+    /// One real store, so that a pass whose own work may turn out empty is sampled.
+    pub(crate) fn store(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.dispatch_workgroups(1, 1, 1);

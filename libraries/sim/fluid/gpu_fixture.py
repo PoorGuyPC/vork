@@ -20,9 +20,17 @@ bool film_accept(float2 p) {return true;}
 float film_height(float2 p) {return 0.;}
 float3 boundary_velocity(float3 p,float time,float3 v) {return v;}
 '''
-scene=build(callbacks=callbacks,extent=[1,.5,1.5],particle_budget=[1,1,1] if kind=='sparse' else [8,1,8],
-            spacing=.12 if kind=='sparse' else .08,grid=[16,8,24],surface_grid=[n,n//2,n*3//2],
-            film_grid=[4,1,6],gravity=0,surface_tension=0,speed=1,dt=.001)
+if kind=='strip':
+    # Marker on the centreline, with both nearest film centres outside the strip.
+    callbacks=callbacks.replace('bool film_accept(float2 p) {return true;}',
+                                'bool film_accept(float2 p) {return abs(p.x)<DOMAIN/8.;}')
+if kind=='fine_film':
+    # The contact plane and marker straddle a bin boundary, over two film cells apart.
+    callbacks=callbacks.replace('float film_height(float2 p) {return 0.;}',
+                                'float film_height(float2 p) {return -.04;}')
+scene=build(callbacks=callbacks,extent=[1,.5,1.5],particle_budget=[1,1,1] if kind in ('sparse','strip','fine_film') else [8,1,8],
+            spacing=.12 if kind in ('sparse','strip','fine_film') else .08,grid=[16,8,24],surface_grid=[n,n//2,n*3//2],
+            film_grid=[128,1,192] if kind=="fine_film" else [4,1,6],gravity=0,surface_tension=0,speed=1,dt=.001)
 if kind=='dam':
     callbacks='''
 float container(float3 p) {return max(-.9-p.y,max(abs(p.x)-1.9,abs(p.z)-1.9));}
@@ -87,6 +95,15 @@ scene['materials']['water']=dict(inputs=dict(base_weight=0,specular_weight=0,emi
 for program in scene['programs'].values():
     for module in ('config','solver','reconstruction','volume','surface','film','whitewater','entry'):
         program['source']=program['source'].replace('#include "fluid/'+module+'.slang"',Path(__file__).with_name(module+'.slang').read_text())
+if kind in ('strip','fine_film'):
+    # Isolate mass transfer. A single retired marker leaves no free surface
+    # to reconstruct, so inspect the columns before reconstruction.
+    scene['geometry']={'water':dict(std='box',size=[.1,.1,.1])}
+    scene['simulation']['init']=['init','marker_init']
+    scene['simulation']['steps']=['marker_advect','bin_clear','bin_fill','wet_spread','wet_publish']
+    passes=scene['simulation']['init']+scene['simulation']['steps']
+    for key in ('programs','materials'):
+        scene[key]={name:value for name,value in scene[key].items() if name in passes or name=='water'}
 if kind=='dam':
     scene['nodes'][0]['scale']=[2,1,2]
 if kind.startswith('drop'):

@@ -759,7 +759,7 @@ impl PlanMasks<'_> {
         if mask_type != MaskType::Vector
             && ((mask_type == MaskType::Luminance && self.working_color && !one_color_layer(mask_node))
                 || !matches!(source_type, "rectangle" | "ellipse" | "polygon" | "star" | "path" | "line" | "richtext" | "container" | "boolean")
-                || mask_reads_store_image(mask_node)
+                || mask_paints_need_rendering(mask_node)
                 || crate::layer_blur::plan::needs_layer_capture(mask_node)
                 || (mask_node.node_type() == "container" && scene.children_by_parent().get(mask_node.id()).is_some_and(|children| !children.is_empty()))
                 || (mask_node.node_type() == "line" && (mask_node.str("textContent").is_some_and(|text| !text.is_empty())
@@ -1708,18 +1708,25 @@ fn mask_geometry_positions_inner(node: &RawNode, scene: Option<&Scene>) -> MaskG
     }
 }
 
-/// Store-backed image paints use the ordinary pattern sampler, including its mip chain
-/// and working-colour conversion. Capture that drawn mask just as for a group of paints.
-fn mask_reads_store_image(node: &RawNode) -> bool {
+/// Direct coverage has no gradient repeat flags or store-backed pattern sampler.
+/// Draw these paints with the same renderer as the visible source.
+fn mask_paints_need_rendering(node: &RawNode) -> bool {
     use moda_scene::paint as sp;
-    let stored = |paint: &sp::Paint| {
+    // Direct draws multiply each paint by node opacity. With multiple
+    // paints the node must fade once after the layers have composited.
+    let faded = mask_opacity(node) < 1.0;
+    let mut seen = false;
+    let mut needs_rendering = |paint: &sp::Paint| {
+        if faded && seen { return true; }
+        seen = true;
+        if paint.gradient_options().repeat == Some(true) { return true; }
         let sp::Paint::Image(image) = paint else { return false };
         image.src.as_deref().is_some_and(|src| !src.starts_with("data:")
             && !src.starts_with(PIXEL_SINK_SRC_PREFIX)
             && moda_assets::engine_seam::resolve_loaded(src).is_some())
     };
-    sp::node_fills(node).iter().any(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && stored(&f.paint))
-        || sp::node_strokes(node).iter().any(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0. && stored(&s.paint))
+    sp::node_fills_shared(node).iter().any(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && needs_rendering(&f.paint))
+        || sp::node_strokes_shared(node).iter().any(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0. && needs_rendering(&s.paint))
 }
 
 /// Line gradients use the visible line renderer's stroke coordinates, including

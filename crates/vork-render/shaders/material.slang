@@ -16,7 +16,7 @@ MaterialUv material_uv(Varying v) {
     return material_uv(v,ddx(v.TEXCOORD_0),ddy(v.TEXCOORD_0),ddx(uv1),ddy(uv1));
 }
 // Explicit footprints: raster derivatives or a ray hit's pixel footprint.
-MaterialUv material_uv(Varying v, float2 dx0, float2 dy0, float2 dx1, float2 dy1, float3 filter=float3(0.)) {
+MaterialUv material_uv(Varying v, float2 dx0, float2 dy0, float2 dx1, float2 dy1, float3 filter=float3(0.), uint opacity_use=MATERIAL_AT_POINT) {
 #if VORK_ATTRIBUTES > 0
     material_attributes[0]=v.attr0;
 #endif
@@ -50,9 +50,11 @@ MaterialUv material_uv(Varying v, float2 dx0, float2 dy0, float2 dx1, float2 dy1
 #endif
     material_instance_attributes(objects[v.object].reserved);
     let uv1=v.TEXCOORD_1;
-    return MaterialUv(v.TEXCOORD_0,uv1,dx0,dy0,dx1,dy1,filter);
+    return MaterialUv(v.TEXCOORD_0,uv1,dx0,dy0,dx1,dy1,filter,opacity_use);
 }
 float material_opacity<V:IVariant>(Varying v, MaterialUv m) {return material_alpha<V>(material_record(v.object),m,v.COLOR_0.a);}
+// The opacity of a raster coverage sample.
+float sample_opacity(Varying v, MaterialUv m) {m.opacity_use=MATERIAL_AVERAGE;return material_opacity<Unspecialized>(v,m);}
 bool material_varying_opacity<V:IVariant>(uint material, float3 alpha) {
     return material_alpha_bound<V>(material) ||
         ((material_records[material].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u && (alpha.x!=alpha.y || alpha.x!=alpha.z));

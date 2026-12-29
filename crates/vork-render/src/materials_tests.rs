@@ -226,12 +226,14 @@
             }
             assert!(!installed.transparent,"non-transmitting imports use bounded camera visibility");
             assert_eq!(installed.alpha_mask,material.alpha_mode()!=gltf::material::AlphaMode::Opaque);
-            assert_eq!(installed.record.extra[1],match material.alpha_mode() {gltf::material::AlphaMode::Blend=>2.,gltf::material::AlphaMode::Mask=>3.,gltf::material::AlphaMode::Opaque=>0.});
+            assert_eq!(installed.record.extra[1],match material.alpha_mode() {gltf::material::AlphaMode::Blend=>2.,gltf::material::AlphaMode::Mask=>4.,gltf::material::AlphaMode::Opaque=>0.});
         }
         let resident = textures.resident.borrow();
-        assert!(resident.contains_key(&(key, true, false)));
-        assert!(resident.contains_key(&(key, true, true)));
-        assert_eq!(resident.len(), 2);
+        assert!(resident.contains_key(&(key, true, ImageAlpha::Unused)));
+        assert!(resident.contains_key(&(key, true, ImageAlpha::Opacity)));
+        // The mips of a cut-out hold shares, which are a third picture.
+        assert!(resident.contains_key(&(key, true, ImageAlpha::opacity(Some(0.5), 0.8, false, [true; 2]))));
+        assert_eq!(resident.len(), 3);
         r.errors.check()?;
         Ok(())
     }
@@ -333,6 +335,16 @@
                 3
             ))
         );
+    }
+    #[test]
+    fn copies_cut_every_alpha_like_the_shader() {
+        // 0.9 * 187 / 255 is 0.66 to the shader, while 0.66 / 0.9 rounds to more than 187 / 255.
+        for (factor, cutoff) in (1..=100).flat_map(|factor| (1..=factor).map(move |cutoff| (factor as f32 / 100., cutoff as f32 / 100.))) {
+            let cut = ImageAlpha::opacity(Some(cutoff), factor, false, [true; 2]).cut();
+            for alpha in (0..=255u8).map(|alpha| f32::from(alpha) / 255.) {
+                assert_eq!(cut.is_some_and(|cut| alpha >= cut.threshold), factor * alpha >= cutoff, "{factor} * {alpha} against {cutoff}");
+            }
+        }
     }
     #[test]
     fn sidedness_changes_material_data_without_changing_shader_features() -> Result<()> {
@@ -473,6 +485,34 @@
         let collapsed_gltf = Tap::from_srt(0, 1, [0.; 2], 0., [0.; 2]);
         material.taps.push(collapsed_gltf.words());
         assert_eq!(material.uv_sets(), 0b10);
+    }
+
+    /// The asset's own markers are the reference: they sit where Khronos'
+    /// arrow (drawn along u = v, its tip near 0.69) must and must not point.
+    #[test]
+    fn gltf_texture_transforms_point_the_khronos_arrows_at_their_correct_markers() -> Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/TextureTransformTest/TextureTransformTest.gltf");
+        let document = crate::import::open(&path)?.document;
+        let mut markers = 0;
+        for quad in document.nodes().filter(|node| ["Rotation", "Scale", "All"].contains(&node.name().unwrap())) {
+            let material = quad.mesh().unwrap().primitives().next().unwrap().material();
+            let info = material.pbr_metallic_roughness().base_color_texture().unwrap();
+            let transform = info.texture_transform().unwrap();
+            let tap = Tap::from_srt(0, 0, transform.scale(), transform.rotation(), transform.offset());
+            for marker in quad.children() {
+                let name = marker.name().unwrap();
+                // Each quad spans -0.5..0.5 with UV (0, 0) at its top left.
+                let [x, y, _] = marker.transform().decomposed().0;
+                let read = tap.transform.transform_point2(glam::Vec2::new(x + 0.5, 0.5 - y));
+                let distance = read.distance(glam::Vec2::splat(0.7778));
+                assert_eq!(distance < 0.05, name.ends_with("Correct"), "{name} reads {read}");
+                assert!(distance < 0.05 || distance > 0.3, "{name} reads {read}");
+                markers += 1;
+            }
+        }
+        assert_eq!(markers, 6);
+        Ok(())
     }
 
     #[test]
@@ -1669,7 +1709,7 @@
             assert_eq!(red.data()?.pixels, [220,30,30]);
             let resident = installer.resident.borrow();
             assert_eq!(resident.len(), 1);
-            assert!(resident.contains_key(&(*key, true, false)));
+            assert!(resident.contains_key(&(*key, true, ImageAlpha::Unused)));
             if count == 2 { break; }
             std::fs::write(root.path().join("green.webp"), include_bytes!("../tests/fixtures/alternate-images/green.webp"))?;
             asset["images"].as_array_mut().unwrap().push(serde_json::json!({"uri":"blue.png"}));
@@ -1796,7 +1836,7 @@
         for phase in ["miss", "hit"] {
             let installer = TextureInstaller::new(&renderer, &slots);
             let (result, reads) = disk_cache::record_mapped_reads(|| {
-                installer.upload(Some((&direct, direct_key)), true, true)
+                installer.upload(Some((&direct, direct_key)), true, ImageAlpha::Data)
             });
             result?;
             installer.preparation.finish(&renderer)?;
@@ -1832,7 +1872,7 @@
             assert!(im.data.get().is_none(), "glTF image should start lazy");
             let installer = TextureInstaller::new(&renderer, &slots);
             let (result, reads) = disk_cache::record_mapped_reads(|| {
-                installer.upload(Some((im, *key)), true, false)
+                installer.upload(Some((im, *key)), true, ImageAlpha::Unused)
             });
             result?;
             installer.preparation.finish(&renderer)?;
@@ -1851,7 +1891,7 @@
             assert!(im.data.get().is_none());
             let installer = TextureInstaller::new(&renderer, &slots);
             let (result, reads) = disk_cache::record_mapped_reads(|| {
-                installer.upload(Some((im, *key)), true, false)
+                installer.upload(Some((im, *key)), true, ImageAlpha::Unused)
             });
             result?;
             installer.preparation.finish(&renderer)?;

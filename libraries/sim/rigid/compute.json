@@ -2252,7 +2252,6 @@
       "program": "solve_contacts",
       "inputs": {
         "dense_impact": {"buffer":"dense_impact","rollback":"attempt_scratch"},
-        "target_speed": {"buffer":"target_speed"},
         "physical_velocity": {"buffer":"physical_velocity", "rollback":"attempt_scratch"},
         "physical_spin": {"buffer":"physical_spin", "rollback":"attempt_scratch"},
         "has_push": {"buffer":"has_push", "rollback":"attempt_scratch"},

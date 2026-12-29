@@ -527,7 +527,8 @@ impl Position {
 /// conic gradient, of a turn) after CSS Images 3 §3.5.1's fix-up.
 fn color_stops(stops: &[String], unit: f64, conic: bool, text: &str) -> Result<Vec<(f64, [f32; 4])>> {
     let mut list: Vec<(Option<f64>, [f32; 4])> = Vec::new();
-    let stop_length = if unit > 0.0 { unit } else { 1e-9 };
+    // gradientBoxT measures a collapsed circle in local pixels.
+    let stop_length = if unit > 0.0 { unit } else { 1.0 };
     for stop in stops {
         let tokens = split_top_level(stop, ' ');
         let (color, positions) = tokens.split_first().with_context(|| format!("{text:?}: an empty colour stop"))?;
@@ -553,7 +554,9 @@ fn color_stops(stops: &[String], unit: f64, conic: bool, text: &str) -> Result<V
     }
     let last = list.len() - 1;
     if list[last].0.is_none() {
-        list[last].0 = Some(1.);
+        // An omitted final position means 100%. On a zero-length
+        // gradient line that resolves to the same point as 0%.
+        list[last].0 = Some(if unit == 0. { 0. } else { 1. });
     }
     let mut max = f64::NEG_INFINITY;
     for stop in &mut list {
@@ -702,8 +705,11 @@ pub(crate) fn gradient_paint(text: &str, bounds: [f64; 4]) -> Result<Value> {
                 }
                 _ => bail!("{text:?}: a circle takes one radius, an ellipse two"),
             };
+            // Weighted text layers can change the radius again after a keyframe
+            // mix. Keep CSS units until the last mix has resolved its radius.
+            let sources = json!([[1., stops]]);
             let stops = color_stops(stops, rx, false, text)?;
-            json!({"type": "radial", "center": pct(cx, cy), "radiusX": rx / w * 100., "radiusY": ry / h * 100., "rotation": 0,
+            json!({"type": "radial", "ellipse": !circle, "radialSources": sources, "center": pct(cx, cy), "radiusX": rx / w * 100., "radiusY": ry / h * 100., "rotation": 0,
                 "stops": moda_stops(&stops)})
         }
         _ => {
@@ -937,6 +943,7 @@ fn raster_key(src: &str, natural: bool) -> std::borrow::Cow<'_, str> {
 }
 
 fn raster_paint(mut paint: Value, natural: bool) -> Value {
+    if let Some(fields) = paint.as_object_mut() { fields.remove("radialSources"); }
     if paint["type"] == "image" && let Some(src) = paint["src"].as_str() {
         let key = raster_key(src, natural);
         if key.as_ref() != src { paint["src"] = key.into_owned().into(); }
@@ -1403,16 +1410,6 @@ pub(crate) fn interpolate_gradient(a: &str,b: &str,t:f32,bounds:[f64;4])->Result
         if let Some(space)=space {left["interpolation"]=space.clone();right["interpolation"]=space;}
         }
     }
-    if left["type"]=="radial" {
-        let rx=left["radiusX"].as_f64().unwrap()+(right["radiusX"].as_f64().unwrap()-left["radiusX"].as_f64().unwrap())*f64::from(t);
-        let radius=rx/100.*(bounds[2]-bounds[0]);
-        let stops=|s:&str|->Result<Value> {
-            let open=s.find('(').unwrap();let args=split_top_level(&s[open+1..s.rfind(')').unwrap()],',');
-            let skip=usize::from(args.first().is_some_and(|a|split_top_level(a,' ').first().is_some_and(|v|vork_std::moda::css_color(v).is_err())));
-            Ok(moda_stops(&color_stops(&args[skip..],radius,false,s)?))
-        };
-        left["stops"]=stops(a)?;right["stops"]=stops(b)?;
-    }
     mix_gradient_values(&left,&right,t,bounds)
 }
 
@@ -1436,6 +1433,26 @@ fn mix_gradient_values(left:&Value,right:&Value,t:f32,bounds:[f64;4])->Result<Va
         }
     }
     let mut result=mix(left,right,t);
+    if left["type"] == "radial" && left["radialSources"].is_array() && right["radialSources"].is_array() {
+        let radius = result["radiusX"].as_f64().unwrap() * (bounds[2] - bounds[0]) / 100.;
+        let mut offsets = vec![0.; result["stops"].as_array().unwrap().len()];
+        let mut sources = Vec::new();
+        for (paint, weight) in [(left, 1. - f64::from(t)), (right, f64::from(t))] {
+            let parts: Vec<(f64, Vec<String>)> = moda_scene::value::from_value_ref(&paint["radialSources"])?;
+            for (fraction, stops) in parts {
+                let share = weight * fraction;
+                if share == 0. { continue; }
+                for (sum, (offset, _)) in offsets.iter_mut().zip(color_stops(&stops, radius, false, "radial gradient")?) {
+                    *sum += share * offset;
+                }
+                sources.push((share, stops));
+            }
+        }
+        for (stop, offset) in result["stops"].as_array_mut().unwrap().iter_mut().zip(offsets) {
+            stop["offset"] = json!(offset);
+        }
+        result["radialSources"] = json!(sources);
+    }
     if left["type"]=="linear" && (left["start"]!=right["start"] || left["end"]!=right["end"]) {
         let w=(bounds[2]-bounds[0]).max(1e-6);let h=(bounds[3]-bounds[1]).max(1e-6);
         let angle=|p:&Value| {
@@ -1452,6 +1469,11 @@ fn mix_gradient_values(left:&Value,right:&Value,t:f32,bounds:[f64;4])->Result<Va
 }
 
 const EXPLICIT_SRGB_PAINT: &str = "vork-srgb-paint:";
+
+/// Moda's name for a fill rule.
+fn fill_rule(rule: v2::FillRule) -> &'static str {
+    match rule { v2::FillRule::NonZero => "nonzero", v2::FillRule::EvenOdd => "evenodd" }
+}
 
 fn still_paint_source(key: &str) -> (&str, bool, bool) {
     let natural = moda_assets::natural_source(key);
@@ -2259,7 +2281,7 @@ impl Retained {
                                         Points::Json(points) => { fields.set_known(K::Points, Value::Array(points.clone())); }
                                     }
                                     fields.set_known(K::Closed, path.closed.clone());
-                                    fields.set_known(K::FillRule, json!(match path.fill_rule { v2::FillRule::NonZero => "nonzero", v2::FillRule::EvenOdd => "evenodd" }));
+                                    fields.set_known(K::FillRule, json!(fill_rule(path.fill_rule)));
                                 }
                                 let v = new.path.unwrap_or(path.values);
                                 let (fill, stroke) = paints.get_or_insert_with(|| {
@@ -2829,7 +2851,7 @@ impl Writer<'_, '_> {
         let Some(mut fields) = transform_fields(&values.transform) else { return Ok(None) };
         let linear = parent_linear * transform_linear(&values.transform);
         let solid = |id: &str, path: &PathItem| json!({"id": id, "type": "path", "x": 0, "y": 0, "points": path.points.field(), "closed": path.closed,
-            "fillRule": "nonzero", "fills": [{"id": "fill", "paint": {"type": "solid", "color": "#000000ff"}}]});
+            "fillRule": fill_rule(path.fill_rule), "fills": [{"id": "fill", "paint": {"type": "solid", "color": "#000000ff"}}]});
         // A lone path is the mask node itself, at its transform: Moda's vector mask (its outline at full coverage)
         // reads a shape node's geometry.
         if let Kind::Path(path) = &(self.node)(i).kind {
@@ -3013,7 +3035,7 @@ impl Writer<'_, '_> {
                 ]));
                 let base = |id: &str, fills: Vec<Value>, strokes: Vec<Value>| PATH.record([
                     id.into(), "path".into(), 0.into(), 0.into(), path.points.field(), path.closed.clone(),
-                    match path.fill_rule { v2::FillRule::NonZero => "nonzero", v2::FillRule::EvenOdd => "evenodd" }.into(),
+                    fill_rule(path.fill_rule).into(),
                     Value::Array(fills), Value::Array(strokes),
                 ]);
                 if let Some(stroke) = stroke.as_ref().filter(|stroke| matches!(stroke["paint"]["type"].as_str(), Some("image" | "conic"))) {
@@ -4180,6 +4202,21 @@ mod tests {
             assert_eq!(covered, expected, "{}", node.name);
         }
         Ok(())
+    }
+
+    #[test]
+    fn animated_circle_interpolates_the_authored_zero_radius() {
+        let paint = interpolate_gradient(
+            "repeating-radial-gradient(circle 0px, red, blue)",
+            "repeating-radial-gradient(circle 20px, red, blue)",
+            0.5, [0., 0., 100., 200.],
+        ).unwrap();
+        assert!(near(&paint["radiusX"], 10.) && near(&paint["radiusY"], 5.));
+        let bounds = [0., 0., 100., 200.];
+        let source = |r| PaintSource::Moda(Arc::new(gradient_paint(
+            &format!("radial-gradient(circle {r}px, red, blue)"), bounds).unwrap()));
+        let PaintSource::Moda(text) = blend_paint(&source(0), &source(20), 0.5, bounds).unwrap() else { panic!() };
+        assert!(near(&text["radiusX"], 10.) && near(&text["stops"][1]["offset"], 1.));
     }
 
     #[test]

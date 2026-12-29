@@ -194,7 +194,7 @@ pub fn image_color(
     explicit: Option<vork_scene::v2::ColorSpace>,
     destination: vork_scene::v2::WorkingColorSpace,
 ) -> Result<()> {
-    if let Ok(format) = image::ImageFormat::from_path(path) {
+    if let Ok(format) = vork_std::hdr::file_format(path, bytes) {
         let _ = crate::texture_source::header(format, bytes, MAX_SIDE);
         let _ = crate::texture_source::usd_auto_srgb(format, bytes);
     }

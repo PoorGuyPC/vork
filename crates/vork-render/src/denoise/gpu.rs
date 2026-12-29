@@ -348,10 +348,11 @@ impl Workspace {
             (device.api.float)(filter.handle,c"inputScale".as_ptr(),1.);
         }
         filters.push(filter);
-        for filter in &filters {
+        for (index,filter) in filters.iter().enumerate() {
+            let quality=if index+1==filters.len() {OIDN_QUALITY_HIGH} else {OIDN_QUALITY_GUIDES};
             unsafe {
                 (device.api.integer)(filter.handle,c"maxMemoryMB".as_ptr(),memory_mb);
-                (device.api.integer)(filter.handle,c"quality".as_ptr(),OIDN_QUALITY_HIGH);
+                (device.api.integer)(filter.handle,c"quality".as_ptr(),quality);
                 (device.api.commit_filter)(filter.handle);
             }
             device.check()?;
@@ -415,6 +416,12 @@ pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         }).collect()
 }
 
+impl super::Stage {
+    fn outgrows(&self, engine: &super::Engine) -> bool {
+        engine.gpu_workspace.as_ref().is_none_or(|w| w.size!=self.size || w.guides!=self.use_guides)
+    }
+}
+
 pub(crate) struct Stage {
     layout: wgpu::BindGroupLayout,
     pack: wgpu::ComputePipeline,
@@ -441,6 +448,10 @@ impl Stage {
             }))
         }).cloned()
     }
+    /// Whether the next run allocates OIDN's filters and shared planes.
+    pub(super) fn needs_workspace(&self, stage: &super::Stage, r: &Renderer) -> bool {
+        r.denoiser.lock().is_ok_and(|engine| engine.as_ref().is_some_and(|engine| stage.outgrows(engine)))
+    }
     pub(super) fn run(&self, stage: &super::Stage, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         samples: usize, input_scale: f32, timing: &mut Timing, segments: &mut crate::command_finish::Segments) -> Result<()> {
         use wgpu::util::DeviceExt;
@@ -448,7 +459,7 @@ impl Stage {
         let engine=engine.as_mut().context("OIDN runtime not initialized")?;
         // Drain before replacing storage: a preceding view may still consume it.
         // Same-size frames keep their filters and model scratch allocations.
-        let rebuild=engine.gpu_workspace.as_ref().is_none_or(|w| w.size!=stage.size || w.guides!=stage.use_guides);
+        let rebuild=stage.outgrows(engine);
         if rebuild {
             let start=std::time::Instant::now();
             let mut retired_ms=0.;

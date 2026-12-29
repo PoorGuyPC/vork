@@ -15,7 +15,7 @@ struct Row {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Pose {
     pub worlds: [Mat4; 3],
-    // visibility and matte flags, followed by the three collapsed-pose flags
+    // visibility and matte flags, then per pose: collapsed (1), turned over (2)
     pub flags: [u32; 4],
 }
 
@@ -55,8 +55,8 @@ impl Plan {
         let same_pose = |a: &usize, b: &usize| {
             let a = &s.roots[*a];
             let b = &s.roots[*b];
-            (a.node, a.frame(), a.imported_pose, a.imported_visibility)
-                == (b.node, b.frame(), b.imported_pose, b.imported_visibility)
+            (a.node, a.frame(), &a.imported_pose, a.imported_visibility)
+                == (b.node, b.frame(), &b.imported_pose, b.imported_visibility)
         };
         if !groups
             .clone()
@@ -162,7 +162,10 @@ impl Plan {
             let pose = &slot.values[p as usize];
             let model = |index: usize| {
                 let mut world = pose.worlds[index] * s.roots[i].local;
-                if pose.flags[index + 1] != 0 {
+                if pose.flags[index + 1] & 2 != 0 {
+                    world.x_axis = -world.x_axis;
+                }
+                if pose.flags[index + 1] & 1 != 0 {
                     world.x_axis = glam::Vec4::ZERO;
                     world.y_axis = glam::Vec4::ZERO;
                     world.z_axis = glam::Vec4::ZERO;

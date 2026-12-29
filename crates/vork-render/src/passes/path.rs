@@ -198,10 +198,6 @@ fn closed_edges<K: Ord + std::hash::Hash + Copy>(triangles: impl Iterator<Item =
     !collapsed && edges.values().all(|&uses| uses == (2, 0))
 }
 
-fn triangles(indices: &[u32]) -> impl Iterator<Item = [u32; 3]> + '_ {
-    indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]])
-}
-
 #[derive(Clone)]
 struct BoundaryRange<'a> {
     geometry: &'a crate::geometry::Geometry,
@@ -214,6 +210,8 @@ struct BoundaryRange<'a> {
     static_for_diagnostics: bool,
     authored_mesh: bool,
     authored_positions: Option<&'a [[f32; 3]]>,
+    /// The installed triangles are the authored ones turned over for a mirrored placement.
+    mirrored: bool,
 }
 
 type BoundaryRangeKey = (usize, usize, usize, bool);
@@ -234,7 +232,8 @@ impl<'a> BoundaryRange<'a> {
         let authored_positions = draw.deform.as_ref().and_then(|d| d.diagnostic_positions.as_deref())
             .map(Vec::as_slice).filter(|p| p.len() == geometry.vertices.len());
         Some(BoundaryRange { geometry, start, end, deform, unknown: false, possible_glass: false, transmitting: false,
-            static_for_diagnostics: !deform || base_mesh, authored_mesh: !draw.computed, authored_positions })
+            static_for_diagnostics: !deform || base_mesh, authored_mesh: !draw.computed, authored_positions,
+            mirrored: draw.deform.as_ref().is_some_and(|d| d.side.mirrored) })
     }
 
     fn position(&self, index: u32) -> [f32;3] {
@@ -245,10 +244,15 @@ impl<'a> BoundaryRange<'a> {
         self.authored_positions.map_or_else(|| self.key().0, |p| p.as_ptr().addr())
     }
 
-    fn triangles(&self) -> impl Iterator<Item = [u32; 3]> + use<'a> {
-        triangles(&self.geometry.indices[self.start..self.end])
+    /// Wound as `position` places it: authored positions keep the authored side.
+    fn triangle(&self, triangle: usize) -> [u32; 3] {
+        let turn = self.mirrored && self.authored_positions.is_some();
+        (if turn { [0, 2, 1] } else { [0, 1, 2] }).map(|k| self.geometry.indices[self.start + triangle * 3 + k])
     }
 
+    fn triangles(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
+        (0..(self.end - self.start) / 3).map(|triangle| self.triangle(triangle))
+    }
 }
 mod solid_closure;
 use solid_closure::boundary_closure;
@@ -1320,10 +1324,8 @@ fn visit_engine_batches(
     };
     let mut visit_lamps = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
         visit(scene, jobs)?;
-        // Plain Vulkan setup warms only the general lamp class and reuses it on
-        // demand for multi-lamp and environment-only first pictures; exhaustive
-        // setup warms the specialized lamp-hit and environment-only variants.
-        if !vulkan_plain {
+        // Only Metal replays lamp hits.
+        if backend == wgpu::Backend::Metal {
             let mut lamp_jobs: Vec<_> = jobs.iter().copied()
                 .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight).collect();
             if !lamp_jobs.is_empty() {
@@ -1331,6 +1333,9 @@ fn visit_engine_batches(
                 lamps.shared_lamp_hits = true;
                 visit(&lamps, &mut lamp_jobs)?;
             }
+        }
+        // Plain Vulkan setup reuses the general lamp class for environment-only first pictures.
+        if !vulkan_plain {
             // An environment-only scene drops the local proposals from Surface.
             // Lamp counts share one recipe and choose flat or tree at run time.
             if !scene.path_field_sources && jobs.contains(&(crate::slang_forward::SURFACE_STAGE, false)) {
@@ -1857,8 +1862,8 @@ macro_rules! omit {
 const RELEASE_OMISSIONS: &[ReleaseOmission] = &[
     omit!("curved light needs an authored propagation program and a second copy of most stages",
         |_, _, flight| flight),
-    omit!("Vulkan renders with the general lamp and Fresnel engines until these are warm",
-        |scene, mode, _| scene.shared_lamp_hits || can_generalize_surface(scene, mode)),
+    omit!("Vulkan renders with the general Fresnel engine until these are warm",
+        |scene, mode, _| can_generalize_surface(scene, mode)),
     omit!("extra EXR passes are requested by name, and each one changes a dozen stages",
         |scene, _, _| scene.surface_passes || scene.path_aov_passes),
     omit!("a path view has raster lighting only when a camera program promotes a raster profile",
@@ -2212,6 +2217,37 @@ impl StageQueues {
     }
 }
 
+/// Surface programs with the tests of unset settings held as constants.
+/// Building them takes memory and processor time from a picture that is being
+/// drawn. It starts when the first picture is delivered, or in a long picture
+/// that still gains from it. The programs take over at a frame or batch
+/// boundary, so nothing waits for them and nothing depends on them.
+#[cfg(target_os="macos")]
+#[derive(Default)]
+struct FoldedSurfaces {
+    unset: metal::Unset,
+    /// The ordinary surface source these programs were folded from.
+    source: Option<blake3::Hash>,
+    more_pictures: bool,
+    surface: Option<crate::graph::FoldedStage>,
+    base: Option<crate::graph::FoldedStage>,
+}
+
+#[cfg(target_os="macos")]
+impl FoldedSurfaces {
+    fn stages(&self) -> impl Iterator<Item = &crate::graph::FoldedStage> {
+        self.surface.iter().chain(&self.base)
+    }
+    fn start(&self) {
+        for stage in self.stages() { stage.submitted(); }
+    }
+    /// Whether these programs, built or still waiting, fit an edited trace too.
+    fn fit(&self, edited: &Trace) -> bool {
+        self.source.is_some() && self.source == edited.folded.source && self.unset == edited.folded.unset
+            && self.base.is_some() == edited.base_range.is_some()
+    }
+}
+
 pub(crate) struct Trace {
     /// Own the optional compiler ticket until the retained trace is replaced.
     deferred_output: Option<crate::pipelines::Drawn<()>>,
@@ -2240,6 +2276,8 @@ pub(crate) struct Trace {
     bank: Option<CallableBank>,
     executable: crate::graph::TraceVariant,
     base_range: Option<([u32; 2], crate::graph::TraceVariant)>,
+    #[cfg(target_os="macos")]
+    folded: FoldedSurfaces,
     stages: Vec<(u32,crate::graph::TraceVariant)>,
     max_invocations: u32,
     reflecting_lit: bool,
@@ -2497,6 +2535,9 @@ pub(crate) fn install_trace(
             provisional_scene.solid_surface_programs.clear();
             provisional_scene.endpoint_surface_programs.clear();
             provisional_scene.direct_surface_slots.clear();
+            // It is replaced as soon as the scene's own stages are ready.
+            #[cfg(target_os="macos")]
+            { provisional_scene.unset = Default::default(); }
             if custom_env {
                 provisional_scene.environment = None;
             }
@@ -3132,51 +3173,6 @@ fn reuse_warmed_surface(
     installed_general().filter(|unit| unit.fixed && is_known(unit))
 }
 
-// On Vulkan, if a scene requests lamp-hit replay (`shared_lamp_hits`) whose
-// Surface is not in the driver cache while the non-replay Surface is warmed
-// (the plain-setup case), keep both Closest and Surface on the warmed
-// non-replay path so first picture compiles nothing.
-#[cfg(any(target_os="linux",target_os="windows"))]
-fn downgrade_unwarmed_lamp_replay(
-    r: &Renderer,
-    scene: &crate::slang_forward::SlangScene,
-    programs: &crate::programs::Programs,
-    key: crate::path_trace::LayoutKey,
-) -> Option<crate::slang_forward::SlangScene> {
-    if !scene.shared_lamp_hits {
-        return None;
-    }
-    let cache = r.path_libraries.compiler(&r.device)?;
-    let target = slang_forward::PathTarget::new(r);
-    let is_warm = |candidate: &crate::slang_forward::SlangScene| {
-        single_installed_stage_unit(candidate, &target, programs, slang_forward::SURFACE_STAGE, false)
-            .filter(|unit| unit.fixed && cache.is_known(&key.surface_recipe(unit)))
-            .is_some()
-    };
-    let replay_warm = is_warm(scene)
-        || (!scene.gltf_dielectric_specular
-            && is_warm(&general_surface_scene(scene, slang_forward::SURFACE_STAGE, false)));
-    if replay_warm {
-        return None;
-    }
-    let mut no_replay = scene.clone();
-    no_replay.shared_lamp_hits = false;
-    let no_replay_warm = is_warm(&no_replay)
-        || (can_generalize_surface(&no_replay, slang_forward::SURFACE_STAGE)
-            && warmed_surface_candidate(
-                &target,
-                cache,
-                &no_replay,
-                programs,
-                key,
-                slang_forward::SURFACE_STAGE,
-                false,
-                true,
-            )
-            .is_some());
-    no_replay_warm.then_some(no_replay)
-}
-
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 struct ResolvedTraceLayout {
     groups: [Option<(Vec<wgpu::BindGroupLayoutEntry>, bool)>; 4],
@@ -3406,10 +3402,6 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
         return Ok(None);
     }
     // Warmup returns above. All rendering installs carry the delivery intent.
-    #[cfg(any(target_os="linux",target_os="windows"))]
-    let adjusted_scene = downgrade_unwarmed_lamp_replay(r, scene, programs, key);
-    #[cfg(any(target_os="linux",target_os="windows"))]
-    let scene = adjusted_scene.as_ref().unwrap_or(scene);
     let policy = PathSpecialization {
         variants: options.expect("render install options").variants.clone(),
         retained: keep_bank,
@@ -3536,6 +3528,8 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
             && !(requires_direct_density(&r.adapter_info, slang_forward::MEDIUM_INTEGRATION_STAGE) && needs_density_dispatch(medium)));
     let workers = crate::programs::preparation_workers();
 
+    #[cfg(target_os="macos")]
+    let surface_source = std::sync::OnceLock::new();
     let (builtin_compute, (executable, mut max_invocations), built, bank_source) = {
         // Overlap SURFACE_STAGE, PHOTON_SURFACE_STAGE, and other non-bank stages
         // with authored callable bank Slang + Vulkan material library creation so
@@ -3596,6 +3590,8 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                 crate::warnings::Notices::defer(|| -> Result<_> {
                     started();
                     let surface_code = stage_code(surface, None)?;
+                    #[cfg(target_os="macos")]
+                    let _ = surface_source.set((surface_code[0].bytes.len(), surface_code[0].digest));
                     // Keep Vulkan compute dispatch enabled for the remaining compute
                     // stages even when SURFACE_STAGE itself routes through raygen (e.g.
                     // NVIDIA Blackwell Vulkan).
@@ -3715,6 +3711,35 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     } else { None };
     #[cfg(not(target_os="macos"))]
     let base_range = None;
+    // The programs above come from the setup cache and draw the first picture.
+    // Build them again for the settings this scene leaves unset.
+    #[cfg(target_os="macos")]
+    let folded = {
+        use vork_slang::compile_memory::{driver_working_set, DriverStage, DriverTarget, DriverWork};
+        // Only Apple's compiler runs here, on a source no larger than the one that has drawn.
+        let working_set = surface_source.get().map_or(vork_limits::compiler::PATH_DRIVER_WORKING_SET,
+            |(bytes, _)| driver_working_set(DriverWork::new(DriverTarget::Metal, DriverStage::Path, *bytes)))
+            .min(vork_limits::compiler::PATH_DRIVER_WORKING_SET);
+        let fold = |base: bool| {
+            // Small one-shot pictures end before a second program could pay for itself.
+            let renderer = options.filter(|o| !o.variants.fallback()).and_then(|o| o.renderer_arc.clone())?;
+            if scene.unset == metal::Unset::default() || queues.propagation || r.noop() || r.check_only() { return None; }
+            let mut scene = scene.clone();
+            if base { scene.surface_response = slang_forward::SurfaceResponse::Base; }
+            let programs = programs.callable_bank();
+            let layout = layout.clone();
+            Some(crate::pipelines::Drawn::after_first_submit(None, &r.compiler, surface_mode,
+                working_set, move |compiler, mut permit, cancel| {
+                    cancel.check()?;
+                    permit.use_per_call_admission();
+                    let code = scene.path_stage_code(&renderer, &programs, surface_mode, false, None)?;
+                    cancel.check()?;
+                    metal::folded_pipeline(compiler, &layout, &scene, surface_mode,
+                        metal_active_code(&scene, surface_mode, &code), material_capacity)
+                }))
+        };
+        FoldedSurfaces { unset: scene.unset, source: surface_source.get().map(|(_, digest)| *digest), more_pictures: options.is_some_and(|o| o.more_pictures), surface: fold(false), base: base_range.as_ref().and_then(|_| fold(true)) }
+    };
     let mut stages = Vec::with_capacity(built.len());
     let mut saved_code = Vec::new();
     for (stage, limit, saved) in built {
@@ -3735,7 +3760,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    Ok(Some(Trace {base_range,deferred_output, interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,mixed_shadow:scene.mixed_shadow,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    Ok(Some(Trace {base_range,#[cfg(target_os="macos")] folded,deferred_output, interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,mixed_shadow:scene.mixed_shadow,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -3812,6 +3837,10 @@ impl Pipeline {
             if !stage.ready() {
                 mask &= !(1u64 << (mode % 64));
             }
+        }
+        #[cfg(target_os="macos")]
+        if !self.trace.folded.stages().all(|stage| stage.ready()) {
+            mask &= !(1u64 << stages::FOLDED_SURFACES);
         }
         mask
     }
@@ -3920,7 +3949,12 @@ impl Pipeline {
     }
 
     pub(crate) fn publish_medium(&mut self, trace: Trace) {
+        #[cfg(target_os="macos")]
+        let folded = std::mem::take(&mut self.trace.folded);
         self.trace = trace;
+        // Surface programs hold no medium code, so an edit of it keeps them.
+        #[cfg(target_os="macos")]
+        if folded.fit(&self.trace) { self.trace.folded = folded; }
     }
 
     pub(crate) fn publish_surface(&mut self, update: SourceUpdate) {
@@ -3931,8 +3965,10 @@ impl Pipeline {
         bank.programs = update.programs;
         bank.surface_bank = update.surface_bank;
         bank.code = update.code;
+        // The shared Surface program calls no material code. It never enters
+        // the bank, and an edit keeps it and its folded forms.
         for (mode, executable) in update.executables {
-            if mode == 0 {trace.executable = executable;} else {trace.stages.iter_mut().find(|(id,_)| *id == mode).unwrap().1 = executable;}
+            trace.stages.iter_mut().find(|(id,_)| *id == mode).unwrap().1 = executable;
         }
     }
 
@@ -3956,6 +3992,25 @@ impl Pipeline {
             stage.submitted();
         }
         for stage in self.variants() { stage.submitted(); }
+    }
+    /// The folded surface programs that should start once a picture is
+    /// delivered: others may follow, and the build has not started.
+    #[cfg(target_os="macos")]
+    pub(crate) fn start_after_delivery(&self) -> Vec<crate::graph::FoldedStage> {
+        let folded = &self.trace.folded;
+        folded.stages().filter(|stage| folded.more_pictures && stage.pending_after_submit()).cloned().collect()
+    }
+    /// The folded surface program, once it is built.
+    #[cfg(all(test, target_os="macos"))]
+    pub(crate) fn folded_surface(&self) -> Option<wgpu::ComputePipeline> {
+        self.trace.folded.surface.as_ref().filter(|stage| stage.ready()).and_then(|stage| stage.current(true).clone())
+    }
+    /// Starts them within a picture that would still draw this long without them.
+    #[cfg(target_os="macos")]
+    pub(crate) fn drawing_left(&self, left: std::time::Duration) {
+        // On an M2 Pro the build delays a picture by about 1 s; the programs save 1 to 20%.
+        const WORTHWHILE: std::time::Duration = std::time::Duration::from_secs(30);
+        if left >= WORTHWHILE { self.trace.folded.start(); }
     }
     /// One-shot trigger that starts any still-pending `after_first_submit` path
     /// stage workers as soon as the first GPU command buffer hits the queue.
@@ -5034,6 +5089,11 @@ pub(crate) fn record(
     recording_fits(1, stages.len(), stride, recording_budget)?;
     let _ = uniform_page_tiles(stride as u64, stages.len() as u64, d.limits().max_buffer_size, SETTINGS_PAGE_BYTES)?;
     let mut uniforms = vec![0u8; stages.len() * stride];
+    #[cfg(target_os="macos")]
+    let mut surface_settings_hold = true;
+    // A recording serves every camera of the installation.
+    #[cfg(target_os="macos")]
+    let camera_words = crate::camera_program::selection_flags(s);
     for (stage_index, &(raw_round, mode)) in stages.iter().enumerate() {
         let ordinal = stage_index / (photon_stages + 1);
         let light_pass = ordinal < map_count && stage_index % (photon_stages + 1) < photon_stages;
@@ -5122,6 +5182,10 @@ pub(crate) fn record(
             // check matches host queue_layout.z instead of assuming FirstAccepted.
             params.sampling[2] = (params.sampling[2] & !layout::FIRST_OUTPUTS)
                 | u32::from(photon_stage_first_outputs(first_outputs, light_pass, direct_packed_guides)) * layout::FIRST_OUTPUTS;
+        }
+        #[cfg(target_os="macos")]
+        if PathStage::of(mode % 64).program() == 0 {
+            surface_settings_hold &= trace.folded.unset.holds(&params, camera_words);
         }
         uniforms[stage_index * stride..stage_index * stride + std::mem::size_of::<PathUniform>()]
             .copy_from_slice(bytemuck::bytes_of(&params));
@@ -5290,6 +5354,13 @@ pub(crate) fn record(
         #[allow(unused_mut)]
         let mut dispatch = crate::graph::Dispatch::path_trace(exe.clone(), groups[0].clone(),
             material.clone(), hits.clone(), u32::try_from(stage_index * stride).expect("uniform offset"), dims);
+        // Folded tests are right only while their settings stay unset.
+        // Anything else draws with the ordinary programs.
+        #[cfg(target_os="macos")]
+        if surface_settings_hold && stage.program() == 0 {
+            let folded = if queue == Some(layout::QUEUE_BASE_SURFACE) { &trace.folded.base } else { &trace.folded.surface };
+            dispatch.folded.clone_from(folded);
+        }
         #[cfg(any(target_os="linux",target_os="windows"))]
         if let Some(back) = trace.compute_dispatch_back(mode, stage.flight.uses(trace.queues.propagation)) {
             use ash::vk::Handle;
@@ -5653,41 +5724,19 @@ mod tests {
         let installed_result = renderer.install(scene, std::path::Path::new("."));
         let stages = super::INSTALLED_STAGES.take().unwrap_or_default();
         let mut installed = installed_result?;
-        let (admitted_scene, admitted_programs, admitted_queues) = stages
+        let (admitted_scene, _, admitted_queues) = stages
             .into_iter()
             .next()
             .expect("path install must record admitted stages");
-        assert!(admitted_scene.shared_lamp_hits && !admitted_queues.solid && !admitted_queues.camera_boundary,
-            "two-lamp specular scene without boundary queues must admit shared_lamp_hits");
+        let metal = renderer.adapter_info.backend == wgpu::Backend::Metal;
+        assert!(admitted_scene.shared_lamp_hits == metal && !admitted_queues.solid && !admitted_queues.camera_boundary,
+            "a two-lamp specular scene without boundary queues replays lamp hits on Metal only");
         let trace = &mut installed.path.as_mut().expect("path pipeline").trace;
         assert!(trace.bank.is_none());
-        let expected_replay = {
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            {
-                let entries = super::TraceLayout::for_device(&renderer.device).map_err(anyhow::Error::msg)?;
-                let resolved = super::resolve_trace_layout(
-                    entries,
-                    admitted_scene.textures,
-                    admitted_scene.samplers,
-                    (renderer.device.features(), unsafe { renderer.device.as_hal::<wgpu::hal::api::Vulkan>() }
-                        .is_some_and(|hal| hal.variable_descriptor_count_enabled())),
-                    |desc| Ok(super::variable_descriptor_support(&renderer.device, desc)),
-                )?;
-                let key = crate::path_trace::LayoutKey(resolved.identity());
-                super::downgrade_unwarmed_lamp_replay(&renderer, &admitted_scene, &admitted_programs, key).is_none()
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            {
-                let _ = &admitted_programs;
-                true
-            }
-        };
-        assert_eq!(trace.shared_lamp_hits, expected_replay,
-            "installed Trace::shared_lamp_hits must match the selected replay mode");
+        assert_eq!(trace.shared_lamp_hits, metal, "installed Trace::shared_lamp_hits must match the admitted scene");
         trace.validate_interface_record()?;
-        if !trace.shared_lamp_hits {
-            // Plain-setup Vulkan reuses the warmed non-replay Surface, so lamp replay
-            // does not claim the interface record and boundary queues do not conflict.
+        if !metal {
+            // Without replay the boundary queues have the interface record to themselves.
             for (solid, camera_boundary) in [(true, false), (false, true)] {
                 trace.queues.solid = solid;
                 trace.queues.camera_boundary = camera_boundary;
@@ -6063,6 +6112,12 @@ mod tests {
             }
             assert!(jobs.iter().map(|(_, mode, _)| super::warm_priority(*mode)).is_sorted());
         }
+        // The two table variants of the first outputs are among the longest Metal builds.
+        let common = super::setup_jobs(wgpu::Backend::Metal, &[], false)?;
+        for mode in [super::MediumFirstOutputs::Coverage, super::MediumFirstOutputs::TriangleGuides] {
+            let place = common.iter().position(|(_, m, _)| *m == mode as u32).unwrap();
+            assert!(place < common.len() / 3, "stage {} starts at {place} of {}", mode as u32, common.len());
+        }
         Ok(())
     }
 
@@ -6178,13 +6233,12 @@ mod tests {
                         lamp_variants.push((scene.surface_calls.unwrap_or(false), scene.no_local_surface_sources, scene.shared_lamp_hits));
                     }
                     lamp_variants.sort_unstable();
-                    // Flat or tree is a runtime choice. Exhaustive setup (and Metal)
-                    // also warms lamp-hit replay and environment-only Surface recipes;
-                    // plain Vulkan setup warms only the general lamp class and reuses it.
-                    let mut expected = if backend == wgpu::Backend::Vulkan && !exhaustive {
-                        vec![(false, false, false)]
-                    } else {
-                        vec![(false, false, false), (false, false, true), (false, true, false)]
+                    // Flat or tree is a runtime choice. Exhaustive setup (and Metal) also
+                    // warms environment-only Surface recipes, and Metal lamp-hit replay.
+                    let mut expected = match (backend, exhaustive) {
+                        (wgpu::Backend::Metal, _) => vec![(false, false, false), (false, false, true), (false, true, false)],
+                        (_, true) => vec![(false, false, false), (false, true, false)],
+                        (_, false) => vec![(false, false, false)],
                     };
                     if backend == wgpu::Backend::Metal {
                         expected.extend([(true, false, false), (true, false, true), (true, true, false)]);
@@ -6521,14 +6575,13 @@ mod tests {
     }
 
     /// The fixed programs one installation renders with. Vulkan uses the general
-    /// lamp and Fresnel engines when an exact specialization is not warm.
+    /// Fresnel engine when an exact specialization is not warm.
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     fn installed_programs(backend: wgpu::Backend, target: &crate::slang_forward::PathTarget,
         scene: &crate::slang_forward::SlangScene, programs: &crate::programs::Programs, queues: super::StageQueues)
         -> anyhow::Result<Vec<(u32, String)>> {
         let mut scene = scene.clone();
         if backend == wgpu::Backend::Vulkan {
-            scene.shared_lamp_hits = false;
             scene = super::general_surface_scene(&scene, crate::slang_forward::SURFACE_STAGE, true);
         }
         let mut keys = Vec::new();
@@ -6794,7 +6847,7 @@ mod tests {
                 let (represents, stage): (fn(&crate::slang_forward::SlangScene) -> bool, u32) = match name.as_str() {
                     "spatial fog + spectral camera" => (|scene| scene.medium.as_ref().is_some_and(|m| m.spatial_majorants)
                         && scene.camera.as_ref().is_some_and(|c| c.sensor), 32),
-                    "lamp" => (|scene| scene.shared_lamp_hits, SURFACE_STAGE),
+                    "lamp" if backend == wgpu::Backend::Metal => (|scene| scene.shared_lamp_hits, SURFACE_STAGE),
                     "curves" => (|scene| scene.native_curves, SURFACE_STAGE),
                     "world fog" => (|scene| scene.medium.is_some(), SURFACE_STAGE),
                     "world fog + emitting field" => (|scene| scene.medium.is_some() && scene.path_field_sources,
@@ -7273,7 +7326,7 @@ mod tests {
         // A unit cube: 12 triangles over 8 corners, outward winding.
         let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let quads = |faces: &[[u32; 4]]| -> Vec<u32> {faces.iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).collect()};
-        let closed = |indices: &[u32]| closed_edges(triangles(indices));
+        let closed = |indices: &[u32]| closed_edges(indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]));
         let cube = quads(&faces);
         assert!(closed(&cube));
         // Material groups are checked together, including winding and duplicate faces.
@@ -7302,8 +7355,8 @@ mod tests {
             attributes: Default::default(),
         };
         let ranges = [
-            BoundaryRange { geometry: &geometry, start: 0, end: split, deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None },
-            BoundaryRange { geometry: &geometry, start: split, end: geometry.indices.len(), deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None },
+            BoundaryRange { geometry: &geometry, start: 0, end: split, deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None, mirrored: false },
+            BoundaryRange { geometry: &geometry, start: split, end: geometry.indices.len(), deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None, mirrored: false },
         ];
         let welds = std::collections::HashMap::from([(ranges[0].weld_address(), Default::default())]);
         (boundary_closure(&ranges, &welds).closed, welds.values().any(|w| w.get().is_some()))
@@ -9008,8 +9061,8 @@ mod tests {
         let stages_reflective_off = super::INSTALLED_STAGES.take().unwrap_or_default();
         assert!(!installed_reflective_off.photon_caustics,
             "conductor-only scene must not enable photon caustics when caustics.reflective=false");
-        assert!(stages_reflective_off.iter().any(|(scene, _, _)| scene.shared_lamp_hits),
-            "multi-light conductor scene should retain shared_lamp_hits when photon caustics are off");
+        assert_eq!(stages_reflective_off.iter().any(|(scene, _, _)| scene.shared_lamp_hits), renderer.adapter_info.backend == wgpu::Backend::Metal,
+            "without photon caustics a conductor under several lamps replays their hits on Metal only");
 
         let mut zero_glossy_settings = installed_slab.render.settings.clone();
         zero_glossy_settings.integrator.path_mut().unwrap().quality.bounces.glossy = 0;

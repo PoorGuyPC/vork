@@ -566,7 +566,7 @@ pub(super) use vork_media::{DecoderProcess, stop_decoders_for_exit};
 
 pub(super) mod pixels;
 use pixels::PixelInput;
-struct Session { _child: DecoderProcess, input: PixelInput, next: usize }
+struct Session { _child: DecoderProcess, input: PixelInput, next: usize, force_hd: bool }
 pub struct Video {
     pub(super) path: PathBuf,
     pub(super) revision: Arc<vork_media::MediaRevision>,
@@ -575,6 +575,8 @@ pub struct Video {
     pub(super) map_hdr: bool,
     transfer: String,
     matrix_unspecified: bool,
+    /// The matrix of pictures that name none.
+    untagged_matrix: vork_media::NativeMatrix,
     primaries: String,
     pub(super) index: Arc<vork_media::PictureIndex>,
     timebase: Rational,
@@ -687,6 +689,13 @@ impl MovieHeader {
             crate::warnings::approximated("movie_clean_aperture", serde_json::json!({"movie":path}),
                 format!("FFmpeg could not measure the clean aperture; using the {width}x{height} stream size may stretch the picture"));
         }
+        if let Some([w, h]) = header.streams.video()?.pixel_aspect {
+            let [width, height] = header.size;
+            let shown = (f64::from(width) * f64::from(w) / f64::from(h)).round();
+            crate::warnings::approximated("movie_pixel_aspect", serde_json::json!({"movie":path,"pixel_aspect":[w,h]}),
+                format!("movie {} stores {width}x{height} pixels that are {w}:{h}, not square, and is meant to be shown {shown}x{height}; vork reads its pixels as square, so the picture is stretched. \
+                    Convert it first: ffmpeg -i IN -vf scale=iw*sar:ih,setsar=1 OUT", path.display()));
+        }
         Ok(header)
     }
 
@@ -750,6 +759,7 @@ impl Video {
             path: self.path.clone(), revision: self.revision.clone(), opaque: self.opaque,
             alpha_decoder: self.alpha_decoder, map_hdr: self.map_hdr,
             transfer: self.transfer.clone(), primaries: self.primaries.clone(), matrix_unspecified: self.matrix_unspecified,
+            untagged_matrix: self.untagged_matrix,
             index: self.index.clone(), timebase: self.timebase.clone(), duration: self.duration.clone(),
             size: self.size, container_crop: self.container_crop.clone(),
             last_request: None, session: None, hardware: false, frames: Default::default(),
@@ -790,6 +800,7 @@ impl Video {
             path: revision.original().into(), revision, opaque, alpha_decoder: header.alpha_decoder, map_hdr: false,
             transfer: stream.color_transfer.as_deref().unwrap_or("").into(),
             primaries: stream.color_primaries.as_deref().unwrap_or("").into(), matrix_unspecified,
+            untagged_matrix: stream.untagged_matrix(),
             index, timebase, duration, size, container_crop: header.crop.clone(), last_request: None, session: None, hardware: false,
             #[cfg(vork_nvdecode)] nvidia: None,
             #[cfg(vork_nvdecode)] loss: Default::default(),
@@ -861,7 +872,12 @@ impl Video {
         })
     }
 
-    fn command(&self, anchor: Option<(usize, i64)>, canvas_filter: Option<&str>, hardware: bool, pipes: &vork_media::PixelPipes) -> Result<Command> {
+    pub(super) fn force_hd_default(&self, index: usize) -> Result<bool> {
+        Ok(!self.map_hdr && self.untagged_matrix == vork_media::NativeMatrix::Bt709
+            && self.index.matrix_unspecified_at(index)?)
+    }
+
+    fn command(&self, anchor: Option<(usize, i64)>, canvas_filter: Option<&str>, hardware: bool, force_hd: bool, pipes: &vork_media::PixelPipes) -> Result<Command> {
         let mut command = Self::decoder_command(self.alpha_decoder, hardware);
         if let Some((_,time))=anchor {
             // Ask the demuxer for the key at this absolute timestamp. Round
@@ -897,12 +913,13 @@ impl Video {
         let colour = mapped.as_deref().or(canvas_filter);
         // Keep the cropped picture on its native planes until after the aperture
         // is applied. Negotiating RGB first changes odd subsampled crop edges.
-        let crop_filter = self.container_crop.as_ref().and_then(ContainerCrop::picture).map(|frame| {
-            let mut filter = format!("format={}", frame.pixel_format);
-            if let Some(colour) = colour { filter.push(','); filter.push_str(colour); }
-            filter
-        });
-        pixels::configure(&mut command, &self.timebase, crop_filter.as_deref().or(colour), anchor.is_some(), pipes.records_url());
+        let crop = self.container_crop.as_ref().and_then(ContainerCrop::picture)
+            .map(|frame| format!("format={}", frame.pixel_format));
+        // VP9 resets decoder defaults. Apply this after decoding and only
+        // consume pictures whose indexed tag agrees with this pipe's mode.
+        let hd = force_hd.then_some("setparams=colorspace=bt709");
+        let filters: Vec<_> = [crop.as_deref(), hd, colour].into_iter().flatten().collect();
+        pixels::configure(&mut command, &self.timebase, &filters, anchor.is_some(), pipes.records_url());
         #[cfg(windows)]
         command.args(["-y", "-flush_packets", "1"]);
         // A seek can open on a resized keyframe. Rawvideo needs one fixed stride.
@@ -910,12 +927,12 @@ impl Video {
         command.args(["-f","rawvideo","-pix_fmt",if canvas_filter.is_some() {"rgba"} else {"rgba64le"},pipes.pixels_url()]);
         Ok(command)
     }
-    pub(super) fn start_pixels(&self, anchor: Option<(usize, i64)>, filter: Option<&str>, hardware: bool)
+    pub(super) fn start_pixels(&self, anchor: Option<(usize, i64)>, filter: Option<&str>, hardware: bool, force_hd: bool)
         -> Result<(DecoderProcess, PixelInput, usize)> {
         let mut landing = anchor.filter(|_| pixels::can_stamp_seek());
         loop {
             let pipes = vork_media::PixelPipes::new().context("create movie output pipes")?;
-            let command = self.command(landing, filter, hardware, &pipes)?;
+            let command = self.command(landing, filter, hardware, force_hd, &pipes)?;
             let (child, input, stamps) = pipes.start(command).context("start movie decoder")?;
             let next = landing.map_or(0, |(ordinal, _)| ordinal);
             let mut pixels = PixelInput::new(Box::new(input), stamps, &self.index, next, landing.is_some())?;
@@ -987,13 +1004,17 @@ impl Video {
         // For a reverse walk retain the next predicted request too. The existing
         // bounded frame owner holds those two frames, not the whole decoded GOP.
         let preceding=previous.filter(|&p|p>index).map(|p|index.saturating_sub(p-index));
+        let force_hd = self.force_hd_default(index)?;
+        if self.session.as_ref().is_some_and(|s| s.force_hd != force_hd) {
+            self.session = None;
+        }
         let anchor = if from_start { None } else { self.pixel_anchor(index, self.session.as_ref().map_or(0, |s| s.next))? };
         let start=anchor.map_or(0,|(i,_)|i);
         // A forward jump also seeks when its keyframe is beyond the live pipe.
         if self.session.as_ref().is_none_or(|s|s.next>index || s.next<start) {
             self.session = None;
-            let (child, input, next) = self.start_pixels(anchor, None, self.hardware)?;
-            self.session = Some(Session {_child:child,input,next});
+            let (child, input, next) = self.start_pixels(anchor, None, self.hardware, force_hd)?;
+            self.session = Some(Session {_child:child,input,next,force_hd});
         }
         // A read can consume a partial frame before failing. Retain the pipe
         // only after a complete request; every error drops and reaps it so the
@@ -1004,7 +1025,7 @@ impl Video {
         while session.next<=index {
             session.input.read_frame(&mut bytes).with_context(||format!("decode video {} frame {}; restore or re-encode the movie",self.path.display(),session.next))?;
             #[cfg(test)] {self.decoded+=1;}
-            if session.next==index || preceding==Some(session.next) {
+            if session.next==index || (preceding==Some(session.next) && self.force_hd_default(session.next)? == force_hd) {
                 let pixels=bytes.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect();
                 let image=Arc::new(image::DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(self.size[0],self.size[1],pixels).context("video frame size")?));
                 if session.next==index {result=Some(image.clone());}
@@ -1336,6 +1357,81 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn an_explicit_frame_matrix_overrides_the_hd_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut stream = Vec::new();
+        for matrix in ["unknown", "smpte170m"] {
+            let encoded = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                "color=red:size=1280x64:rate=10", "-frames:v", "40", "-pix_fmt", "yuv420p",
+                "-colorspace", matrix, "-c:v", "libx264", "-threads", "1", "-bf", "0", "-f", "h264", "-"]).output()?;
+            ensure!(encoded.status.success(), "encode {matrix}: {}", String::from_utf8_lossy(&encoded.stderr));
+            stream.extend(encoded.stdout);
+        }
+        let source = dir.path().join("mixed.h264");
+        std::fs::write(&source, stream)?;
+        let movie = dir.path().join("mixed.mkv");
+        ensure!(Command::new("ffmpeg").args(["-v", "error", "-r", "10", "-i"]).arg(source)
+            .args(["-c", "copy"]).arg(&movie).status()?.success(), "mux mixed-matrix stream");
+        let mut video = Video::open(&movie)?;
+        let mut canvas = crate::footage_canvas::CanvasDecoder::default();
+        // The same 601 red samples acquire green under the HD default.
+        // Their own 601 tag restores pure red in both output depths.
+        for (index, green) in [(0, true), (45, false)] {
+            let deep = video.frame_at(index, 2048)?.to_rgba16();
+            let flat = canvas.frame(&video, index, false, 2048)?;
+            assert_eq!(deep.get_pixel(0, 0)[1] > 10 * 257, green);
+            assert_eq!(flat.rgba_premul[1] > 10, green);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_untagged_hd_movie_vp9_reads_as_bt709() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("red.webm");
+        ensure!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+            "color=red:size=1280x64", "-frames:v", "1", "-c:v", "libvpx-vp9", "-threads", "1"])
+            .arg(&movie).status()?.success(), "encode untagged VP9");
+        let mut video = Video::open(&movie)?;
+        assert!(video.frame_at(0, 2048)?.to_rgba16().get_pixel(0, 0)[1] > 10 * 257);
+        let mut canvas = crate::footage_canvas::CanvasDecoder::default();
+        assert!(canvas.frame(&video, 0, false, 2048)?.rgba_premul[1] > 10);
+        Ok(())
+    }
+
+    #[test]
+    fn an_untagged_hd_movie_reads_as_bt709() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let run = |args: &[&str], input: Option<&Path>, output: &Path| -> Result<()> {
+            let mut command = Command::new("ffmpeg");
+            command.args(["-v", "error", "-y"]);
+            if let Some(input) = input { command.arg("-i").arg(input); }
+            ensure!(command.args(args).arg(output).status()?.success(), "encode {}", output.display());
+            Ok(())
+        };
+        // The same samples, with only the matrix named in the copies.
+        for (size, assumed, other) in [("1278x576", "6", "1"), ("1280x64", "1", "6"), ("64x578", "1", "6")] {
+            let untagged = dir.path().join(format!("{size}.mp4"));
+            run(&["-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=6"), "-frames:v", "2",
+                "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1"], None, &untagged)?;
+            let read = |path: &Path| -> Result<_> {
+                let mut video = Video::open(path)?;
+                let deep = video.frame_at(1, 2048)?.to_rgba16().into_raw();
+                let canvas = crate::footage_canvas::CanvasDecoder::default().frame(&video, 1, false, 2048)?;
+                Ok((deep, canvas.rgba_premul.to_vec()))
+            };
+            let tagged = |matrix: &str| -> Result<_> {
+                let path = dir.path().join(format!("{size}-{matrix}.mp4"));
+                run(&["-c", "copy", "-bsf:v", &format!("h264_metadata=matrix_coefficients={matrix}")], Some(&untagged), &path)?;
+                read(&path)
+            };
+            let pixels = read(&untagged)?;
+            assert!(pixels == tagged(assumed)?, "{size} read as matrix {assumed}");
+            assert!(pixels != tagged(other)?, "{size}, matrix {other} is a different picture");
+        }
+        Ok(())
+    }
+    #[test]
     fn failed_video_reads_restart_at_the_same_request() -> Result<()> {
         let root=std::env::temp_dir().join(format!("vork-footage-recovery-{}",std::process::id()));
         std::fs::create_dir_all(&root)?;
@@ -1371,7 +1467,7 @@ mod tests {
                     send.send(vork_media::PictureStamp::Displayed(pts))?;
                 }
                 let input = PixelInput::from_parts(Box::new(stdout), stamps, source.index.clone(), start, None);
-                source.session=Some(Session {_child:child,input,next:start});
+                source.session=Some(Session {_child:child,input,next:start,force_hd:false});
                 let error=source.frame_at(request,32).unwrap_err();
                 let failed_frame=start+length/frame_bytes;
                 assert!(error.to_string().contains(&format!("frame {failed_frame}")),"{error:#}");

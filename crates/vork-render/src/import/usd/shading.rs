@@ -56,13 +56,13 @@ impl Coordinates {
         }
         let connected = s.stage.connection(node, c"inputs:st", 0).is_some();
         if connected {
-            visible_loss(file, &s.paths[node], c"inputs:st",
+            loss(file, &s.paths[node], "inputs:st",
                 "Using the UsdUVTexture coordinate fallback. Bake the UV connection to primvars:st.");
             if let Some(st) = s.stage.numeric_components(node, c"inputs:st").with_context(location)?.and_then(pair) {
                 return Ok(Self::Authored(st));
             }
         } else if s.stage.authored(node, c"inputs:st") {
-            visible_loss(file, &s.paths[node], c"inputs:st",
+            loss(file, &s.paths[node], "inputs:st",
                 "Using the UsdUVTexture coordinate fallback. Author a finite float2 value.");
         }
         Ok(Self::SchemaFallback)
@@ -74,20 +74,16 @@ impl Coordinates {
         let mut field = c"inputs:st".to_owned();
         let mut transform = Affine2::IDENTITY;
         let mut visited = std::collections::HashSet::new();
-        while let Some(target) = stage.connection(node, &field, 0) {
-            let Some((path, port)) = target.rsplit_once('.') else { return Ok(None) };
-            let Some(&source) = s.ids.get(path) else { return Ok(None) };
-            if !visited.insert(target.clone()) {
+        loop {
+            let Some((end, port)) = s.source(node, &field) else { return Ok(None) };
+            if is_input(&port) {
+                (node, field) = (end, port);
+                break;
+            }
+            if port.as_c_str() != c"outputs:result" || !visited.insert(end) {
                 return Ok(None);
             }
-            node = source;
-            if port.starts_with("inputs:") {
-                field = std::ffi::CString::new(port)?;
-                continue;
-            }
-            if port != "outputs:result" {
-                return Ok(None);
-            }
+            node = end;
             match stage.token(node, c"info:id").as_deref() {
                 Some("UsdTransform2d") => {
                     transform *= transform_2d(s, node)?;
@@ -106,7 +102,7 @@ impl Coordinates {
                     if interface_value(s, node, c"inputs:varname", |stage, prim, field| Ok(stage.token(prim, field)))?.as_deref() == Some("st") {
                         return Ok(Some(Self::St { fallback, transform: transform.to_cols_array() }));
                     }
-                    visible_loss(file, &s.paths[texture], c"inputs:st",
+                    loss(file, &s.paths[texture], "inputs:st",
                         "Using the reader's fallback. This UV connection needs a reader for primvars:st.");
                     return Ok(Some(Self::ReaderFallback(fallback)));
                 }
@@ -145,29 +141,41 @@ fn transform_2d(s: &Scene, node: usize) -> Result<Affine2> {
     Ok(Affine2::from_scale_angle_translation(Vec2::from(scale), rotation.to_radians(), Vec2::from(translation)))
 }
 
-/// Follow interface connections before reading the terminal input's value.
+fn is_input(field: &CStr) -> bool {
+    field.to_bytes().starts_with(b"inputs:")
+}
+
+/// The value at the end of an input's interface connections. None when a shader
+/// computes it.
 fn interface_value<T>(
     s: &Scene,
-    mut node: usize,
+    node: usize,
     field: &CStr,
     read: impl FnOnce(&Stage, usize, &CStr) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    let mut field = field.to_owned();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(target) = s.stage.connection(node, &field, 0) {
-        let Some((path, input)) = target.rsplit_once('.') else {
-            return Ok(None);
-        };
-        if !input.starts_with("inputs:") || !visited.insert(target.clone()) {
-            return Ok(None);
-        }
-        let (Some(&source), Ok(input)) = (s.ids.get(path), std::ffi::CString::new(input)) else {
-            return Ok(None);
-        };
-        node = source;
-        field = input;
+    match s.source(node, field) {
+        Some((node, field)) if is_input(&field) => read(&s.stage, node, &field),
+        _ => Ok(None),
     }
-    read(&s.stage, node, &field)
+}
+
+/// An input's connected value, or the constant stored beside the connection.
+fn input_value<T>(
+    s: &Scene,
+    node: usize,
+    field: &CStr,
+    read: impl Fn(&Stage, usize, &CStr) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let value = interface_value(s, node, field, &read)?;
+    if value.is_some() { Ok(value) } else { read(&s.stage, node, field) }
+}
+
+fn number(s: &Scene, node: usize, field: &CStr) -> Option<f64> {
+    input_value(s, node, field, |stage, prim, field| Ok(stage.number(prim, field))).ok().flatten()
+}
+
+fn token(s: &Scene, node: usize, field: &CStr) -> Option<String> {
+    input_value(s, node, field, |stage, prim, field| Ok(stage.token(prim, field))).ok().flatten()
 }
 
 /// A UsdUVTexture's `inputs:sourceColorSpace`.
@@ -179,7 +187,7 @@ pub(crate) enum SourceColorSpace {
 }
 impl SourceColorSpace {
     fn of(s: &Scene, node: usize) -> Self {
-        match s.stage.token(node, c"inputs:sourceColorSpace").as_deref() {
+        match token(s, node, c"inputs:sourceColorSpace").as_deref() {
             None | Some("auto") => Self::Auto,
             Some("sRGB") => Self::Srgb,
             _ => Self::Raw,
@@ -282,7 +290,8 @@ impl Shading {
                     image::ImageFormat::Png => "image/png",
                     image::ImageFormat::Jpeg => "image/jpeg",
                     image::ImageFormat::OpenExr => "image/x-exr",
-                    _ => anyhow::bail!("package member is not PNG, JPEG or OpenEXR"),
+                    image::ImageFormat::Tiff => "image/tiff",
+                    _ => anyhow::bail!("package member is not PNG, JPEG, OpenEXR or TIFF"),
                 };
                 Ok((bytes, mime))
             });
@@ -318,10 +327,13 @@ impl Shading {
         input: &CStr,
         file: &Path,
     ) -> Option<(usize, usize, String)> {
-        let target = s.stage.connection(shader, input, 0)?;
-        let (path, output) = target.rsplit_once(".outputs:")?;
-        let id = *s.ids.get(path)?;
-        if s.stage.token(id, c"info:id").as_deref() != Some("UsdUVTexture") {
+        s.stage.connection(shader, input, 0)?;
+        let end = s.source(shader, input);
+        if end.as_ref().is_some_and(|(_, field)| is_input(field)) {
+            return None;
+        }
+        let texture = end.filter(|&(id, _)| s.stage.token(id, c"info:id").as_deref() == Some("UsdUVTexture"));
+        let Some((id, output)) = texture else {
             loss(
                 file,
                 &s.paths[shader],
@@ -329,7 +341,7 @@ impl Shading {
                 "Showing the Preview Surface input fallback. Bake this connection to a UV texture.",
             );
             return None;
-        }
+        };
         let image = self.image(s, id, file)?;
         let wrap = [c"inputs:wrapS", c"inputs:wrapT"].map(|field| wrap_mode(s, id, field, file));
         let texture = match self.texture_ids.get(&(image, wrap)) {
@@ -349,7 +361,7 @@ impl Shading {
                 self.textures.len() - 1
             }
         };
-        Some((texture, id, output.to_owned()))
+        Some((texture, id, output.to_str().ok()?.trim_start_matches("outputs:").to_owned()))
     }
 
     /// A texture connected to a colour input: its rgb output, with the node's
@@ -408,7 +420,7 @@ impl Shading {
     /// `read` channels must be finite.
     fn affine(&self, s: &Scene, node: usize, texture: usize, channel: u8, read: &[usize], file: &Path) -> Result<Option<TextureInput>> {
         let components = |field, default| -> Result<[f32; 4]> {
-            let values = s.stage.numeric_components(node, field)
+            let values = input_value(s, node, field, Stage::numeric_components)
                 .with_context(|| format!("read USD texture input on {}", s.paths[node]))?
                 .unwrap_or_default();
             Ok(std::array::from_fn(|i| values.get(i).map_or(default, |&v| v as f32)))
@@ -437,91 +449,133 @@ impl Shading {
     }
 
     pub fn material(&mut self, s: &Scene, prim: usize, file: &Path) -> Result<usize> {
-        let mut value = json!({"name":s.paths[prim],"extras":{"usd_path":s.paths[prim]}});
-        let source = s.stage.connection(prim, c"outputs:surface", 0);
-        if let Some(shader) = source
-            .as_deref()
-            .and_then(|t| t.split_once(".outputs:"))
-            .and_then(|(p, _)| s.ids.get(p))
-            .copied()
+        let mut value = json!({"name":s.paths[prim],"extras":{"usd_path":s.paths[prim]},
+            "pbrMetallicRoughness":crate::import::unauthored_surface([1.; 4])});
+        let preview = s
+            .source(prim, c"outputs:surface")
+            .filter(|&(shader, _)| s.stage.token(shader, c"info:id").as_deref() == Some("UsdPreviewSurface"));
+        if let Some((shader, _)) = preview {
+            self.preview_surface(s, shader, file, &mut value)?;
+        } else if let Some(output) = [
+            c"outputs:surface",
+            c"outputs:mtlx:surface",
+            c"outputs:mdl:surface",
+            c"outputs:ri:surface",
+            c"outputs:arnold:surface",
+        ]
+        .into_iter()
+        .find(|output| s.stage.connection(prim, output, 0).is_some())
         {
-            if s.stage.token(shader, c"info:id").as_deref() == Some("UsdPreviewSurface") {
-                let location = || format!("read USD shader input on {}", s.paths[shader]);
-                let mut inputs = TextureInputs {
-                    base_color: self.color_texture(s, shader, c"inputs:diffuseColor", file)?,
-                    emission_color: self.color_texture(s, shader, c"inputs:emissiveColor", file)?,
-                    geometry_opacity: self.scalar_texture(s, shader, c"inputs:opacity", file)?,
-                    specular_roughness: self.scalar_texture(s, shader, c"inputs:roughness", file)?,
-                    base_metalness: self.scalar_texture(s, shader, c"inputs:metallic", file)?,
-                    normal_coordinates: None,
-                };
-                let alpha = s
-                    .stage
-                    .number(shader, c"inputs:opacity")
-                    .unwrap_or(1.)
-                    .clamp(0., 1.);
-                let rgb = if inputs.base_color.is_some() {
-                    vec![1.; 3]
-                } else {
-                    s.stage
-                        .vec3(shader, c"inputs:diffuseColor").with_context(location)?
-                        .unwrap_or_else(|| vec![0.18; 3])
-                };
-                let mut pbr = json!({"baseColorFactor":[rgb[0],rgb[1],rgb[2],if inputs.geometry_opacity.is_some() {1.} else {alpha}],
-                    "metallicFactor":if inputs.base_metalness.is_some() {1.} else {s.stage.number(shader,c"inputs:metallic").unwrap_or(0.)},
-                    "roughnessFactor":if inputs.specular_roughness.is_some() {1.} else {s.stage.number(shader,c"inputs:roughness").unwrap_or(0.5)}});
-                if let Some(input) = &inputs.base_color {
-                    pbr["baseColorTexture"] = json!({"index":input.texture});
-                }
-                let sampled_opacity = inputs.geometry_opacity.is_some();
-                if let Some(input) = &inputs.emission_color {
-                    // The texture replaces the constant emission, as the
-                    // diffuse texture replaces the constant colour.
-                    value["emissiveTexture"] = json!({"index":input.texture});
-                    value["emissiveFactor"] = json!([1., 1., 1.]);
-                } else if let Some(color) = s.stage.vec3(shader, c"inputs:emissiveColor").with_context(location)? {
-                    value["emissiveFactor"] = json!(color);
-                }
-                if let Some(ior) = s.stage.number(shader, c"inputs:ior") {
-                    if ior.is_finite() && ior >= 1. {
-                        value["extensions"]["KHR_materials_ior"] = json!({"ior":ior});
-                    } else {
-                        loss(
-                            file,
-                            &s.paths[shader],
-                            "inputs:ior",
-                            &format!("Showing IOR 1.5 for ior {ior}. Use a finite ior of at least 1."),
-                        );
-                    }
-                }
-                value["pbrMetallicRoughness"] = pbr;
-                if let Some((index, node, _)) = self.texture(s, shader, c"inputs:normal", file) {
-                    inputs.normal_coordinates = Some(Coordinates::read(s, node, file)?);
-                    value["normalTexture"] = json!({"index":index});
-                }
-                value["extras"]["usd_textures"] = serde_json::to_value(inputs)?;
-                let threshold = s
-                    .stage
-                    .number(shader, c"inputs:opacityThreshold")
-                    .unwrap_or(0.);
-                if threshold > 0. {
-                    value["alphaMode"] = json!("MASK");
-                    value["alphaCutoff"] = json!(threshold);
-                } else if sampled_opacity || alpha < 1. {
-                    value["alphaMode"] = json!("BLEND");
-                }
-            } else {
-                loss(
-                    file,
-                    &s.paths[prim],
-                    "outputs:surface",
-                    "Showing a default material. Supply a universal UsdPreviewSurface or override this material.",
-                );
-            }
+            loss(
+                file,
+                &s.paths[prim],
+                output.to_str()?,
+                "Showing a default material. Supply a universal UsdPreviewSurface or override this material.",
+            );
         }
         let index = self.materials.len();
         self.materials.push(value);
         Ok(index)
+    }
+
+    fn preview_surface(&mut self, s: &Scene, shader: usize, file: &Path, value: &mut Value) -> Result<()> {
+        let location = || format!("read USD shader input on {}", s.paths[shader]);
+        let vec3 = |field: &CStr| input_value(s, shader, field, Stage::vec3).with_context(location);
+        let mut inputs = TextureInputs {
+            base_color: self.color_texture(s, shader, c"inputs:diffuseColor", file)?,
+            emission_color: self.color_texture(s, shader, c"inputs:emissiveColor", file)?,
+            geometry_opacity: self.scalar_texture(s, shader, c"inputs:opacity", file)?,
+            specular_roughness: self.scalar_texture(s, shader, c"inputs:roughness", file)?,
+            base_metalness: self.scalar_texture(s, shader, c"inputs:metallic", file)?,
+            normal_coordinates: None,
+        };
+        let alpha = number(s, shader, c"inputs:opacity").unwrap_or(1.).clamp(0., 1.);
+        let rgb = if inputs.base_color.is_some() {
+            vec![1.; 3]
+        } else {
+            vec3(c"inputs:diffuseColor")?.unwrap_or_else(|| vec![0.18; 3])
+        };
+        let mut pbr = json!({"baseColorFactor":[rgb[0],rgb[1],rgb[2],if inputs.geometry_opacity.is_some() {1.} else {alpha}],
+            "metallicFactor":if inputs.base_metalness.is_some() {1.} else {number(s,shader,c"inputs:metallic").unwrap_or(0.)},
+            "roughnessFactor":if inputs.specular_roughness.is_some() {1.} else {number(s,shader,c"inputs:roughness").unwrap_or(0.5)}});
+        if let Some(input) = &inputs.base_color {
+            pbr["baseColorTexture"] = json!({"index":input.texture});
+        }
+        let sampled_opacity = inputs.geometry_opacity.is_some();
+        if let Some(input) = &inputs.emission_color {
+            // The texture replaces the constant emission, as the
+            // diffuse texture replaces the constant colour.
+            value["emissiveTexture"] = json!({"index":input.texture});
+            value["emissiveFactor"] = json!([1., 1., 1.]);
+        } else if let Some(color) = vec3(c"inputs:emissiveColor")? {
+            value["emissiveFactor"] = json!(color);
+        }
+        if let Some(ior) = number(s, shader, c"inputs:ior") {
+            if ior.is_finite() && ior >= 1. {
+                value["extensions"]["KHR_materials_ior"] = json!({"ior":ior});
+            } else {
+                loss(
+                    file,
+                    &s.paths[shader],
+                    "inputs:ior",
+                    format!("Showing IOR 1.5 for ior {ior}. Use a finite ior of at least 1."),
+                );
+            }
+        }
+        value["pbrMetallicRoughness"] = pbr;
+        if let Some((index, node, _)) = self.texture(s, shader, c"inputs:normal", file) {
+            inputs.normal_coordinates = Some(Coordinates::read(s, node, file)?);
+            value["normalTexture"] = json!({"index":index});
+            for (field, expected) in [(c"inputs:scale", 2.), (c"inputs:bias", -1.)] {
+                let authored = input_value(s, node, field, Stage::numeric_components).with_context(location)?;
+                if authored.is_some_and(|v| v.iter().take(3).any(|v| (v - expected).abs() > 1e-6)) {
+                    loss(
+                        file,
+                        &s.paths[node],
+                        field.to_str()?,
+                        "Reading the normal map with scale 2 and bias -1. Bake another scale or a flipped axis into the image.",
+                    );
+                }
+            }
+        }
+        value["extras"]["usd_textures"] = serde_json::to_value(inputs)?;
+        let coat = number(s, shader, c"inputs:clearcoat").unwrap_or(0.);
+        if coat > 0. {
+            value["extensions"]["KHR_materials_clearcoat"] = json!({
+                "clearcoatFactor":coat.min(1.),
+                "clearcoatRoughnessFactor":number(s, shader, c"inputs:clearcoatRoughness").unwrap_or(0.01).clamp(0., 1.),
+            });
+        }
+        let threshold = number(s, shader, c"inputs:opacityThreshold").unwrap_or(0.);
+        if threshold > 0. {
+            value["alphaMode"] = json!("MASK");
+            value["alphaCutoff"] = json!(threshold);
+        } else if sampled_opacity || alpha < 1. {
+            value["alphaMode"] = json!("BLEND");
+        }
+        // The remaining inputs: say so where they would change the picture.
+        let computed = |field: &CStr| {
+            s.stage.connection(shader, field, 0).is_some()
+                && !s.source(shader, field).is_some_and(|(_, end)| is_input(&end))
+        };
+        let differs = |field: &CStr, neutral: f64| number(s, shader, field).is_some_and(|v| v != neutral);
+        for (field, lost, shown) in [
+            (c"inputs:useSpecularWorkflow", differs(c"inputs:useSpecularWorkflow", 0.),
+                "Showing the metallic workflow without specularColor. Convert the material to metallic and roughness."),
+            (c"inputs:clearcoat", computed(c"inputs:clearcoat"),
+                "Showing the constant clearcoat. Use a constant, or override the material."),
+            (c"inputs:clearcoatRoughness", computed(c"inputs:clearcoatRoughness"),
+                "Showing the constant clearcoat roughness. Use a constant, or override the material."),
+            (c"inputs:occlusion", computed(c"inputs:occlusion") || differs(c"inputs:occlusion", 1.),
+                "Showing the material without baked occlusion. vork computes ambient occlusion from the scene."),
+            (c"inputs:displacement", computed(c"inputs:displacement") || differs(c"inputs:displacement", 0.),
+                "Showing the undisplaced surface. Bake the displacement into the mesh."),
+        ] {
+            if lost {
+                loss(file, &s.paths[shader], field.to_str()?, shown);
+            }
+        }
+        Ok(())
     }
 
     /// A material can be bound to geometry with or without st, and to both
@@ -568,9 +622,7 @@ impl Shading {
                 "name": format!("Display color #{index}"),
                 "doubleSided": double_sided,
                 "alphaMode": if blend { "BLEND" } else { "OPAQUE" },
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": rgba, "metallicFactor": 0., "roughnessFactor": 0.5
-                }
+                "pbrMetallicRoughness": crate::import::unauthored_surface(rgba)
             }));
             index
         })
@@ -582,7 +634,7 @@ impl Shading {
 /// (image files carry no wrap metadata vork reads); `black` has no glTF or GPU
 /// sampler form and clamps to the edge, with a warning.
 fn wrap_mode(s: &Scene, node: usize, field: &CStr, file: &Path) -> u32 {
-    match s.stage.token(node, field).as_deref() {
+    match token(s, node, field).as_deref() {
         None | Some("useMetadata" | "repeat") => REPEAT,
         Some("clamp") => CLAMP_TO_EDGE,
         Some("mirror") => MIRRORED_REPEAT,

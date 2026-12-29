@@ -49,6 +49,10 @@ fn deform(
         "morph count differs from positions"
     );
     let count = sets.len().max(1);
+    // Influences, and the points before and after deformation.
+    crate::import::memory::admit("Deformed mesh", &[
+        (positions.len().saturating_mul(count), std::mem::size_of::<crate::animation::Influence>()), (positions.len(), 2 * 12),
+    ])?;
     let mut influences = Vec::with_capacity(positions.len() * count);
     for i in 0..positions.len() {
         if sets.is_empty() {
@@ -87,7 +91,9 @@ impl<'a> ImportedPrimitive<'a> {
         let flat = reader.read_normals().is_none();
         let targets = reader.read_morph_targets();
         let target_count = targets.len();
-        let mut morphs = Vec::new();
+        let deltas = triangles.positions.len().saturating_mul(target_count);
+        crate::import::memory::admit(format_args!("Primitive {} morph targets", primitive.index()), &[(deltas, 12)])?;
+        let mut morphs = Vec::with_capacity(deltas);
         for (delta, _, _) in targets {
             if let Some(delta) = delta {
                 ensure!(
@@ -117,6 +123,7 @@ impl<'a> ImportedPrimitive<'a> {
     /// in the mesh's local space and the caller applies the placement.
     pub fn points(
         &mut self,
+        file: &std::path::Path,
         buffers: &[gltf::buffer::Data],
         weights: &[f32],
         palette: Option<&[Mat4]>,
@@ -132,9 +139,10 @@ impl<'a> ImportedPrimitive<'a> {
         let weights: Vec<_> = (0..self.target_count)
             .map(|target| weights.get(target).copied().unwrap_or(0.))
             .collect();
-        let sets = if palette.is_some() {
+        let sets = if let Some(matrices) = palette {
             if self.skin.is_none() {
-                self.skin = Some(read_skin_columns(&self.primitive, buffers)?);
+                self.skin = Some(crate::import::SkinRows::read(file, &self.primitive, buffers, positions.len(),
+                    &self.triangles.indices, matrices.len())?.sets);
             }
             self.skin.as_deref().unwrap()
         } else {
@@ -149,38 +157,6 @@ impl<'a> ImportedPrimitive<'a> {
         )?;
         Ok((Cow::Owned(positions), &self.triangles.indices))
     }
-}
-
-fn read_skin_columns(
-    primitive: &gltf::Primitive<'_>,
-    buffers: &[gltf::buffer::Data],
-) -> Result<SkinColumns> {
-    let count = primitive
-        .attributes()
-        .filter_map(|(semantic, _)| match semantic {
-            gltf::Semantic::Joints(i) => Some(i + 1),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    ensure!(count > 0, "skinned mesh requires joint influences");
-    let reader = primitive.reader(|b| Some(&buffers[b.index()]));
-    (0..count)
-        .map(|i| {
-            let joints = reader
-                .read_joints(i)
-                .context("missing JOINTS set")?
-                .into_u16()
-                .map(|v| v.map(u32::from))
-                .collect();
-            let weights = reader
-                .read_weights(i)
-                .context("missing WEIGHTS set")?
-                .into_f32()
-                .collect();
-            Ok((joints, weights))
-        })
-        .collect()
 }
 
 impl CpuScene {
@@ -524,7 +500,9 @@ impl CpuScene {
                 self.displacement(name)?;
             }
             let mut primitive = ImportedPrimitive::read(primitive, &imported.buffers)?;
+            let NodeKind::Asset { file, .. } = &self.nodes[self.assets[asset].owner].node.kind else { anyhow::bail!("expected an asset owner") };
             let (points, indices) = primitive.points(
+                std::path::Path::new(file),
                 &imported.buffers,
                 &sampled.weights[local],
                 palette.as_deref(),

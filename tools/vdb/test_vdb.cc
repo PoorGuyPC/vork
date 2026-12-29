@@ -308,6 +308,44 @@ int main(int argc, char** argv) {
             write_bytes(sib_path, m);
         }
 
+        // 12. An upper node that ends after its masks: the child mask is set, but the slots still
+        // hold the background, which a destructor would free as a child node.
+        {
+            auto half = openvdb::FloatGrid::create(1.5f);
+            half->setName("density");
+            half->setTransform(openvdb::math::Transform::createLinearTransform(0.25));
+            half->tree().setValue(openvdb::Coord(0, 0, 0), 1.0f);
+            const auto half_path = out / "half-read-node.vdb";
+            {
+                openvdb::io::File f(half_path.string());
+                f.setCompression(openvdb::io::COMPRESS_BLOSC | openvdb::io::COMPRESS_ACTIVE_MASK);
+                f.write(openvdb::GridPtrVec{half});
+                f.close();
+            }
+            auto m = read_bytes(half_path);
+            size_t q = 57;
+            auto skip_meta = [&] {
+                uint32_t n = 0; std::memcpy(&n, m.data() + q, 4); q += 4;
+                for (uint32_t i = 0; i < 3 * n; ++i) {
+                    uint32_t len = 0; std::memcpy(&len, m.data() + q, 4); q += 4 + len;
+                }
+            };
+            auto skip_str = [&] { uint32_t len = 0; std::memcpy(&len, m.data() + q, 4); q += 4 + len; };
+            skip_meta();
+            q += 4; // gridCount
+            skip_str(); skip_str(); skip_str(); // name, type, parent
+            int64_t pos = 0; std::memcpy(&pos, m.data() + q, 8);
+            q = size_t(pos) + 4; // compression
+            skip_meta();
+            skip_str(); // transform map type
+            q += 120 + 4 + 4 + 4 + 4 + 12; // map, bufferCount, background, numTiles, numChildren, origin
+            q += 2 * 4096; // child and value masks of the 32^3 node
+            if (q + 9 > m.size()) throw std::runtime_error("half-read-node: unexpected layout");
+            m[q] = 6; // all values follow
+            std::memset(m.data() + q + 1, 0, 8); // in an empty chunk
+            write_bytes(half_path, m);
+        }
+
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "vork-vdb-testgen: " << e.what() << '\n';

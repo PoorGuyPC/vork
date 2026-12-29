@@ -419,10 +419,16 @@ bool transparent_slot(uint at) {
 SurfaceTriangle slot_triangle(uint at) {
     return surface_triangle<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),slot_draw(at),slot_key(at).y,slot_object(at));
 }
+struct StoredSlotCoverage : ISlotCoverage {
+    uint at;uint masks;
+    __init(uint at,uint masks) {this.at=at;this.masks=masks;}
+    uint words() {return masks;}
+    uint word(uint index) {return coverage_word(at,index);}
+};
 // The slot's surface where the camera ray through `position` (pixels) meets its
 // triangle; the slot's shading state follows that point.
 #ifndef VORK_CAMERA_CLASSIFY
-HitSurface slot_surface<V:IVariant,P:IProgram,let decode_table:bool=true>(SurfaceTriangle st, uint at, uint2 pixel, float2 position, uint2 size, out float2 b, out float ray_distance) {
+HitSurface slot_surface<V:IVariant,P:IProgram,let decode_table:bool=true>(SurfaceTriangle st, uint at, bool layer, uint2 pixel, float2 position, uint2 size, out float2 b, out float ray_distance) {
     ray_distance=0.;
     shading_lens=float2(0.);
     if (frame.post.w>0.) {
@@ -451,15 +457,30 @@ HitSurface slot_surface<V:IVariant,P:IProgram,let decode_table:bool=true>(Surfac
         if(refracting && !root.found) {
             HitSurface absent={};absent.s.discarded=true;return absent;
         }
-        var h=field_surface<V,P>(st.t.object,root,direction,float2(2.)/float2(size),Lobe(0u,0.));
+        var h=field_surface<V,P>(st.t.object,root,direction,float2(2.)/float2(size),Lobe(0u,0.),slot_opacity_use(layer,false));
         h.v.position.xy=position;
         shading_key=at;shading_pixel=pixel;shading_position=position;shading_point=h.v.world;shading_dx=h.k.position_dx;shading_dy=h.k.position_dy;
         shading_size=size;shading_face=h.face;surface_aovs=h.s.aovs;
         return h;
     }
-    b=triangle_barycentrics(origin,direction,st.p0,st.p1,st.p2);
-    let footprint=shading_sample==0xffffffffu ? shading_footprint : float3(0.);
-    var h=triangle_surface<V,P,decode_table>(st.t,st.primitive,b,direction,float2(2.)/float2(size),Lobe(0u,0.),footprint);
+    var footprint=shading_sample==0xffffffffu ? shading_footprint : float3(0.);
+    HitSurface h;
+    for(uint attempt=0u;attempt<2u;attempt++) {
+        b=triangle_barycentrics(origin,direction,st.p0,st.p1,st.p2);
+        h=triangle_surface<V,P,decode_table>(st.t,st.primitive,b,direction,float2(2.)/float2(size),Lobe(0u,0.),footprint,slot_opacity_use(layer,attempt!=0u));
+#ifndef VORK_CAMERA_PREPARED
+        if(P.surface && slot_missed(h.k,h.s.closure.geometry_opacity)) {
+            footprint=float3(0.);
+            if(shading_sample==0xffffffffu) {
+                let index=first_covered_sample(StoredSlotCoverage(at,shading_masks));
+                position=sample_position(pixel,visibility_lattice(index)-.5);
+                camera_ray(position,size,sample_lens(index),origin,direction);
+            }
+            continue;
+        }
+#endif
+        break;
+    }
     // Its camera pixel position, as SV_Position's xy (thin-walled screen refraction reads it).
     h.v.position.xy=position;
     shading_key=at;shading_pixel=pixel;shading_position=position;shading_point=h.v.world;shading_dx=h.k.position_dx;shading_dy=h.k.position_dy;
@@ -1990,7 +2011,7 @@ void evaluate_slot<S:IEvaluationSink,V:IVariant,P:IProgram,let decode_table:bool
     }
     var result=(EvaluatedSlot)0;
     float2 barycentrics;float ray_distance;
-    let hsurf=slot_surface<V,P,decode_table>(st,at,pixel,position,size,barycentrics,ray_distance);
+    let hsurf=slot_surface<V,P,decode_table>(st,at,transparent,pixel,position,size,barycentrics,ray_distance);
     let opacity=hsurf.s.closure.geometry_opacity*objects[st.t.object].opacity.x;
     let replaced=V.has_lit && P.lit && P.lit_material(hsurf.v);
     if(transparent && (hsurf.s.discarded || opacity<=0.)) {if(!later) {sink.deliver(result);}return;}
@@ -2030,14 +2051,15 @@ void evaluate_slot<S:IEvaluationSink,V:IVariant,P:IProgram,let decode_table:bool
             }
         }
 #endif
-        result.response=surface_radiance<V,SlotShadows<V>,P,decode_table>(hsurf.v,hsurf.entering,hsurf.k,hsurf.s,hit_site(hsurf.v,hsurf.k,hsurf.face,pixel,lighting_sample(),false,true),result.diffusion,transparent && !replaced);
+        let site=hit_site(hsurf.v,hsurf.k,hsurf.face,pixel,lighting_sample(),false,true);
+        result.response=surface_radiance<V,SlotShadows<V>,P,decode_table>(hsurf.v,hsurf.entering,hsurf.k,hsurf.s,site,result.diffusion,transparent && !replaced);
 #ifndef VORK_NO_SPATIAL_LIGHTING
         capture_camera_visibility=false;
 #endif
     }
     result.world=hsurf.v.world;result.geometric=hsurf.face;result.barycentrics=barycentrics;result.ray_distance=ray_distance;
     if(transparent) {
-        let alpha=select(material_records[material_record(st.t.object)].extra.y>0.,opacity,objects[st.t.object].opacity.x);
+        let alpha=select(material_coverage(material_record(st.t.object)).partial(),opacity,objects[st.t.object].opacity.x);
         result.alpha=float4(result.response.color+transport,alpha);
         result.response.baseline.diffuse=receiver_ambient;result.response.diffuse=receiver_diffuse;
     }
@@ -2263,10 +2285,6 @@ bool composition_before(uint a,uint b) {
     return before(RayOrder(asfloat(composition_order[composition_word(a,0u)]),slot_key(composition_slot(a))),
                   RayOrder(asfloat(composition_order[composition_word(b,0u)]),slot_key(composition_slot(b))));
 }
-uint first_covered_sample(uint at,SlotLayout layout) {
-    for(uint word=0u;word<layout.masks;word++) {let bits=coverage_word(at,word);if(bits!=0u) {return word*32u+firstbitlow(bits);}}
-    return 0xffffffffu;
-}
 // One composited layer of one sample: its camera-ray order, slot and evaluation.
 struct CompositionCandidate {RayOrder order;uint at;uint index;};
 // Whether slot `at` is a composited layer of `sample`. When composition keeps
@@ -2278,7 +2296,7 @@ VORK_CAMERA_NOINLINE bool composition_candidate(uint at,SlotLayout layout,uint s
     let shared=!per_sample(at);
     let index=evaluation_index(at,shared ? 0xffffffffu : sample);
     if(index>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {return false;}
-    if(weights && (!shared || sample==first_covered_sample(at,layout))) {set_composition_weight(index,float2(0.));}
+    if(weights && (!shared || sample==first_covered_sample(StoredSlotCoverage(at,layout.masks)))) {set_composition_weight(index,float2(0.));}
     // Hidden scene-continuation suffixes and rejected opacity already
     // have exact zero records. They cannot affect composition order.
     if(evaluation_alpha(index)<=0.) {return false;}

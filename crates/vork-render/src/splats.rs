@@ -241,7 +241,8 @@ fn prepare_proxies(scene: &mut Scene, base: &Path, available: u64) -> Result<()>
 
     let inputs = &crate::asset_revision::SourceFiles::for_scene(scene);
     let requested = attributes::names(scene)?;
-    let mut color_attribute = String::from("Gaussian colour");
+    // Only the default material reads it. The underscore says that a scene's own material need not.
+    let mut color_attribute = String::from("_Gaussian colour");
     while requested.contains(&color_attribute) { color_attribute.push('_'); }
     let fields = scene.fields_mut();
     let mesh = unique(&fields.geometry, "Gaussian proxy".into());

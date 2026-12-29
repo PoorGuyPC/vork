@@ -58,7 +58,7 @@ impl Args {
                 vork_std::environment::prepare(argument, read, write)?
             }
         } else if self.function == "expand" {
-            let mut document = serde_json::from_str(argument)?;
+            let mut document = vork_scene::diagnostics::read_options(argument.as_bytes())?;
             vork_render::expand_standard_geometry(&mut document, &std::env::current_dir()?)?;
             serde_json::to_string(&document)?
         } else if self.function == "geo/terrain" {
@@ -157,7 +157,7 @@ impl GeoArgs {
             GeoBuilder::Scatter(args) => ("scatter", args),
         };
         let result = evaluate_argument("geo", function, &argument.argument, |arg| {
-            let mut options: serde_json::Value = serde_json::from_str(arg)?;
+            let mut options = vork_scene::diagnostics::read_options(arg.as_bytes())?;
             let fields = options.as_object_mut().context("supply builder options as a JSON object")?;
             let expected_scene = r#"scene must be a v2 scene document with "version": 2 and a "nodes" array (which can be empty)"#;
             let (scene, base) = if let Some(path) = &argument.scene {
@@ -165,7 +165,7 @@ impl GeoArgs {
                 let path = std::path::absolute(path)?;
                 let bytes = std::fs::read(&path)
                     .with_context(|| format!("read geo scene file {path:?}"))?;
-                let scene = serde_json::from_str(decode(&bytes)?)
+                let scene = vork_scene::diagnostics::read_options(decode(&bytes)?.as_bytes())
                     .with_context(|| format!("invalid JSON in geo scene file {path:?}"))?;
                 (scene, path.parent().context("scene file must have a parent directory")?.to_owned())
             } else {

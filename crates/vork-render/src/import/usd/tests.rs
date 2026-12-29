@@ -361,7 +361,7 @@ fn usd_audit275_warns_when_an_empty_instancer_gains_members() -> Result<()> {
     let notices = warnings.snapshot();
     assert!(
         notices.iter().any(|warning| {
-            warning.code == "usd_import"
+            warning.code == "asset_import"
                 && warning.requested["path"] == "/Scatter"
                 && warning.requested["field"] == "positions"
                 && warning.dropped.contains("point membership changes")
@@ -586,7 +586,7 @@ fn usd_unusable_polygons_drop_with_one_warning_per_prim() -> Result<()> {
     let notices = warnings
         .snapshot()
         .into_iter()
-        .filter(|warning| warning.code == "usd_import")
+        .filter(|warning| warning.code == "asset_import")
         .collect::<Vec<_>>();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].requested["path"], "/Root/Faces");
@@ -861,6 +861,23 @@ fn missing_package_images_warn_for_each_authoring_layer() -> Result<()> {
     Ok(())
 }
 
+/// `packaged_tiff.usdz` holds a TIFF with a red and a blue pixel.
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn a_packaged_tiff_is_read_as_a_texture() -> Result<()> {
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let asset = fixture("packaged_tiff.usdz", include_bytes!("tests/packaged_tiff.usdz"))?;
+    let image = asset.images().next().context("missing packaged image")?;
+    let source = image.source();
+    let gltf::image::Source::View { view, .. } = &source else { anyhow::bail!("packaged image outside the asset") };
+    let encoded = &asset.blob.as_ref().context("missing asset data")?[view.offset()..][..view.length()];
+    let pixels = crate::materials::decode_image_bytes(&source, encoded, 64)?;
+    assert_eq!((pixels.width, pixels.height, &pixels.pixels[..]), (2, 1, &[255, 0, 0, 0, 0, 255][..]));
+    assert!(warnings.snapshot().is_empty(), "{:?}", warnings.snapshot());
+    Ok(())
+}
+
 /// Audit 090b-8, 9 and 10: the diffuse texture keeps its scale and bias, an
 /// emissive texture is read, and each texture node keeps its wrap modes.
 #[test]
@@ -960,7 +977,7 @@ fn usd_audit090i_preview_surface_ior_is_forwarded() -> Result<()> {
     let notices = warnings
         .snapshot()
         .into_iter()
-        .filter(|warning| warning.code == "usd_import")
+        .filter(|warning| warning.code == "asset_import")
         .collect::<Vec<_>>();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].requested["path"], "/Thin/Preview");
@@ -1080,7 +1097,7 @@ fn subdivided(
     let vertices = reader.read_positions().unwrap().collect::<Vec<_>>();
     let positions = reader.read_indices().unwrap().into_u32().map(|i| vertices[i as usize]).collect();
     let messages = warnings.snapshot().into_iter()
-        .filter(|notice| notice.code == "usd_subdivision")
+        .filter(|notice| notice.requested["field"] == "subdivisionScheme")
         .map(|notice| {
             assert_eq!(notice.requested["path"], "/Cage");
             notice.dropped
@@ -1394,7 +1411,7 @@ fn usd_skel_bar_bends_at_start_middle_and_end() -> Result<()> {
     let asset = fixture("skel_bar.usda", refined.as_bytes())?;
     drop(scope);
     // Refined weights are an approximation of skinning the cage; it is named.
-    let named = warnings.snapshot().into_iter().filter(|n| n.code == "usd_subdivision").collect::<Vec<_>>();
+    let named = warnings.snapshot().into_iter().filter(|n| n.requested["field"] == "subdivisionScheme").collect::<Vec<_>>();
     assert!(named.len() == 1 && named[0].dropped.contains("skinning before subdivision"), "{named:?}");
     let poses = posed_points(&asset, &file, &[0., 1.])?;
     let primitive = asset.meshes().next().unwrap().primitives().next().unwrap();
@@ -1540,7 +1557,7 @@ fn usd_skel_resolves_inherited_binding_joint_order_and_inbetweens() -> Result<()
     let notices = warnings
         .snapshot()
         .into_iter()
-        .filter(|w| w.code == "usd_import")
+        .filter(|w| w.code == "asset_import")
         .collect::<Vec<_>>();
     assert!(
         notices.iter().any(|n| n.requested["path"] == "/Loose"
@@ -1736,7 +1753,7 @@ fn usd_import_notices(warnings: &crate::warnings::Collector, field: &str) -> Vec
     warnings
         .snapshot()
         .into_iter()
-        .filter(|n| n.code == "usd_import" && n.requested["field"] == field)
+        .filter(|n| n.code == "asset_import" && n.requested["field"] == field)
         .map(|n| n.dropped)
         .collect()
 }
@@ -2151,7 +2168,7 @@ def PointInstancer "Scatter" {
             ("/B", "ColorSpaceAPI"),
             ("/Hidden/Prototype", "ShadowAPI"),
         ]) {
-            assert_eq!(warning.code, "usd_import");
+            assert_eq!(warning.code, "asset_import");
             assert!(warning.requested["file"].as_str().unwrap().ends_with(file));
             assert_eq!(warning.requested["path"], path);
             assert_eq!(warning.requested["field"], api);
@@ -2270,7 +2287,7 @@ def Mesh "Nonfinite" {{
         assert_eq!(normals.count(), 98);
         let messages = warnings.snapshot();
         let matching = messages.iter()
-            .filter(|n| n.code == "usd_invalid_normals" && n.requested["path"] == path)
+            .filter(|n| n.dropped.contains("invalid USD normals") && n.requested["path"] == path)
             .collect::<Vec<_>>();
         assert_eq!(matching.len(), 1, "{path} {messages:?}");
         assert_eq!(matching[0].requested["field"], field);
@@ -2378,7 +2395,7 @@ fn usd_polygon_invalid_normals_warn_and_keep_the_cage() -> Result<()> {
         assert!(primitive.get(&gltf::Semantic::Normals).is_none());
         let messages = warnings.snapshot();
         assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0].code, "usd_invalid_normals");
+        assert!(messages[0].dropped.contains("invalid USD normals"));
         assert_eq!(messages[0].requested["field"], field);
     }
     Ok(())
@@ -2417,12 +2434,12 @@ def Xform "Second" (instanceable = true
         let notices = warnings.snapshot();
         assert_eq!(notices.len(), 4, "{notices:?}");
         for path in ["/First/Mesh", "/Second/Mesh"] {
-            for (code, field, reason) in [
-                ("usd_import", "faceVertexIndices", "degenerate"),
-                ("usd_subdivision", "subdivisionScheme", "unsupported"),
+            for (field, reason) in [
+                ("faceVertexIndices", "degenerate"),
+                ("subdivisionScheme", "unsupported"),
             ] {
                 assert_eq!(notices.iter().filter(|notice| {
-                    notice.code == code && notice.requested["file"] == json!(file)
+                    notice.code == "asset_import" && notice.requested["file"] == json!(file)
                         && notice.requested["path"] == path
                         && notice.requested["field"] == field && notice.dropped.contains(reason)
                 }).count(), 1, "{notices:?}");
@@ -2482,7 +2499,7 @@ def Mesh "Surface" {{
         Some(false), &Default::default(), &options, &options.opened, &mut timing,
     )?;
     let messages = warnings.snapshot();
-    let subdivision: Vec<_> = messages.iter().filter(|n| n.code == "usd_subdivision").collect();
+    let subdivision: Vec<_> = messages.iter().filter(|n| n.requested["field"] == "subdivisionScheme").collect();
     assert_eq!(subdivision.len(), 1, "{messages:?}");
     assert!(subdivision[0].dropped.contains("simulation-bound"), "{messages:?}");
     Ok(())
@@ -2657,5 +2674,55 @@ fn usd_missing_image_reports_its_opinion_layer_path() -> Result<()> {
         assert_eq!(warnings.snapshot().last().unwrap().requested["file"], json!(layer.join("textures").join(name)));
     }
     assert_eq!(warnings.snapshot().len(), 2);
+    Ok(())
+}
+
+/// Values and textures reached through a material's interface and a node graph's
+/// outputs, constant clearcoat, and a report for each input that is left out.
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn preview_surface_inputs_are_followed_carried_or_reported() -> Result<()> {
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let asset = fixture("surface_inputs.usda", include_bytes!("tests/surface_inputs.usda"))?;
+    let material = |name: &str| asset.materials().find(|m| m.name() == Some(name)).unwrap();
+
+    let through = material("/Through");
+    let pbr = through.pbr_metallic_roughness();
+    assert_eq!((pbr.metallic_factor(), pbr.roughness_factor()), (1., 0.25));
+    let color = texture_inputs(&through)?.base_color.context("diffuse texture")?;
+    let texture = asset.textures().nth(color.texture).context("texture")?;
+    let gltf::image::Source::Uri { uri, .. } = texture.source().source() else { panic!("embedded image") };
+    assert!(uri.ends_with("/color.png"), "{uri}");
+    assert_eq!(color.scale, [0.5, 0.5, 0.5, 1.]);
+    assert!(matches!(color.coordinates, Coordinates::St { .. }), "{:?}", color.coordinates);
+    let coat = through.extension_value("KHR_materials_clearcoat").context("clearcoat")?;
+    assert_eq!(coat, &json!({"clearcoatFactor": 0.5, "clearcoatRoughnessFactor": 0.01}));
+    assert!(asset.document.extensions_used().any(|name| name == "KHR_materials_clearcoat"));
+
+    // A material whose surface cannot be read, and a mesh without any material.
+    let bare = asset.nodes().find(|n| n.name() == Some("/Bare")).unwrap().mesh().unwrap();
+    for material in [material("/MaterialX"), bare.primitives().next().unwrap().material()] {
+        let pbr = material.pbr_metallic_roughness();
+        assert_eq!((pbr.metallic_factor(), pbr.roughness_factor()), (0., 0.5), "{:?}", material.name());
+    }
+
+    let mut reported: Vec<_> = warnings.snapshot().into_iter().map(|warning| {
+        assert_eq!(warning.code, "asset_import");
+        let field = |key: &str| warning.requested[key].as_str().unwrap().to_owned();
+        (field("path"), field("field"))
+    }).collect();
+    reported.sort();
+    let expected = [
+        ("/Eye", "Camera"),
+        ("/Hair", "BasisCurves"),
+        ("/Lamp", "SphereLight"),
+        ("/Left/Bumps", "inputs:scale"),
+        ("/Left/Preview", "inputs:displacement"),
+        ("/Left/Preview", "inputs:occlusion"),
+        ("/Left/Preview", "inputs:useSpecularWorkflow"),
+        ("/MaterialX", "outputs:mtlx:surface"),
+    ].map(|(path, field)| (path.to_owned(), field.to_owned()));
+    assert_eq!(reported, expected);
     Ok(())
 }

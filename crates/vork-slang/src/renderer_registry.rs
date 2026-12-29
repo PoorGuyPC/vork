@@ -211,6 +211,8 @@ constants! {
     REG_COMPUTE_TILE: u32 = 8u32 => "u32";
     // quality/performance setting: existing deformation workgroup width.
     REG_DEFORM_GROUP: u32 = common::DEFORM_GROUP as u32 => "u32";
+    // derived: the largest workgroup count per dimension every GPU takes.
+    REG_DISPATCH_ROW: u32 = common::DISPATCH_ROW as u32 => "u32";
     // derived: packed Vertex ABI has 3 position + 3 normal + 4 UV + 2 padding + 4 colour + 4 tangent floats.
     REG_VERTEX_FLOATS: u32 = 20u32 => "u32";
     // derived: four columns of four floats in a joint matrix.

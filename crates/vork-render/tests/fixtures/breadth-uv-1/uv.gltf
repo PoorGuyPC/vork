@@ -338,8 +338,8 @@
           "extensions": {
             "KHR_texture_transform": {
               "offset": [
-                1,
-                0
+                0,
+                1
               ],
               "rotation": 1.5707963267948966,
               "scale": [

@@ -243,13 +243,17 @@ pub fn read_document(bytes: &[u8]) -> anyhow::Result<Value> {
 
 /// JSON text as a value, however deeply it nests. The reader's own nesting limit is off: the limit a document
 /// has is [`too_deep`]'s, checked first, and the thread reading it has the stack for that depth
-/// ([`super::LOAD_STACK_BYTES`]).
+/// ([`super::LOAD_STACK_BYTES`]). A key written twice in one object is refused.
 pub fn read_value(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut reader = serde_json::Deserializer::from_slice(bytes);
     reader.disable_recursion_limit();
-    let value = <Value as serde::Deserialize>::deserialize(&mut reader)?;
-    reader.end()?;
-    Ok(value)
+    super::authored_json::read(&mut reader)
+}
+
+/// [`read_value`] for a small document written by hand, such as a profile or a builder's options: it keeps the
+/// JSON reader's own nesting limit.
+pub fn read_options(bytes: &[u8]) -> serde_json::Result<Value> {
+    super::authored_json::read(&mut serde_json::Deserializer::from_slice(bytes))
 }
 
 /// The refusal for JSON text that nests arrays and objects more than `limit` deep, or `None` when it does not.

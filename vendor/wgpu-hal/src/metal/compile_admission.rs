@@ -40,7 +40,7 @@ use objc2_foundation::{NSError, NSProcessInfo};
 /// 5,308,592 KiB, which is 2,448 bytes per source byte. Source size is the only
 /// cost signal available before compiling, and this is the largest ratio
 /// measured, so other sources are charged as if they were as expensive.
-const SERVICE_BYTES_PER_SOURCE_BYTE: u64 = 2_448;
+pub const SERVICE_BYTES_PER_SOURCE_BYTE: u64 = 2_448;
 
 /// The largest resident size at which a compiler service was seen alive.
 ///

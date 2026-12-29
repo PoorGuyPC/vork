@@ -262,7 +262,7 @@ impl World {
         self.prefix = None;
         self.slot.take();
         self.recording_bytes = None;
-        if !self.scene.resize_view(renderer, next, false)? { return Ok(false); }
+        if !self.scene.resize_view(renderer, next)? { return Ok(false); }
         self.size = next.render.resolution;
         Ok(true)
     }

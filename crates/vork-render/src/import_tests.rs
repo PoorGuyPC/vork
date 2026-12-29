@@ -22,7 +22,7 @@
         std::fs::remove_dir_all(root).unwrap();
         let warnings = collector.snapshot();
         assert_eq!(warnings.len(), 2);
-        assert!(warnings.iter().all(|warning| warning.code == "gltf_instancing" && warning.dropped.contains("Export separate mesh nodes")));
+        assert!(warnings.iter().all(|warning| warning.code == "asset_import" && warning.dropped.contains("Export separate mesh nodes")));
     }
     #[test]
     fn cyclic_node_hierarchies_are_errors() {
@@ -334,7 +334,7 @@
         super::warn_source_features(&document, path);
         let warnings = collector.snapshot();
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].dropped.contains("LINES, POINTS"));
+        assert!(warnings[0].dropped.contains("LINES") && warnings[0].dropped.contains("POINTS"));
         Ok(())
     }
 
@@ -661,5 +661,233 @@ fn worker_budget_refuses_static_mesh_pages_and_shared_point_objects() -> anyhow:
         let error = renderer.install(scene, dir.path()).err().expect("scene exceeded worker budget");
         assert!(error.is::<crate::gpu_memory::DeviceLimit>() && error.to_string().contains(stage), "{error:#}");
     }
+    Ok(())
+}
+
+/// KHR_node_visibility hides a node's mesh and light and everything below it; the
+/// transforms, and channels that move them, stay.
+#[test]
+fn invisible_gltf_nodes_keep_their_transforms_and_draw_nothing() {
+    let data = "A".repeat(96);
+    let document = serde_json::json!({"asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_node_visibility", "KHR_lights_punctual"], "extensionsRequired": ["KHR_node_visibility"],
+        "extensions": {"KHR_lights_punctual": {"lights": [{"type": "point"}]}},
+        "buffers": [{"byteLength": 72, "uri": format!("data:application/octet-stream;base64,{data}")}],
+        "bufferViews": [{"buffer": 0, "byteLength": 72}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]},
+            {"bufferView": 0, "componentType": 5126, "count": 1, "type": "SCALAR", "min": [0], "max": [0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "targets": [{"POSITION": 0}]}]}],
+        "nodes": [
+            {"mesh": 0, "children": [1], "extensions": {"KHR_node_visibility": {"visible": false}, "KHR_lights_punctual": {"light": 0}}},
+            {"mesh": 0, "weights": [1], "translation": [1, 2, 3], "extensions": {"KHR_node_visibility": {"visible": true}}},
+            {"mesh": 0, "extensions": {"KHR_node_visibility": {"visible": true}, "KHR_lights_punctual": {"light": 0}}},
+            {"mesh": 0}
+        ],
+        "animations": [{"samplers": [{"input": 1, "output": 1}, {"input": 1, "output": 0}], "channels": [
+            {"sampler": 0, "target": {"node": 1, "path": "weights"}}, {"sampler": 0, "target": {"node": 3, "path": "weights"}},
+            {"sampler": 1, "target": {"node": 1, "path": "translation"}}]}],
+        "scenes": [{"nodes": [0, 2, 3]}], "scene": 0});
+    let gltf = super::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+    let drawn: Vec<_> = gltf.nodes().map(|node| (node.mesh().is_some(), node.light().is_some())).collect();
+    assert_eq!(drawn, [(false, false), (false, false), (true, true), (true, false)]);
+    assert_eq!(gltf.nodes().nth(1).unwrap().transform().decomposed().0, [1., 2., 3.]);
+    let targets: Vec<_> = gltf.animations().next().unwrap().channels().map(|c| c.target().node().index()).collect();
+    assert_eq!(targets, [1, 3, 1]);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let clip = super::open_clip_with(std::path::Path::new("source.gltf"), || Ok(bytes.as_slice())).unwrap();
+    let targets: Vec<_> = clip.animations().next().unwrap().channels().map(|c| c.target().node().index()).collect();
+    assert_eq!(targets, [1, 3, 1]);
+}
+
+/// A glTF whose accessors read zeros, or 1 for `one`, however many elements they claim.
+fn claimed(accessors: serde_json::Value, rest: serde_json::Value) -> serde_json::Value {
+    let mut document = rest;
+    document["asset"] = serde_json::json!({"version": "2.0"});
+    let data = [0f32, 1.].iter().flat_map(|v| v.to_le_bytes()).chain([0; 40]).collect::<Vec<_>>();
+    document["buffers"] = serde_json::json!([{"byteLength": data.len(), "uri": format!("data:application/octet-stream;base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data))}]);
+    document["bufferViews"] = serde_json::json!([{"buffer": 0, "byteLength": data.len()}]);
+    document["accessors"] = accessors;
+    document
+}
+
+/// An accessor of `count` elements that stores one of them.
+fn sparse(component: u32, kind: &str, count: u64) -> serde_json::Value {
+    let mut accessor = serde_json::json!({"componentType": component, "count": count, "type": kind,
+        "sparse": {"count": 1, "indices": {"bufferView": 0, "componentType": 5121}, "values": {"bufferView": 0}}});
+    if kind == "VEC3" { (accessor["min"], accessor["max"]) = (serde_json::json!([0, 0, 0]), serde_json::json!([1, 1, 1])); }
+    accessor
+}
+
+fn parsed(document: &serde_json::Value) -> (gltf::Document, Vec<gltf::buffer::Data>) {
+    let gltf = super::from_slice(&serde_json::to_vec(document).unwrap()).unwrap();
+    let buffers = gltf::import_buffers(&gltf.document, None, None).unwrap();
+    (gltf.document, buffers)
+}
+
+fn needs_memory(error: anyhow::Error) {
+    let error = format!("{error:#}");
+    assert!(error.contains("bytes of host memory"), "{error}");
+}
+
+/// glTF lets an accessor omit its bufferView, so a count alone can ask for any
+/// amount of memory. Each is refused by what this machine has.
+#[test]
+fn claimed_counts_are_refused_before_they_are_read() {
+    let huge = 1u64 << 40;
+    let read = |accessors, primitive: serde_json::Value| {
+        let (document, buffers) = parsed(&claimed(accessors, serde_json::json!({"meshes": [{"primitives": [primitive]}]})));
+        let primitive = document.meshes().next().unwrap().primitives().next().unwrap();
+        super::TrianglePositions::read(&primitive, &buffers).map(|triangles| (triangles.positions.len(), triangles.indices))
+    };
+    let position = serde_json::json!({"attributes": {"POSITION": 0}});
+    needs_memory(read(serde_json::json!([sparse(5126, "VEC3", 3 * huge)]), position.clone()).unwrap_err());
+    let indexed = serde_json::json!({"attributes": {"POSITION": 0}, "indices": 1});
+    needs_memory(read(serde_json::json!([sparse(5126, "VEC3", 3), sparse(5121, "SCALAR", 3 * huge)]), indexed).unwrap_err());
+    assert_eq!(read(serde_json::json!([sparse(5126, "VEC3", 3)]), position).unwrap(), (3, vec![0, 1, 2]));
+    // A strip of 4 vertices is read as 4 indices and kept as 2 triangles.
+    let strip = serde_json::json!({"attributes": {"POSITION": 0}, "mode": 5});
+    let (triangles, left) = super::memory::test::with_budget(1000,
+        || read(serde_json::json!([sparse(5126, "VEC3", 4)]), strip).unwrap());
+    assert_eq!((triangles, left), ((4, vec![0, 1, 2, 2, 1, 3]), 1000 - 4 * 12 - 4 * 4 - 2 * 12));
+}
+
+/// Channels may share a sampler, and each decodes and keeps it.
+#[test]
+fn every_animation_channel_asks_for_its_own_curve() {
+    let load = |channels: usize, budget: u64| {
+        let (document, buffers) = parsed(&claimed(
+            serde_json::json!([{"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+                sparse(5126, "VEC3", 2)]),
+            serde_json::json!({"nodes": vec![serde_json::json!({}); channels], "scenes": [{"nodes": (0..channels).collect::<Vec<_>>()}], "scene": 0,
+                "animations": [{"samplers": [{"input": 0, "output": 1}],
+                    "channels": (0..channels).map(|node| serde_json::json!({"sampler": 0, "target": {"node": node, "path": "translation"}})).collect::<Vec<_>>()}]})));
+        let scene = serde_json::json!({"animation": [{"clip": {"target": "actor"}}]});
+        super::memory::test::with_budget(budget, || crate::animation::actor(&document, &buffers, scene, &mut Default::default()).map(|_| ()))
+    };
+    // Two times and two vectors, as read and as kept.
+    let one = 2 * (2 * 4 + 2 * 12);
+    for channels in [1, 100] {
+        let (result, left) = load(channels, 10_000);
+        result.unwrap();
+        assert_eq!(left, 10_000 - channels as u64 * one);
+    }
+    needs_memory(load(100, 99 * one).0.unwrap_err());
+}
+
+fn install_noop(asset: &serde_json::Value, budget: u64) -> (anyhow::Result<()>, u64, Vec<crate::warnings::RenderWarning>) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("part.gltf"), serde_json::to_vec(asset).unwrap()).unwrap();
+    let mut scene: vork_scene::Scene = serde_json::from_value(serde_json::json!({"version": 2, "render": {"resolution": [16, 16]},
+        "nodes": [{"type": "asset", "name": "part", "file": "part.gltf"}, {"type": "camera", "translation": [0, 0, 5]}]})).unwrap();
+    scene.render.settings = vork_scene::Settings::for_test_profile("std/final", Default::default());
+    let renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+        crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }))).unwrap();
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let (result, left) = super::memory::test::with_budget(budget, || renderer.install(scene, directory.path()).map(|_| ()));
+    (result, left, warnings.snapshot())
+}
+
+/// Vertices no triangle uses are decoded too, and every posed placement of a mesh
+/// keeps its own copy.
+#[test]
+fn uploads_ask_for_every_position_and_every_posed_placement() {
+    let count = 30_000u64;
+    let asset = |nodes: usize, targets: usize| {
+        let mut primitive = serde_json::json!({"attributes": {"POSITION": 0}, "indices": 1});
+        if targets > 0 { primitive["targets"] = serde_json::json!(vec![serde_json::json!({"POSITION": 0}); targets]); }
+        claimed(serde_json::json!([sparse(5126, "VEC3", count), sparse(5121, "SCALAR", 3)]),
+            serde_json::json!({"meshes": [{"primitives": [primitive]}], "nodes": vec![serde_json::json!({"mesh": 0}); nodes],
+                "scenes": [{"nodes": (0..nodes).collect::<Vec<_>>()}], "scene": 0}))
+    };
+    let plenty = 1 << 40;
+    let used = |nodes, targets| {
+        let (result, left, _) = install_noop(&asset(nodes, targets), plenty);
+        result.unwrap();
+        plenty - left
+    };
+    // Positions; then normals, two UV pairs, colours, tangents and vertices.
+    let one = used(1, 0);
+    assert!(one >= count * (12 + 60 + 80), "{one}");
+    needs_memory(install_noop(&asset(1, 0), count * 150).0.unwrap_err());
+    // An index that repeats one vertex is read, numbered and packed.
+    let mut indexed = asset(1, 0);
+    indexed["accessors"][0] = sparse(5126, "VEC3", 3);
+    indexed["accessors"][1] = sparse(5121, "SCALAR", count);
+    indexed["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = serde_json::json!(0);
+    let (result, left, _) = install_noop(&indexed, plenty);
+    result.unwrap();
+    assert!((8 * count + count / 3 * 4..9 * count + count).contains(&(plenty - left)), "{}", plenty - left);
+    // Placed parts share one mesh; posed ones do not.
+    assert_eq!(used(4, 0), one);
+    assert_eq!(used(4, 1), 4 * used(1, 1));
+}
+
+/// Joints that mirror and joints that do not cannot share one triangle order.
+/// Only the joints that move a part count.
+#[test]
+fn a_part_moved_by_mirroring_and_other_joints_is_reported() {
+    let part = |second: [f32; 4], double_sided: bool| {
+        let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let weights = [[1., 0., 0., 0.], second, [1., 0., 0., 0.]].concat();
+        let data = [floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]), floats(&weights), [0u8, 1, 0, 0].repeat(3)].concat();
+        serde_json::json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+            "buffers": [{"byteLength": data.len(), "uri": format!("data:application/octet-stream;base64,{}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data))}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 48}, {"buffer": 0, "byteOffset": 84, "byteLength": 12}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC4"}, {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"}],
+            "materials": [{"doubleSided": double_sided}],
+            "meshes": [{"primitives": [{"material": 0, "attributes": {"POSITION": 0, "WEIGHTS_0": 1, "JOINTS_0": 2}}]}],
+            "nodes": [{"name": "arm", "mesh": 0, "skin": 0}, {}, {"scale": [-1, 1, 1]}], "skins": [{"joints": [1, 2]}]})
+    };
+    for (second, double_sided, reported) in [
+        ([0., 1., 0., 0.], false, true), ([0., 1., 0., 0.], true, false),
+        ([1., 0., 0., 0.], false, false), ([0., 0., 0., 0.], false, false),
+    ] {
+        let (result, _, warnings) = install_noop(&part(second, double_sided), 1 << 40);
+        result.unwrap();
+        let inside: Vec<_> = warnings.iter().filter(|w| w.dropped.contains("mirroring joint")).collect();
+        assert_eq!(inside.len(), usize::from(reported), "{second:?} {double_sided}: {warnings:?}");
+        assert!(inside.iter().all(|w| w.code == "asset_import" && w.requested["path"].as_str().unwrap().contains("arm")), "{inside:?}");
+    }
+}
+
+#[test]
+fn shared_skin_accessors_preserve_each_indexed_parts_winding() -> anyhow::Result<()> {
+    let mut data: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].repeat(2).into_iter().flat_map(f32::to_le_bytes).collect();
+    for joint in [0, 0, 0, 1, 1, 1] { data.extend([joint, 0, 0, 0]); }
+    for _ in 0..6 { data.extend([1f32, 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes)); }
+    data.extend([0, 1, 2, 3, 4, 5]);
+    let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&serde_json::json!({
+        "asset":{"version":"2.0"}, "buffers":[{"byteLength":data.len(),"uri":"skin.bin"}],
+        "bufferViews":[{"buffer":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":24},
+            {"buffer":0,"byteOffset":96,"byteLength":96},{"buffer":0,"byteOffset":192,"byteLength":6}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5121,"count":6,"type":"VEC4"},
+            {"bufferView":2,"componentType":5126,"count":6,"type":"VEC4"},
+            {"bufferView":3,"componentType":5121,"count":3,"type":"SCALAR"},
+            {"bufferView":3,"byteOffset":3,"componentType":5121,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":4}]}]
+    }))?)?;
+    // The second primitive starts with unweighted source vertex 3 (corner 0).
+    data[96+3*16..96+4*16].fill(0);
+    let collector = crate::warnings::Collector::quiet();
+    let _scope = collector.enter();
+    let buffers = [gltf::buffer::Data(data)];
+    for primitive in doc.meshes().next().unwrap().primitives() {
+        let geometry = super::TrianglePositions::read(&primitive, &buffers)?;
+        let rows = super::SkinRows::read(std::path::Path::new("skin.glb"), &primitive, &buffers, geometry.positions.len(), &geometry.indices, 2)?;
+        assert_eq!(&*rows.joints, &[primitive.index() as u32]);
+        assert_eq!(rows.mirrored(&[1., -1.]), Some(primitive.index() == 1));
+    }
+    let warnings = collector.snapshot();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].requested["vertex"], 3);
+    assert_eq!(warnings[0].requested["file"], "skin.glb");
     Ok(())
 }

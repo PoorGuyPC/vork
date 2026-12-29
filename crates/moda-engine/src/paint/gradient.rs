@@ -202,6 +202,44 @@ fn parse_stop_pairs<'a>(pairs: impl Iterator<Item = (f64, Option<&'a str>)>) -> 
     stops
 }
 
+/// CSS Images 3 §3.3: if the period vanishes at GPU precision, average
+/// equally spaced intervals in premultiplied sRGBA once, before upload.
+fn resolved_stops(input: &[PaintStop], options: scene_paint::GradientOptions) -> Vec<GradientStop> {
+    radial_stops(input, options, false)
+}
+
+fn radial_stops(input: &[PaintStop], options: scene_paint::GradientOptions, flat: bool) -> Vec<GradientStop> {
+    let mut stops = parse_paint_stops(input);
+    let last = stops.len() - 1;
+    let collapsed = stops[0].offset as f32 == stops[last].offset as f32;
+    if flat && options.repeat != Some(true) {
+        return vec![stops.remove(last)];
+    }
+    if options.repeat == Some(true) && last > 0 && (collapsed || flat) {
+        let (mut r, mut g, mut b, mut a) = (0., 0., 0., 0.);
+        for (i, stop) in stops.iter().enumerate() {
+            // An interior stop contributes to both adjacent intervals.
+            let c = stop.color;
+            let weight = if collapsed {
+                if i == 0 || i == last { 0.5 } else { 1.0 }
+            } else {
+                // A flat ellipse still has a period. Weight each interval by its length.
+                let span = stops[(i + 1).min(last)].offset - stops[i.saturating_sub(1)].offset;
+                0.5 * span / (stops[last].offset - stops[0].offset) * last as f64
+            };
+            let alpha = weight * c.a;
+            r += alpha * c.r;
+            g += alpha * c.g;
+            b += alpha * c.b;
+            a += alpha;
+        }
+        let scale = if a > 0. { 1. / a } else { 0. };
+        stops[0].color = Rgba { r: r * scale, g: g * scale, b: b * scale, a: a / last as f64 };
+        stops.truncate(1);
+    }
+    stops
+}
+
 fn pack_gradient_stops(stops: &[GradientStop]) -> GradientStops {
     scene_paint::pack_gradient_stops(stops.iter().map(|stop| {
         let Rgba { r, g, b, a } = stop.color;
@@ -408,27 +446,23 @@ fn create_linear(l: &LinearGradientPaint) -> ((f64, f64), (f64, f64), Vec<Gradie
     if (dx * dx + dy * dy).sqrt() < 1.0 {
         valid_end.0 = valid_start.0 + 50.0;
     }
-    (valid_start, valid_end, parse_paint_stops(&l.stops))
+    (valid_start, valid_end, resolved_stops(&l.stops, l.options))
 }
 
-/// Validate and clamp a radial/diamond gradient's center, radii (zero defaults
-/// to `50%`), rotation (radians), and stops.
+/// Validate and clamp a radial/diamond gradient's center, radii, rotation (radians), and stops.
 fn create_radial(r: &RadialGradientPaint) -> ((f64, f64), (f64, f64), f64, Vec<GradientStop>) {
     let valid_center = clamp_point(pt(&r.center));
-    let mut final_rx = r.radius_x.max(0.0).min(MAX_RADIAL_RADIUS);
-    let mut final_ry = r.radius_y.max(0.0).min(MAX_RADIAL_RADIUS);
+    let final_rx = r.radius_x.max(0.0).min(MAX_RADIAL_RADIUS);
+    // CSS Images 3 §3.2.3. A zero-width ellipse has infinite height,
+    // even when both axes vanish. Resolve only after interpolation.
+    let final_ry = if r.ellipse && final_rx == 0. { MAX_RADIAL_RADIUS }
+        else { r.radius_y.max(0.0).min(MAX_RADIAL_RADIUS) };
     let final_rotation = normalize_rotation_degrees(r.rotation).to_radians();
-    if final_rx == 0.0 {
-        final_rx = 50.0;
-    }
-    if final_ry == 0.0 {
-        final_ry = 50.0;
-    }
     (
         valid_center,
         (final_rx, final_ry),
         final_rotation,
-        parse_paint_stops(&r.stops),
+        radial_stops(&r.stops, r.options, r.ellipse && final_rx > 0. && final_ry == 0.),
     )
 }
 
@@ -436,7 +470,7 @@ fn create_radial(r: &RadialGradientPaint) -> ((f64, f64), (f64, f64), f64, Vec<G
 fn create_conic(c: &ConicGradientPaint) -> ((f64, f64), f64, Vec<GradientStop>) {
     let valid_center = clamp_point(pt(&c.center));
     let angle_radians = normalize_rotation_degrees(c.angle).to_radians();
-    (valid_center, angle_radians, parse_paint_stops(&c.stops))
+    (valid_center, angle_radians, resolved_stops(&c.stops, c.options))
 }
 
 /// A freeform point's colour, parsed as a stop's (unparseable or a variable
@@ -960,11 +994,23 @@ mod tests {
     }
 
     #[test]
-    fn fill_dispatch_copies_the_bugs() {
-        // A radial paint with zero radii and no stops: the radii default to
-        // 50/50 and the stops to a single white stop. (Was: `fillPriority`
-        // 'radial-gradient' with only linear fields present; the stored paint
-        // type now routes, so that quirk is gone.)
+    fn zero_period_averages_intervals_before_upload() {
+        let packed = |colors: &[&str], repeat| {
+            let stops: Vec<_> = colors.iter().map(|c| json!({"offset":0.25,"color":c})).collect();
+            let node = raw(json!({"id":"n","type":"rectangle","fills":[{"id":"f","paint":{
+                "type":"linear","start":{"x":0,"y":0},"end":{"x":100,"y":0},"repeat":repeat,"stops":stops
+            }}]}));
+            build_fill_gradient_paint(&node, false).gradient_stops
+        };
+        assert_eq!(&packed(&["#f00", "#00f"], true)[..], &[[0.25, 0.5, 0., 0.5, 1.]]);
+        assert_eq!(&packed(&["#f00", "#fff", "#00f"], true)[..], &[[0.25, 0.75, 0.5, 0.75, 1.]]);
+        assert_eq!(&packed(&["#f00", "rgba(0,0,255,0)"], true)[..], &[[0.25, 1., 0., 0., 0.5]]);
+        assert_eq!(packed(&["#f00", "#00f"], false).len(), 2);
+    }
+
+    #[test]
+    fn fill_dispatch_preserves_collapsed_radial_geometry() {
+        // A circle touching its closest side can have a resolved radius of zero.
         let node = raw(json!({
             "id": "n", "type": "rectangle",
             "fills": [{"id": "fill-0", "paint": {"type": "radial", "center": {"x": 50, "y": 50},
@@ -974,7 +1020,7 @@ mod tests {
         let paint = build_fill_gradient_paint(&node, false);
         assert_eq!(paint.fill_type, 2.0);
         assert_eq!(paint.gradient_start, [50.0, 50.0]);
-        assert_eq!(paint.gradient_end, [50.0, 50.0]);
+        assert_eq!(paint.gradient_end, [0.0, 0.0]);
         assert_eq!(paint.gradient_stops.len(), 1);
 
         // Degenerate linear gradient (start == end) extends +50 in x.

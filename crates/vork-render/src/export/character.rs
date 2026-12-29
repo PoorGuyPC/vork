@@ -192,8 +192,7 @@ pub(super) fn bake(
                 let world = pose.worlds[root];
                 let trs = world.to_scale_rotation_translation();
                 ensure!(
-                    Mat4::from_scale_rotation_translation(trs.0, trs.1, trs.2)
-                        .abs_diff_eq(world, 0.00001),
+                    crate::animation::fk::exportable_trs(Mat4::from_scale_rotation_translation(trs.0, trs.1, trs.2), world),
                     "character placement cannot be represented as glTF TRS"
                 );
                 trs

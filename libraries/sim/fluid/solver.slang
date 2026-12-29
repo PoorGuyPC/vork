@@ -183,6 +183,35 @@ void fluid_film_total(ComputeContext ctx) {
 }
 
 // Each marker deposits its rest volume once, using a bilinear partition of unity.
+// Landing and deposition must agree on the available bilinear support.
+// An accepted point may lie between four rejected cell centres.
+void film_bins(float3 centre,float dx,out int3 lo,out int3 hi) {
+    // Fine film grids can be narrower than the marker's contact offset.
+    query_bins(centre,max(2.*dx,CONTACT_OFFSET*1.02),lo,hi);
+}
+
+int3 marker_bin(float3 q) {
+    return clamp(int3(floor((q-DOMAIN_ORIGIN+DOMAIN_EXTENT)*(.5*float(BIN_RES)/DOMAIN))),int3(0),int3(BIN_DIMS)-1);
+}
+
+float film_support(float3 q,float dx) {
+    float2 marker=q.xz;
+    int3 bin=marker_bin(q);
+    int2 first=int2(floor((marker-DOMAIN_ORIGIN.xz+DOMAIN_EXTENT.xz)/dx-.5));float total=0.;
+    for(int z=0;z<2;z++) for(int x=0;x<2;x++) {
+        int2 cell=first+int2(x,z);
+        if(any(cell<0) || any(cell>=int2(wetness_dims.x,wetness_dims.z))) continue;
+        float2 centre=(float2(cell)+.5)*dx+DOMAIN_ORIGIN.xz-DOMAIN_EXTENT.xz;
+        if(!film_accept(centre)) continue;
+        int3 lo,hi;
+        film_bins(float3(centre.x,film_height(centre),centre.y),dx,lo,hi);
+        if(any(bin<lo) || any(bin>hi)) continue;
+        float2 distance=abs(marker-centre)/dx;
+        total+=max(0.,1.-distance.x)*max(0.,1.-distance.y);
+    }
+    return total;
+}
+
 void fluid_wet_spread(ComputeContext ctx) {
     uint id=ctx.id.x;
     if(id>=wetness_count) return;
@@ -201,26 +230,15 @@ void fluid_wet_spread(ComputeContext ctx) {
     // conservative depth diffusion closure, not resolved contact-line dynamics.
     float diffusivity=FILM_DIFFUSIVITY/(METRES_PER_UNIT*METRES_PER_UNIT);
     wet=max(0.,wet+min(.24,diffusivity*ctx.dt/(dx*dx))*laplace);
-    int3 lo,hi;query_bins(p,2.*dx,lo,hi);float deposit=0.;
+    int3 lo,hi;film_bins(p,dx,lo,hi);float deposit=0.;
     for(int z=lo.z;z<=hi.z;z++) for(int y=lo.y;y<=hi.y;y++) for(int x=lo.x;x<=hi.x;x++)
     for(uint key=bins_load(bin_index(int3(x,y,z)));key!=0xffffffffu;key=links_load(key)) {
         if(landed_load(key)!=1u) continue;
-        float2 marker=markers_load(key).xz;
-        float2 d=abs(marker-p.xz)/dx;
+        float3 marker=markers_load(key);
+        float2 d=abs(marker.xz-p.xz)/dx;
         float weight=max(0.,1.-d.x)*max(0.,1.-d.y);
         if(weight<=0. || !film_accept(p.xz)) continue;
-        // Renormalize the four-cell partition at the ceramic footprint.
-        // Water touching the floor beside the wall must not remain a bead,
-        // and its film volume must not disappear beneath the basin.
-        int2 first=int2(floor((marker-DOMAIN_ORIGIN.xz+DOMAIN_EXTENT.xz)/dx-.5));float total=0.;
-        for(int z=0;z<2;z++) for(int x=0;x<2;x++) {
-            int2 cell=first+int2(x,z);
-            if(any(cell<0) || any(cell>=int2(wetness_dims.x,wetness_dims.z))) continue;
-            float2 centre=(float2(cell)+.5)*dx+DOMAIN_ORIGIN.xz-DOMAIN_EXTENT.xz;
-            if(!film_accept(centre)) continue;
-            float2 distance=abs(marker-centre)/dx;
-            total+=max(0.,1.-distance.x)*max(0.,1.-distance.y);
-        }
+        float total=film_support(marker,dx);
         if(total>0.) deposit+=weight/total;
     }
     wet_next_store(id,wet+deposit*MARKER_SPACING*MARKER_SPACING*MARKER_SPACING/(dx*dx));
@@ -256,7 +274,8 @@ void fluid_marker_advect(ComputeContext ctx) {
     affine_x_store(id,affine[0]);affine_y_store(id,affine[1]);affine_z_store(id,affine[2]);
     q+=ctx.dt*velocity(q+.5*ctx.dt*v);
     q=collide(q);
-    if(q.y<=film_height(q.xz)+CONTACT_OFFSET*1.02 && film_accept(q.xz)) {
+    if(q.y<=film_height(q.xz)+CONTACT_OFFSET*1.02 && film_accept(q.xz)
+       && film_support(q,2.*DOMAIN/float(wetness_dims.x))>0.) {
         landed_store(id,1u);marker_velocity_store(id,float3(0.));
         affine_x_store(id,float3(0.));affine_y_store(id,float3(0.));affine_z_store(id,float3(0.));
     }
@@ -282,7 +301,7 @@ void fluid_bin_fill(ComputeContext ctx) {
 #endif
         return;
     }
-    int3 c=clamp(int3(floor((q-DOMAIN_ORIGIN+DOMAIN_EXTENT)*(.5*float(BIN_RES)/DOMAIN))),int3(0),int3(BIN_DIMS)-1);
+    int3 c=marker_bin(q);
     // Insert in ascending marker order. Each atomic minimum retains the
     // smaller ID and carries the displaced larger ID to its successor.
     // Links always increase, so concurrent insertions cannot form cycles.

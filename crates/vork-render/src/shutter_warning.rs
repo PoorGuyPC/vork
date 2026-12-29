@@ -44,8 +44,18 @@ impl InstalledScene {
         {
             return;
         }
-        if !render.settings.pinhole_instant && !self.nodes.iter().any(|node| node.dynamic) {
-            return;
+        if !render.settings.pinhole_instant {
+            let gaps = self.compute.as_ref().map(|compute| &compute.blur_gaps);
+            for (names, gap) in gaps.into_iter().flat_map(|gaps| [
+                (&gaps.held, "has no motion blur: the frame program that places it uses neither c.time nor c.dt, so each frame shows one sharp pose. Compute the position from c.time, or multiply each step that it adds to a stored position by c.dt."),
+                (&gaps.partial, "may lack motion blur: the frame program that places it changes stored values without c.dt, and what such a step moves stays sharp. Multiply the step by c.dt, or compute the position from c.time alone."),
+            ]) {
+                let Some((name, more)) = names.split_first() else { continue };
+                let others = if more.is_empty() { String::new() } else { format!(" (and {} more)", more.len()) };
+                warnings::dropped_once("motion_blur_program",
+                    serde_json::json!({"node": name, "nodes": names.len()}), format!("{name:?}{others} {gap}"));
+            }
+            if !self.nodes.iter().any(|node| node.dynamic) { return; }
         }
         let mut shutter_samples = animated_shutter.then(|| self.animation.samples());
         let mut worst = None;
@@ -191,7 +201,7 @@ impl InstalledScene {
                     f32::from_bits(offset),
                     subjects.iter().map(|subject| subject.node(self)).collect(),
                     subjects.iter().filter_map(|subject| match subject {
-                        Subject::Mesh(id, _) => self.roots[*id].imported_pose.map(|(asset, _)| asset),
+                        Subject::Mesh(id, _) => self.roots[*id].imported_pose.as_ref().map(|pose| pose.asset),
                         Subject::Light(_) => None,
                     }).collect(),
                 )
@@ -633,6 +643,52 @@ mod tests {
         let warning = copies_for(&scene, "std/final")?.unwrap();
         assert_eq!(warning["node"], "bar");
         assert!(warning["continuous_samples"].as_u64().unwrap() > 20);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn a_program_whose_rows_stay_sharp_is_named() -> anyhow::Result<()> {
+        let warned_beside = |body: &str, shutter: f32, colour: Option<&str>| -> anyhow::Result<Option<String>> {
+            let mut scene = json!({
+                "version": 2, "render": {"resolution": [64, 64], "fps": 4, "duration": 0.5, "motion_blur": {"shutter": shutter}},
+                "buffers": {"p": {"type": "vec3", "data": [[-0.5, -0.5, 0], [0.5, -0.5, 0], [0, 0.5, 0]]}, "t": {"type": "vec3", "data": [[0, 0, 0]]}, "rest": {"type": "vec3", "data": [[1, 0, 0]]}},
+                "geometry": {"g": {"attributes": {"POSITION": "p"}}},
+                "programs": {"move": {"schedule": "frame", "dispatch": 1,
+                    "source": format!("struct Inputs {{}}; void compute(ComputeContext c, Inputs i) {{ {body} }}")}},
+                "materials": {"move": {"program": "move", "inputs": {"t": {"buffer": "t"}, "rest": {"buffer": "rest"}}}},
+                "nodes": [{"type": "camera", "translation": [0, 0, 5]},
+                    {"type": "mesh", "name": "petals", "geometry": "g", "instances": {"attributes": {"TRANSLATION": "t"}}}]
+            });
+            if let Some(colour) = colour {
+                scene["buffers"]["tint"] = json!({"type": "vec4", "data": [[1, 1, 1, 1]]});
+                scene["nodes"][1]["instances"]["attributes"]["COLOR_0"] = json!("tint");
+                scene["materials"]["paint"] = json!({"program": "paint", "inputs": {"tint": {"buffer": "tint"}}});
+                scene["programs"]["paint"] = json!({"schedule": "frame", "dispatch": 1,
+                    "source": format!("struct Inputs {{}}; void compute(ComputeContext c, Inputs i) {{ {colour} }}")});
+            }
+            Ok(warnings_for(&scene, "std/path")?.into_iter()
+                .find(|warning| warning.code == "motion_blur_program").map(|warning| {
+                    assert_eq!(warning.requested["node"], "petals");
+                    warning.dropped.clone()
+                }))
+        };
+        let warned = |body: &str, shutter: f32| warned_beside(body, shutter, None);
+        for body in ["t_store(0, t_load(0) + float3(0.1, 0, 0));", "t_store(0, float3(float(c.frame), 0, 0));"] {
+            assert!(warned(body, 0.5)?.expect(body).contains("has no motion blur"));
+            assert_eq!(warned(body, 0.)?, None);
+            // A colour that follows the clock does not move the rows.
+            assert!(warned_beside(body, 0.5, Some("tint_store(0, float4(c.time, 0, 0, 1));"))?.expect(body).contains("has no motion blur"));
+        }
+        // It reads the clock, but each frame's step ends at the same place.
+        let stepped = "t_store(0, t_load(0) + float3(0.1 * sin(c.time), 0, 0));";
+        assert!(warned(stepped, 0.5)?.expect(stepped).contains("may lack motion blur"));
+        for body in ["t_store(0, float3(c.time, 0, 0));", "t_store(0, float3(1, 0, 0));",
+            "t_store(0, t_load(0) + float3(c.dt, 0, 0));", "t_store(0, t_load(0) + float3(sin(c.time) * c.dt, 0, 0));",
+            // Reading another buffer is not state.
+            "t_store(0, rest_load(0));"] {
+            assert_eq!(warned(body, 0.5)?, None, "{body}");
+        }
         Ok(())
     }
 

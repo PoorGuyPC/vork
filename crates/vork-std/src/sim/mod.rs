@@ -275,7 +275,7 @@ pub fn evaluate(builder: &str, request: &str) -> Result<Value> {
 }
 
 pub fn parse_request(builder: &str, request: &str) -> Result<ParsedRequest> {
-    let mut call: Value = serde_json::from_str(request)?;
+    let mut call = vork_scene::diagnostics::read_options(request.as_bytes())?;
     check_keys(call.as_object().context("supply a simulation request object")?, "request", "simulation option", ["scene", "options"])?;
     let options = call
         .get_mut("options")

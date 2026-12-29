@@ -136,8 +136,7 @@ fn analyze<K: Ord + Copy + Hash>(
     }
     let positions = |face: &Face| {
         let r = &ranges[face.range];
-        let start = r.start + face.triangle * 3;
-        [0, 1, 2].map(|k| r.position(r.geometry.indices[start + k]))
+        r.triangle(face.triangle).map(|i| r.position(i))
     };
     let mut shells = BTreeMap::new();
     for (id, face) in faces.iter().enumerate() {

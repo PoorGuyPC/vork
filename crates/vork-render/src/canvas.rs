@@ -664,7 +664,7 @@ struct TextSpecs {
 struct Fonts {
     host: Arc<moda_text::TextHost>,
     store: std::rc::Rc<moda_text::vector::VectorFontStore>,
-    collections: Arc<[Option<vork_std::moda::CollectionFaces>]>,
+    faces: Arc<[vork_std::moda::ListFaces]>,
     /// The layouts in use, by content: an entry lives as long as a text item or draw holds it.
     layouts: std::rc::Rc<RefCell<Layouts>>,
 }
@@ -1017,13 +1017,13 @@ fn build_text(
                     };
                     let family = |run_font: Option<&v2::FontFiles>| vork_std::moda::family(font_list(run_font));
                     for run in content.runs().iter().filter(|run| !run.content.is_empty()) {
-                        let Some(collection) = &fonts.collections[font_list(run.font.as_ref())] else { continue };
+                        let faces = &fonts.faces[font_list(run.font.as_ref())];
                         let weight = run.font_weight.unwrap_or(*font_weight).value();
                         let style = css_font_style(run.font_style.unwrap_or(*font_style));
-                        if let Some(available) = collection.available_if_missing(weight, style) {
-                            crate::warnings::approximated("font_collection_face_unavailable",
+                        if let Some(available) = faces.available_if_missing(weight, style) {
+                            crate::warnings::approximated("font_face_unavailable",
                                 serde_json::json!({"node": node.name, "font": run.font.as_ref().unwrap_or(font), "weight": weight, "style": style}),
-                                format!("node {:?}: font collection list has no {style} face at weight {weight}; using CSS font matching. Available faces: {available}", node.name));
+                                format!("node {:?}: the font has no {style} face at weight {weight}; drawing the nearest by CSS font matching. Available faces: {available}. Add the font file with that face to the font list, or name a face it has", node.name));
                         }
                     }
                     let TextHtml { layout: layout_html, colors } = text_html(&node.kind, &family, &separate_letters)?;
@@ -1267,9 +1267,9 @@ impl Document {
                     |error| error.context(format!("font {}: {fix}", source.name.display()))));
                 (source.name, bytes)
             })?;
-            let (host, collections) = vork_std::moda::canvas_host(faces)?;
+            let (host, faces) = vork_std::moda::canvas_host(faces)?;
             let host = Arc::new(host);
-            Fonts { store: std::rc::Rc::new(host.vector_font_store_lenient()), host, collections: collections.into(), layouts: Default::default() }
+            Fonts { store: std::rc::Rc::new(host.vector_font_store_lenient()), host, faces: faces.into(), layouts: Default::default() }
         };
         // Which pieces' fields each text node's tracks key, and CSS colour keys read once.
         let mut keyed = HashMap::<&str, TextTracks>::new();

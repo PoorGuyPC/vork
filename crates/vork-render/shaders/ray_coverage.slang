@@ -33,9 +33,9 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
     let record=material_records[r];
     // The installed bound capability erases this reader in ordinary attribute scenes.
 #ifdef VORK_ATTRIBUTE_COVERAGE
-    if (record.extra.y>0. && ((P.coverage && record.tag.x!=0u) || material_alpha_attribute(r))) {
+    if (material_coverage(record).partial() && ((P.coverage && record.tag.x!=0u) || material_alpha_attribute(r))) {
 #else
-    if (P.coverage && record.tag.x!=0u && record.extra.y>0.) {
+    if (P.coverage && record.tag.x!=0u && material_coverage(record).partial()) {
 #endif
 #ifdef VORK_QUEUED_PATH
         if (record.tag.x!=0u && !material_has_coverage_program(record)) {

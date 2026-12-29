@@ -6,7 +6,9 @@ explicit Vulkan bindings and distinct Metal buffer registers; clamp partial mip
 block reads to authored edge texels; round normalized loads to their original
 8-bit values; normalize unused alpha to opaque for RGB-only material taps. Suppress Slang's intentional integer-conversion warnings in this
 third-party module. Mode-6 endpoint quantization requires odd p-bits for opaque
-blocks, preserving alpha 255 independently of RGB error. The host uses modes 4/5/6; exhaustive partitioned-mode searches were slower than the SIMD CPU encoder. Dispatches pad the block count to four, so
+blocks, preserving alpha 255 independently of RGB error. The host uses modes 4/5/6; exhaustive partitioned-mode searches were slower than the SIMD CPU encoder. An image is encoded in pieces of
+whole block rows: g_start_block_id places a piece in the image, and block IDs count from the piece's
+start, so that the buffers hold one piece. Dispatches pad the block count to four, so
 all group barriers execute uniformly, including the smallest mip levels.
 
 The host adds a separate principal-axis / least-squares mode5/6 fit in

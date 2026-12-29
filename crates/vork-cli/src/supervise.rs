@@ -40,7 +40,8 @@ impl Journal {
         #[cfg(target_os = "macos")]
         {
             command.env("VORK_SUPERVISOR_PID", std::process::id().to_string());
-            // The journal outlives a crashed worker and is removed by its supervisor.
+            // A worker stopped while it hands over an archive leaves the file here, where
+            // its supervisor or the next one removes it.
             command.env("VORK_METAL_ARCHIVE_DIR", self.path());
         }
         #[cfg(target_os = "linux")]
