@@ -330,9 +330,7 @@ impl Engine {
         for (name, buffer) in &guides {filter.image(name, buffer, size);}
         unsafe {
             (self.device.api.boolean)(filter.handle, c"hdr".as_ptr(), true);
-            // Beauty uses the renderer’s scene-linear working units. Per-image HDR
-            // autoexposure would couple pixels to unrelated sampling roundoff.
-            (self.device.api.float)(filter.handle, c"inputScale".as_ptr(), 1.);
+            (self.device.api.float)(filter.handle, c"inputScale".as_ptr(), image_scale(size, color));
             (self.device.api.boolean)(filter.handle, c"cleanAux".as_ptr(), true);
             (self.device.api.integer)(filter.handle, c"quality".as_ptr(), OIDN_QUALITY_HIGH);
         }
@@ -341,6 +339,56 @@ impl Engine {
         self.device.check()
     }
 }
+// OIDN HDR metering averages log luminance over roughly 16x16 cells.
+// Keep bright scenes at scene scale. Round to 1/64 stop so tiny changes in
+// summation order don't propagate through the entire filter.
+fn beauty_scale(cells: impl Iterator<Item = f32>) -> f32 {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for y in cells.filter(|&y| y > 1e-8) {
+        sum += f64::from(y).log2();
+        count += 1;
+    }
+    if count == 0 { return 1.; }
+    let stops = 0.18_f64.log2() - sum / f64::from(count);
+    ((stops.max(0.) * 64.).round() / 64.).exp2() as f32
+}
+
+fn image_scale([width, height]: [u32; 2], color: &[[f32; 3]]) -> f32 {
+    let cols = width.div_ceil(16);
+    let rows = height.div_ceil(16);
+    let interval = |i: u32, n: u32, extent: u32| {
+        let edge = |j: u32| (u64::from(j) * u64::from(extent) / u64::from(n)) as usize;
+        edge(i)..edge(i + 1)
+    };
+    beauty_scale((0..rows).flat_map(|row| {
+        let ys = interval(row, rows, height);
+        (0..cols).map(move |col| {
+            let xs = interval(col, cols, width);
+            let mut sum = 0.;
+            for y in ys.clone() {
+                let start = y * width as usize;
+                for &[r,g,b] in &color[start + xs.start..start + xs.end] {
+                    sum += 0.212671*r.max(0.) + 0.715160*g.max(0.) + 0.072169*b.max(0.);
+                }
+            }
+            sum / (xs.len() * ys.len()) as f32
+        })
+    }))
+}
+
+#[test]
+fn beauty_scale_meters_nonblack_cells_and_never_dims() {
+    assert_eq!(image_scale([1,1], &[[0.;3]]), 1.);
+    assert_eq!(image_scale([1,1], &[[12.;3]]), 1.);
+    let mut pixels = vec![[0.;3]; 33];
+    pixels[11..22].fill([0.18;3]);
+    pixels[22..].fill([0.01125;3]);
+    assert_eq!(image_scale([33,1], &pixels), 4.);
+    pixels[12][0] += 1e-6;
+    assert_eq!(image_scale([33,1], &pixels), 4.);
+}
+
 struct Buffer {
     engine: Arc<Device>,
     handle: usize,

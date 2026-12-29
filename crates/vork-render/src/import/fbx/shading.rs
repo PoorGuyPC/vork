@@ -745,6 +745,11 @@ pub(crate) fn bind_surface(
                 .context("FBX texture")?;
             let (image, key) = images.get(texture.source().index())?;
             let srgb = binding["srgb"] == true;
+            let usage = if matches!(name.as_str(), "geometry_normal" | "geometry_coat_normal") {
+                crate::materials::ImageAlpha::Normal
+            } else {
+                crate::materials::ImageAlpha::Unused
+            };
             let view = if let Some(space) = serde_json::from_value::<
                 Option<vork_scene::v2::ColorSpace>,
             >(binding["space"].clone())?
@@ -768,11 +773,11 @@ pub(crate) fn bind_surface(
                         crate::texture_source::upload(false),
                     ).with_context(location)?;
                     let data = crate::materials::Image::from(crate::materials::decoded_data(pixels)?);
-                    installer.upload(Some((&data, key)), false, crate::materials::ImageAlpha::Unused)?
+                    installer.upload(Some((&data, key)), false, usage)?
                 }
             } else {
                 let affine = if binding["inverted"] == true { [[-1.; 4], [1.; 4]] } else { [[1.; 4], [0.; 4]] };
-                installer.upload_affine(image, key, affine, srgb && !image.float(), crate::materials::ImageAlpha::Unused)?
+                installer.upload_affine(image, key, affine, srgb && !image.float(), usage)?
             };
             let sampler = crate::materials::material_sampler(&installer.r.device, Some(texture));
             let xf = &info["extensions"]["KHR_texture_transform"];

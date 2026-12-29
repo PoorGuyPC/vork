@@ -347,6 +347,8 @@ pub(crate) const EVALUATION_MEMORY_SHARE: u64 = 8;
 pub(crate) const DENSE_REDUCTION_GROUP: u32 = 64;
 /// Two adjacent displayed frames cover the usual shuffled shutter interval without reopening the decoder.
 pub(crate) const FOOTAGE_DECODE_FRAMES: usize = 2;
+/// How long a movie's decoder waits for another picture. Longer than the pause between frames asked for one by one.
+pub(crate) const MOVIE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 // Raster transport policy.
 /// Resolution of the retained physical-fibre capture field.
 pub const FIBRE_CAPTURE_RESOLUTION: u32 = 2048;

@@ -1,9 +1,31 @@
 //! Retained spatial proposal derived from the evaluated analytic light buffer.
-use super::{Light, tree::{Tree, Node, analytic_sources}};
+use super::{Light, tree::{Tree, Node, Splits, analytic_sources}};
 
-pub(crate) fn node_count(lights: usize) -> usize { lights.saturating_mul(2).saturating_sub(1).max(1) }
+/// Records for this many lamps: the tree, then for path tracing's walk
+/// ([`Splits::Cheapest`]) as many slots for child pairs.
+pub(crate) fn record_count(lights: usize, splits: Splits) -> usize {
+    let nodes = lights.saturating_mul(2).saturating_sub(1).max(1);
+    if lights > 1 && splits == Splits::Cheapest { nodes.saturating_mul(2) } else { nodes }
+}
 
-pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
+/// The tree in preorder. Path tracing's is followed by one record per node with
+/// what a choice between its two children reads ([`Node::pair`]).
+pub(crate) fn records(lights: &[Light], splits: Splits) -> anyhow::Result<Vec<Node>> {
+    let mut nodes = nodes(lights, splits)?;
+    if nodes.len() > 1 && splits == Splits::Cheapest {
+        let pairs: Vec<_> = nodes.iter().map(|node| if node.links[0] == u32::MAX {
+            bytemuck::Zeroable::zeroed()
+        } else {
+            Node::pair([node.links[0], node.links[1]].map(|child| (child, &nodes[child as usize])), |identity| {
+                crate::Vec3::from_slice(&lights[identity as usize].direction)
+            })
+        }).collect();
+        nodes.extend(pairs);
+    }
+    Ok(nodes)
+}
+
+fn nodes(lights: &[Light], splits: Splits) -> anyhow::Result<Vec<Node>> {
     // path_sampler.sample_unit supplies 23-bit midpoint source coordinates.
     anyhow::ensure!(lights.len() <= (1 << 23), "analytic light tree exceeds the path sampler source-coordinate capacity");
     // Membership is evaluated on every light upload, including animation and
@@ -26,7 +48,7 @@ pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
     for source in &mut sources {
         source.run = runs[source.identity as usize];
     }
-    let mut tree = Tree::build(&sources)?;
+    let mut tree = Tree::build(&sources, splits)?;
     // Selection scans active lamps in installed order. Map its selected rank
     // directly to the spatial leaf used for the original MIS probability.
     for (node, &leaf) in tree.nodes.iter_mut().zip(&tree.leaves) {
@@ -67,8 +89,8 @@ pub(crate) fn prepare_score_runs(lights: &mut [Light]) {
 
 fn same_score_geometry(a: &Light, b: &Light) -> bool {
     let kind = a.position[3];
-    use crate::constants::{LIGHT_CONTRIBUTION_WORD, LIGHT_LINK_ALL, LIGHT_LINK_WORD};
-    if (a.shadow_offsets[LIGHT_CONTRIBUTION_WORD] ^ b.shadow_offsets[LIGHT_CONTRIBUTION_WORD]) & LIGHT_LINK_ALL != 0
+    use crate::constants::{LIGHT_CONTRIBUTION_WORD, LIGHT_LINK_ALL, LIGHT_LINK_WORD, RAY_SPECULAR, RAY_TRANSMISSION};
+    if (a.shadow_offsets[LIGHT_CONTRIBUTION_WORD] ^ b.shadow_offsets[LIGHT_CONTRIBUTION_WORD]) & (LIGHT_LINK_ALL | RAY_SPECULAR | RAY_TRANSMISSION) != 0
         || a.shadow_offsets[LIGHT_LINK_WORD] != b.shadow_offsets[LIGHT_LINK_WORD] { return false; }
     if kind != b.position[3] { return false; }
     if kind == 0. { return a.direction[..3] == b.direction[..3]; }
@@ -100,7 +122,7 @@ mod tests {
         assert_eq!(lamps[3].params[0], 5.);
         assert!((lamps[3].params[3] - 9.).abs() < 1e-5);
         assert!((lamps[4].params[2] - 9.).abs() < 1e-5);
-        let tree = nodes(&lamps)?;
+        let tree = nodes(&lamps, Splits::Cheapest)?;
         for (rank, identity) in [0, 1, 3, 4, 5].into_iter().enumerate() {
             let leaf = &tree[tree[rank].source[3] as usize];
             assert_eq!(leaf.links[0], u32::MAX);
@@ -130,35 +152,37 @@ mod tests {
         for k in 0..11 { lamps.push(rect(-5. + k as f32 * 0.5, 1.)); }
         for _ in 0..9 { lamps.push(rect(-5., 2.)); }
         prepare_score_runs(&mut lamps);
-        let nodes = nodes(&lamps)?;
-        let leaf_of = |identity: usize| nodes.iter().position(|n| n.links[0] == u32::MAX && n.source[1] == identity as u32).unwrap();
-        let mut start = 0;
-        let mut runs = 0;
-        while start < lamps.len() {
-            let end = lamps[start].params[0] as usize;
-            let members = end - start;
-            if members > 1 && lamps[start].position[3] != 0. {
-                runs += 1;
-                let mut root = leaf_of(start);
-                while (nodes[root].links[3] as usize) < members { root = nodes[root].links[2] as usize; }
-                assert_eq!(nodes[root].links[3] as usize, members, "run {start}..{end}");
-                let leaves: Vec<_> = (root..root + 2 * members - 1)
-                    .filter(|&i| nodes[i].links[0] == u32::MAX).map(|i| nodes[i].source[1] as usize).collect();
-                assert_eq!(leaves.first(), Some(&start), "run {start}..{end} begins at its first lamp");
-                let mut sorted = leaves.clone();
-                sorted.sort_unstable();
-                assert_eq!(sorted, (start..end).collect::<Vec<_>>(), "run {start}..{end}");
-                assert!(nodes[root..root + 2 * members - 1].iter().all(|n| n.lower_power[..3] == nodes[root].lower_power[..3]
-                    && n.upper_infinite[..3] == nodes[root].upper_infinite[..3]), "run {start}..{end} shares its bounds");
+        for splits in [Splits::Halves, Splits::Cheapest] {
+            let nodes = nodes(&lamps, splits)?;
+            let leaf_of = |identity: usize| nodes.iter().position(|n| n.links[0] == u32::MAX && n.source[1] == identity as u32).unwrap();
+            let mut start = 0;
+            let mut runs = 0;
+            while start < lamps.len() {
+                let end = lamps[start].params[0] as usize;
+                let members = end - start;
+                if members > 1 && lamps[start].position[3] != 0. {
+                    runs += 1;
+                    let mut root = leaf_of(start);
+                    while (nodes[root].links[3] as usize) < members { root = nodes[root].links[2] as usize; }
+                    assert_eq!(nodes[root].links[3] as usize, members, "run {start}..{end}");
+                    let leaves: Vec<_> = (root..root + 2 * members - 1)
+                        .filter(|&i| nodes[i].links[0] == u32::MAX).map(|i| nodes[i].source[1] as usize).collect();
+                    assert_eq!(leaves.first(), Some(&start), "run {start}..{end} begins at its first lamp");
+                    let mut sorted = leaves.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(sorted, (start..end).collect::<Vec<_>>(), "run {start}..{end}");
+                    assert!(nodes[root..root + 2 * members - 1].iter().all(|n| n.lower_power[..3] == nodes[root].lower_power[..3]
+                        && n.upper_infinite[..3] == nodes[root].upper_infinite[..3]), "run {start}..{end} shares its bounds");
+                }
+                start = end;
             }
-            start = end;
-        }
-        assert_eq!(runs, 4);
-        // Every parent walk stays within the shader's depth bound.
-        for leaf in (0..nodes.len()).filter(|&i| nodes[i].links[0] == u32::MAX) {
-            let (mut node, mut depth) = (leaf, 0);
-            while nodes[node].links[2] != u32::MAX { node = nodes[node].links[2] as usize; depth += 1; }
-            assert!(depth <= vork_slang::registry::LIGHT_TREE_MAX_DEPTH as usize);
+            assert_eq!(runs, 4);
+            // Every parent walk stays within the shader's depth bound.
+            for leaf in (0..nodes.len()).filter(|&i| nodes[i].links[0] == u32::MAX) {
+                let (mut node, mut depth) = (leaf, 0);
+                while nodes[node].links[2] != u32::MAX { node = nodes[node].links[2] as usize; depth += 1; }
+                assert!(depth <= vork_slang::registry::LIGHT_TREE_MAX_DEPTH as usize);
+            }
         }
         Ok(())
     }
@@ -486,18 +510,18 @@ mod tests {
     fn active_membership_tracks_zero_crossings_without_renumbering() -> anyhow::Result<()> {
         let mut lights = vec![Light::zeroed(); 10];
         for light in &mut lights[..8] { light.radiance = [1.; 4]; }
-        let original = nodes(&lights[..8])?;
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&original), bytemuck::cast_slice::<_, u8>(&nodes(&lights)?));
+        let original = nodes(&lights[..8], Splits::Cheapest)?;
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&original), bytemuck::cast_slice::<_, u8>(&nodes(&lights, Splits::Cheapest)?));
         lights[9].radiance[2] = f32::MIN_POSITIVE;
-        let active = nodes(&lights)?;
+        let active = nodes(&lights, Splits::Cheapest)?;
         assert_eq!(active[0].links[3], 9);
         assert!(active.iter().any(|n| n.links[0] == u32::MAX && n.source[1] == 9));
         lights[9].radiance[2] = 0.;
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&original), bytemuck::cast_slice::<_, u8>(&nodes(&lights)?));
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&original), bytemuck::cast_slice::<_, u8>(&nodes(&lights, Splits::Cheapest)?));
         lights.fill(Light::zeroed());
-        assert_eq!(nodes(&lights)?[0].links[3], 0);
+        assert_eq!(nodes(&lights, Splits::Cheapest)?[0].links[3], 0);
         lights[9].radiance[0] = 1.;
-        let singleton = nodes(&lights)?;
+        let singleton = nodes(&lights, Splits::Cheapest)?;
         assert_eq!(singleton[0].links[3], 1);
         assert_eq!(singleton[0].source[1], 9);
         Ok(())
@@ -505,14 +529,16 @@ mod tests {
 
     #[test]
     fn spatial_nodes_handle_empty_dark_and_hdr_guides() -> anyhow::Result<()> {
-        assert_eq!(nodes(&[])?.len(), node_count(0));
+        for splits in [Splits::Halves, Splits::Cheapest] {
+            assert_eq!(records(&[], splits)?.len(), record_count(0, splits));
+        }
         let mut lights = vec![Light::zeroed(); 5];
         for (i, light) in lights.iter_mut().enumerate() {
             light.position = [i as f32, 0., 0., 1.];
             light.radiance = [if i == 0 { f32::MAX } else { 0. }; 4];
         }
-        let tree = nodes(&lights)?;
-        assert_eq!(tree.len(), node_count(1));
+        let tree = nodes(&lights, Splits::Cheapest)?;
+        assert_eq!(tree.len(), record_count(1, Splits::Cheapest));
         assert!(tree.iter().all(|n| n.lower_power.iter().chain(n.upper_infinite.iter()).all(|p| p.is_finite())));
         assert_eq!(tree.iter().filter(|n| n.links[0] == u32::MAX).count(), 1);
         Ok(())

@@ -154,7 +154,10 @@ def stitch_verified(manifests, audio, audio_metadata, output, frames, work):
     movie = work / "joined.mp4"
     # Concat offsets are expressed in microseconds. Assign the exact rational
     # clock from packet order after verifying one input packet per frame.
-    clock = f"setts=time_base={1/fps}:pts=N:dts=N:duration=1"
+    # FFmpeg 9 otherwise rescales N from the input stream clock a second time.
+    options = subprocess.check_output(["ffmpeg", "-v", "error", "-h", "bsf=setts"])
+    prescale = "prescale=1:" if b"-prescale" in options.split() else ""
+    clock = f"setts=time_base={1/fps}:{prescale}pts=N:dts=N:duration=1"
     subprocess.run([
         "ffmpeg", "-v", "error", "-nostdin", "-xerror", "-f", "concat",
         "-auto_convert", "0", "-i", str(manifest), *inputs, "-c:v", "copy",

@@ -15,7 +15,7 @@ mod path_queue_tail {
     include!(concat!(env!("OUT_DIR"), "/path_queue_tail.rs"));
 }
 use path_queue_tail as layout;
-pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, MARKER_ADMIT_CAMERA, MARKER_RECORD_LIT};
+pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, FLAT_LAMP_CAPACITY, MARKER_ADMIT_CAMERA, MARKER_RECORD_LIT};
 mod pool;
 pub(crate) mod stages;
 use stages::{Launch, PathStage};
@@ -1324,10 +1324,14 @@ fn visit_engine_batches(
     };
     let mut visit_lamps = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
         visit(scene, jobs)?;
-        // Only Metal replays lamp hits.
-        if backend == wgpu::Backend::Metal {
+        // Tree selection can replay specular lamp hits on either backend.
+        {
             let mut lamp_jobs: Vec<_> = jobs.iter().copied()
-                .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight).collect();
+                .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight)
+                // Replay excludes procedural geometry and fields. Ordinary
+                // Vulkan receivers use the native triangle closest stage.
+                .filter(|&(mode, _)| !vulkan_plain || mode != slang_forward::CLOSEST_STAGE
+                    || scene.native_triangle_closest).collect();
             if !lamp_jobs.is_empty() {
                 let mut lamps = scene.clone();
                 lamps.shared_lamp_hits = true;
@@ -1860,6 +1864,12 @@ macro_rules! omit {
 /// adds to the download and to the time a cache takes to make. A left-out one
 /// is rare in real scenes and compiles at the first picture that needs it.
 const RELEASE_OMISSIONS: &[ReleaseOmission] = &[
+    omit!("lamp replay with non-native traversal or a second special surface",
+        |scene, mode, _| scene.shared_lamp_hits && match mode {
+            slang_forward::CLOSEST_STAGE => !scene.native_triangle_closest,
+            slang_forward::SURFACE_STAGE => scene.path_field_sources || scene.dispersion_only || scene.thin_sheet_connection,
+            _ => false,
+        }),
     omit!("curved light needs an authored propagation program and a second copy of most stages",
         |_, _, flight| flight),
     omit!("Vulkan renders with the general Fresnel engine until these are warm",
@@ -6234,11 +6244,11 @@ mod tests {
                     }
                     lamp_variants.sort_unstable();
                     // Flat or tree is a runtime choice. Exhaustive setup (and Metal) also
-                    // warms environment-only Surface recipes, and Metal lamp-hit replay.
+                    // warms environment-only Surface recipes, alongside lamp-hit replay.
                     let mut expected = match (backend, exhaustive) {
                         (wgpu::Backend::Metal, _) => vec![(false, false, false), (false, false, true), (false, true, false)],
-                        (_, true) => vec![(false, false, false), (false, true, false)],
-                        (_, false) => vec![(false, false, false)],
+                        (_, true) => vec![(false, false, false), (false, false, true), (false, true, false)],
+                        (_, false) => vec![(false, false, false), (false, false, true)],
                     };
                     if backend == wgpu::Backend::Metal {
                         expected.extend([(true, false, false), (true, false, true), (true, true, false)]);
@@ -6297,7 +6307,13 @@ mod tests {
         use crate::slang_forward::SURFACE_STAGE;
         let plain = super::setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
         assert!(plain.iter().all(super::first_picture_job));
-        assert!(plain.iter().filter(|(scene, mode, _)| *mode == SURFACE_STAGE && scene.medium.is_none()).count() == 2);
+        use crate::slang_forward::SurfaceResponse;
+        for response in [SurfaceResponse::Base, SurfaceResponse::NoFilm] {
+            for replay in [false, true] {
+                assert!(plain.iter().any(|(scene, mode, _)| *mode == SURFACE_STAGE
+                    && scene.surface_response == response && scene.shared_lamp_hits == replay));
+            }
+        }
         assert!(plain.iter().any(|(scene, mode, _)| *mode == crate::slang_forward::PHOTON_SURFACE_STAGE && !scene.dispersion_only));
         assert!(plain.iter().any(|(scene, mode, _)| *mode == crate::slang_forward::PHOTON_GATHER_STAGE && !scene.dispersion_only));
         assert!(!plain.iter().any(|(scene, _, _)| scene.medium.is_some()));
@@ -6365,6 +6381,12 @@ mod tests {
         &[
             plain("lamp", |doc| doc["nodes"].as_array_mut().unwrap()
                 .push(json!({"type":"light","shape":"rectangle","energy":3,"translation":[0,0,2],"size":0.2}))),
+            special("lamp tree", |doc| {
+                for i in 0..=super::FLAT_LAMP_CAPACITY {
+                    doc["nodes"].as_array_mut().unwrap().push(json!({"type":"light","shape":"rectangle",
+                        "energy":3,"translation":[i as f32 * 0.3,0,2],"size":0.2}));
+                }
+            }),
             plain("unlit", |doc| mesh(doc, "unlit", "quad", -0.9, surface("return unlit(float3(.4));", ""))),
             plain("emitter", |doc| mesh(doc, "emitter", "quad", -0.8,
                 surface("return unlit(float3(1. + abs(ctx.POSITION.x)));", ""))),
@@ -6675,7 +6697,7 @@ mod tests {
         };
         std::thread::scope(|scope| {
             let metal = scope.spawn(|| check(wgpu::Backend::Metal, 122));
-            let vulkan = check(wgpu::Backend::Vulkan, 84);
+            let vulkan = check(wgpu::Backend::Vulkan, 88);
             metal.join().unwrap().and(vulkan)
         })
     }

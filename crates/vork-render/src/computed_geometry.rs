@@ -1123,6 +1123,7 @@ pub(crate) fn evaluate(
         for &i in &active {
             let f = frames[i].as_ref().unwrap();
             let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("computed geometry validation receipt"),size:4,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+            changes.publish(values::ChangeKey::Buffer(f.bounds.clone()));
             encoder.copy_buffer_to_buffer(&f.bounds,Bounds::byte(Bounds::FLAGS),&readback,0,4);
             if let Some(message)=&s.computed_geometry[i].as_ref().unwrap().status_message {
                 let receipt=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("solver status receipt"),size:4,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});

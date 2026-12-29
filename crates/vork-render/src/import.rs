@@ -1684,6 +1684,7 @@ impl GeometryUpload<'_> {
                         joint_count,
                         sets,
                         prim.morph_targets().len(),
+                        None,
                     )?)
                 } else {
                     None

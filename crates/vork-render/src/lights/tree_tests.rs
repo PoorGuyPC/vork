@@ -11,6 +11,8 @@ fn source(x: f32, y: f32, power: f64) -> Source {
         infinite: false,
         emission_cone: None,
         cone: None,
+        facing: Vec3::ZERO,
+        mirrored: [true; 2],
         run: None,
     }
 }
@@ -56,24 +58,71 @@ fn probabilities(tree: &Tree, p: Vec3) -> Vec<f64> {
 }
 #[test]
 fn topology_support_and_extremes() -> Result<()> {
-    assert!(Tree::build(&[])?.nodes.is_empty());
+    assert!(Tree::build(&[], Splits::Halves)?.nodes.is_empty());
     assert_eq!(std::mem::size_of::<Node>(), 64);
     for count in [1, 2, 3, 127, 1024] {
         let sources: Vec<_> = (0..count)
             .map(|i| source(i as f32, 0., if i % 3 == 0 { 0. } else { 1e30 }))
             .collect();
-        let tree = Tree::build(&sources)?;
-        assert_eq!(tree.nodes.len(), 2 * count - 1);
-        for point in [Vec3::ZERO, Vec3::new(5., 0., 2.), Vec3::splat(1e15)] {
-            let p = probabilities(&tree, point);
-            assert!((p.iter().sum::<f64>() - 1.).abs() < 1e-12);
-            assert!(p.iter().all(|&v| v > 0. && v.is_finite()));
+        for splits in [Splits::Halves, Splits::Cheapest] {
+            let tree = Tree::build(&sources, splits)?;
+            assert_eq!(tree.nodes.len(), 2 * count - 1);
+            for point in [Vec3::ZERO, Vec3::new(5., 0., 2.), Vec3::splat(1e15)] {
+                let p = probabilities(&tree, point);
+                assert!((p.iter().sum::<f64>() - 1.).abs() < 1e-12);
+                assert!(p.iter().all(|&v| v > 0. && v.is_finite()));
+            }
         }
+        let halved = Tree::build(&sources, Splits::Halves)?;
+        assert_eq!(depth(&halved), count.next_power_of_two().ilog2(), "halving gives the shallowest tree");
     }
-    assert!(Tree::build(&[source(0., 0., f64::NAN)]).is_err());
-    let t = Tree::build(&[source(0., 0., 0.), source(1., 0., 0.), source(2., 0., 0.)])?;
+    assert!(Tree::build(&[source(0., 0., f64::NAN)], Splits::Halves).is_err());
+    let t = Tree::build(&[source(0., 0., 0.), source(1., 0., 0.), source(2., 0., 0.)], Splits::Halves)?;
     for p in probabilities(&t, Vec3::ZERO) {
         assert!((p - 1. / 3.).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+fn depth(tree: &Tree) -> u32 {
+    tree.leaves.iter().map(|&leaf| {
+        std::iter::successors(Some(leaf), |&i| Some(tree.nodes[i as usize].links[2]).filter(|&p| p != u32::MAX)).count() as u32 - 1
+    }).max().unwrap()
+}
+/// Halving would pair a lamp of the small cluster with the large one.
+#[test]
+fn splits_follow_uneven_clusters() -> Result<()> {
+    let sources: Vec<_> = (0..103).map(|i| {
+        let (cluster, offset) = if i < 3 { (0., i) } else { (1000., i - 3) };
+        source(cluster + (offset % 10) as f32, (offset / 10) as f32, 1.)
+    }).collect();
+    let tree = Tree::build(&sources, Splits::Cheapest)?;
+    let [a, b] = [0, 1].map(|side| tree.nodes[tree.nodes[0].links[side] as usize]);
+    assert_eq!([a.links[3], b.links[3]], [3, 100]);
+    Ok(())
+}
+/// Lamps at doubling distances ask for one split per lamp, down to the bound.
+#[test]
+fn uneven_splits_keep_the_depth_bound() -> Result<()> {
+    for count in [2_usize, 3, 17, 100] {
+        let sources: Vec<_> = (0..count).map(|i| source((i as f32).exp2(), 0., 1.)).collect();
+        let tree = Tree::build(&sources, Splits::Cheapest)?;
+        assert_eq!(tree.nodes.len(), 2 * count - 1);
+        assert!(depth(&tree) <= LEVELS, "{count} lamps: {} levels", depth(&tree));
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "timing only"]
+fn build_time() -> Result<()> {
+    for count in [1024_usize, 4096, 65536] {
+        let sources: Vec<_> = (0..count).map(|i| {
+            let hash = (i as u32).wrapping_mul(0x9e37_79b1);
+            Source { cone: Some((-Vec3::Y, std::f32::consts::FRAC_PI_2)), ..source((hash >> 16) as f32, (hash & 0xffff) as f32, 1.) }
+        }).collect();
+        let start = std::time::Instant::now();
+        for _ in 0..10 { std::hint::black_box(Tree::build(&sources, Splits::Cheapest)?); }
+        eprintln!("{count} lamps: {:.2} ms", start.elapsed().as_secs_f64() * 100.);
     }
     Ok(())
 }
@@ -161,7 +210,7 @@ fn weighted_remapping_never_enters_a_zero_power_branch() -> Result<()> {
     // even immediately below/above the root's partition boundary.
     let sources = [source(0., 0., 1.), source(0., 0., 0.),
         source(100., 0., 1.), source(100., 0., 0.)];
-    let tree = Tree::build(&sources)?;
+    let tree = Tree::build(&sources, Splits::Halves)?;
     let body = format!(r#"
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
     float3 point=float3((float(id.x/2u)+.5)/32768.*400.-150.,1.,0.);
@@ -203,7 +252,7 @@ fn branch_ratio_preserves_exact_zero_and_unit_endpoints() -> Result<()> {
         source(100., 0., 0.),
         source(100., 0., 1.),
     ];
-    let tree = Tree::build(&sources)?;
+    let tree = Tree::build(&sources, Splits::Halves)?;
     let body = r#"
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     float3 point=float3((float(id.x)+.5)/16384.*400.-150.,1.,0.);
@@ -244,7 +293,7 @@ fn compiled_sampler_matches_brute_force_and_reduces_many_light_noise() -> Result
             sources.push(s);
         }
     }
-    let tree = Tree::build(&sources)?;
+    let tree = Tree::build(&sources, Splits::Halves)?;
     let body = format!(
         r#"
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
@@ -289,7 +338,7 @@ fn compiled_sampler_matches_brute_force_and_reduces_many_light_noise() -> Result
             edge[3].kind = Kind::Environment;
             edge[4].kind = Kind::Mesh;
         }
-        let edge = Tree::build(&edge)?;
+        let edge = Tree::build(&edge, Splits::Halves)?;
         let expected = probabilities(&edge, Vec3::new(0., 0., 2.));
         let body = format!(
             r#"
@@ -341,7 +390,7 @@ output[id.x]=float4(float(nodes[p.leaf].source.z),p.probability,light_tree_proba
                 s.bounds.1 += Vec3::new(0.5, 0.5, 0.);
             }
         }
-        let tree = Tree::build(&scene_sources)?;
+        let tree = Tree::build(&scene_sources, Splits::Halves)?;
         let body = format!(
             r#"
 uint hash(uint x) {{x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16);}}
@@ -435,7 +484,7 @@ fn emission_cone_leaves_share_one_record_layout() -> Result<()> {
     }).collect();
     sources.push(source(10., 0., 1.));
     sources.push(Source { infinite: true, ..source(0., 0., 1.) });
-    let tree = Tree::build(&sources)?;
+    let tree = Tree::build(&sources, Splits::Cheapest)?;
     for (id, s) in sources.iter().enumerate() {
         let leaf = &tree.nodes[tree.leaves[id] as usize];
         assert_eq!(leaf.infinite(), s.infinite, "source {id}");
@@ -469,6 +518,131 @@ fn emission_cone_leaves_share_one_record_layout() -> Result<()> {
             }
             None => assert_eq!(flags[0], 0., "node {i}"),
         }
+    }
+    Ok(())
+}
+/// A choice reads both children from their parent's pair record: each box is
+/// enclosed, and links, lamps, powers, cones and flags are those of the nodes.
+/// A walk then draws every lamp as often as it says, and the parent walk from a
+/// lamp gives the same probability.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn pair_records_describe_the_children_and_replay_the_pick() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let spot = |x: f32, tilt: f32| {
+        let axis = Vec3::new(tilt, -1., 0.).normalize();
+        Light {
+            position: [x, 3., 0., 2.], direction: axis.extend(0.9).to_array(), radiance: [1. + x.abs(); 4],
+            params: [0., 0.05, 0., 0.], ..Light::zeroed()
+        }
+    };
+    let panel = |x: f32| Light {
+        position: [x, 4., 1., 3.], direction: [0., -1., 0., 0.], radiance: [2.; 4],
+        emitter_u: [0.3, 0., 0., 0.], emitter_v: [0., 0., 0.2, 0.], ..Light::zeroed()
+    };
+    let mut lights: Vec<_> = (0..9).map(|i| spot(i as f32 * 0.5, i as f32 * 0.01)).collect();
+    lights.extend((0..12).map(|i| panel(-20. - i as f32 * i as f32)));
+    lights.push(Light { direction: [0., -1., 0., 0.], radiance: [0.5; 4], ..Light::zeroed() });
+    let records = crate::lights::distribution::records(&lights, Splits::Cheapest)?;
+    let nodes = 2 * lights.len() - 1;
+    assert_eq!(records.len(), 2 * nodes);
+    let half = |bits: u32| half::f16::from_bits(bits as u16).to_f32();
+    let mut cones = 0;
+    for (index, node) in records[..nodes].iter().enumerate().filter(|(_, node)| node.links[0] != u32::MAX) {
+        let pair = records[nodes + index];
+        for (child, center, packed) in [(node.links[0], pair.lower_power, pair.links), (node.links[1], pair.upper_infinite, pair.source)] {
+            let child_node = records[child as usize];
+            assert_eq!(packed[3] & 0x3fff_ffff, child);
+            assert_eq!(packed[3] >> 31 != 0, child_node.links[3] == 1);
+            assert_eq!(packed[3] >> 30 & 1 != 0, child_node.infinite());
+            assert_eq!(center[3], child_node.lower_power[3]);
+            if child_node.links[3] == 1 {
+                assert_eq!(packed[0], child_node.source[1]);
+                continue;
+            }
+            let extent = [half(packed[0]), half(packed[0] >> 16), half(packed[1])];
+            for axis in 0..3 {
+                let width = child_node.upper_infinite[axis] - child_node.lower_power[axis];
+                assert!(2. * extent[axis] >= width * 0.99999 && 2. * extent[axis] <= width * 1.002 + 1e-6);
+            }
+            let cosine = half(packed[1] >> 16);
+            if child_node.source[0] == 0 {
+                assert_eq!(cosine, 0.);
+                assert_eq!(packed[2], child_node.source[2]);
+            } else {
+                cones += 1;
+                let exact = f32::from_bits(child_node.source[1]);
+                assert!(cosine < exact && cosine > exact - 0.01, "{cosine} vs {exact}");
+            }
+        }
+    }
+    assert!(cones > 0, "spotlights share an enclosing cone");
+    let tree = Tree { nodes: records, leaves: Vec::new() };
+    let body = format!(r#"
+struct Guide : ILightTreePairImportance {{
+    float weight(LightTreeChild c) {{ return c.center_power.w/(1.+dot(c.center_power.xyz,c.center_power.xyz)); }}
+    float branch(LightTreeChild a,LightTreeChild b,float fallback) {{ return light_tree_branch_ratio(weight(a),weight(b),fallback); }}
+}};
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
+    Guide guide={{}};
+    let u=float2((float(id.x%4096u)+.5)/4096.,(float(id.x/4096u)+.5)/16.);
+    let pick=light_tree_pair_pick<Guide>(nodes,guide,u,.25);
+    output[id.x]=float4(float(pick.identity),pick.probability,light_tree_pair_probability<Guide>(nodes,pick.leaf,guide,.25),
+        nodes[pick.leaf].source.y==pick.identity ? 1. : 0.);
+}}
+"#);
+    let values = dispatch(&r, &tree, &body, 65535)?;
+    let mut drawn = vec![(0, 0.); lights.len()];
+    for v in &values {
+        assert_eq!(v[3], 1., "the walk ends at its lamp's leaf");
+        assert!((v[1] / v[2] - 1.).abs() < 1e-5, "pick {} replay {}", v[1], v[2]);
+        let lamp = &mut drawn[v[0] as usize];
+        *lamp = (lamp.0 + 1, v[1]);
+    }
+    assert!((drawn.iter().map(|d| d.1).sum::<f32>() - 1.).abs() < 1e-4, "every lamp is reached");
+    for (count, probability) in drawn {
+        assert!((count as f32 / values.len() as f32 - probability).abs() < 2e-3, "{count} draws at {probability}");
+    }
+    Ok(())
+}
+/// A group's stored facing is the power-weighted mean of its one-sided lamps'
+/// axes, and the shader reads back the direction Rust wrote.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn group_facing_is_the_mean_emission_axis() -> Result<()> {
+    let r = crate::test_renderer()?;
+    let down = Vec3::new(0., -1., 0.);
+    let tilted = Vec3::new(0.6, -0.8, 0.);
+    // Pairs far apart in x, so that each pair becomes one subtree of the root.
+    let pairs = [
+        ([(down, 1.), (down, 1.)], down),
+        ([(down, 3.), (tilted, 1.)], (down * 3. + tilted) / 4.),
+        ([(down, 1.), (-down, 1.)], Vec3::ZERO),
+        ([(down, 1.), (Vec3::ZERO, 1.)], down * 0.5),
+    ];
+    for (lamps, mean) in pairs {
+        let mut sources: Vec<Source> = lamps.iter().enumerate()
+            .map(|(i, &(facing, power))| Source { facing, mirrored: [i == 1, false], ..source(i as f32 * 0.1, 0., power) }).collect();
+        sources.extend([source(100., 0., 1.), source(100.1, 0., 1.)]);
+        let mut tree = Tree::build(&sources, Splits::Cheapest)?;
+        let group = tree.nodes[tree.leaves[0] as usize].links[2];
+        assert_eq!(group, tree.nodes[tree.leaves[1] as usize].links[2]);
+        assert_ne!(group, 0, "the root keeps its light-link flag in this lane");
+        assert_eq!(tree.nodes[0].source[2], 0);
+        let child = &tree.nodes[group as usize];
+        let pair = Node::pair([(group, child); 2], |_| unreachable!("no spotlights"));
+        tree.nodes.push(pair);
+        let pair = tree.nodes.len() - 1;
+        let body = format!(r#"
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
+    let child=LightTreeChild(nodes[{pair}].lower_power,nodes[{pair}].links);
+    if(id.x==0u) output[0]=float4(child.axis,dot(select(child.mirrored,float2(1.),float2(0.)),float2(1.,2.)));
+}}
+"#);
+        let output = dispatch(&r, &tree, &body, 1)?[0];
+        assert_eq!(output[3], 1., "one lamp shows in reflections, none in refractions");
+        let shader = Vec3::from_slice(&output);
+        assert!((shader - mean).abs().max_element() < 1.5e-3, "{shader} vs {mean}");
     }
     Ok(())
 }

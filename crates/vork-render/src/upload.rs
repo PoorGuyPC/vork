@@ -27,6 +27,28 @@ struct Slot {
     submission: wgpu::SubmissionIndex,
 }
 
+// Fill disjoint parts of the same mapped allocation. The ring stays locked
+// until all writers finish, so avoid scheduling work on a pool whose other
+// tasks may themselves be waiting for this ring.
+fn stage(view: &mut wgpu::BufferViewMut, data: &[u8]) {
+    const STRIPE: usize = 4 << 20;
+    let mut dst = view.slice(..data.len());
+    if data.len() <= STRIPE {
+        return dst.copy_from_slice(data);
+    }
+    let split = (data.len() - 1) / STRIPE * STRIPE;
+    let (head, mut tail) = dst.split_at(split);
+    std::thread::scope(|scope| {
+        for (part, bytes) in head.into_chunks::<STRIPE>().0.into_iter().zip(data.chunks_exact(STRIPE)) {
+            scope.spawn(move || {
+                let mut part: wgpu::WriteOnly<'_, [u8]> = part.into();
+                part.copy_from_slice(bytes);
+            });
+        }
+        tail.copy_from_slice(&data[split..]);
+    });
+}
+
 impl Uploads {
     pub(crate) fn register(
         device: &wgpu::Device,
@@ -168,7 +190,7 @@ impl Uploads {
                 data.len(),
                 CHUNK_BYTES,
                 |start, view| {
-                    view.copy_from_slice(&data[start..start + view.len()]);
+                    stage(view, &data[start..start + view.len()]);
                 },
             )
         })();
@@ -239,7 +261,7 @@ impl Uploads {
                         |view| {
                             if pitch == source_pitch {
                                 let len = pitch * (count - 1) + row_bytes;
-                                view.slice(..len).copy_from_slice(&data[start..start + len]);
+                                stage(view, &data[start..start + len]);
                             } else {
                                 for row in 0..count {
                                     let source = start + row * source_pitch;

@@ -139,7 +139,7 @@ void first_hit_guides_closure<V:IVariant>(Closure c, float3 direction, float3 su
     float3 reflected_diffuse=0.;
     let color_view=base_color_lighting() || (frame.integrator.w&REG_INTEGRATOR_STUDIO_CLAY)!=0u;
     if(!color_view) {
-        let diffuse_albedo=diffuse_quadrature(c) ? guide_specular.directional_albedo : float3(-1.);
+        let diffuse_albedo=diffuse_quadrature(c) ? guide_specular.substrate_loss : float3(-1.);
         let roughness=specular_roughness(c.specular_roughness);
         let moments=brdf_moments(float2(max(dot(c.geometry_normal,view),.0001),roughness));
         let diffuse=(all(precomputed_diffuse>=float3(0.)) ? precomputed_diffuse : direct_diffuse<false>(c,view,diffuse_albedo,1.))*REG_PI;
@@ -193,7 +193,7 @@ void first_hit_guides<V:IVariant>(HitSurface shading,float3 direction,float weig
     float3 reflected_diffuse=0.;
     let color_view=base_color_lighting() || (frame.integrator.w&REG_INTEGRATOR_STUDIO_CLAY)!=0u;
     if(!color_view && !shading.s.is_hair) {
-        let diffuse_albedo=diffuse_quadrature(guide_layers.base) ? guide_specular.directional_albedo : float3(-1.);
+        let diffuse_albedo=diffuse_quadrature(guide_layers.base) ? guide_specular.substrate_loss : float3(-1.);
         let lighting_view=shading.s.view;
         let base_response=base_albedo<V>(c,guide_layers,lighting_view,guide_specular,diffuse_albedo,1.,precomputed_diffuse);
         let layer=material_layers<V>(c,guide_layers,lighting_view,true,frame.projection.z!=REG_REFLECTIONS_OFF);

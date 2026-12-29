@@ -1127,10 +1127,9 @@ fn published_grid_uses_the_destination_scalar_field() -> Result<()> {
 
 #[test]
 #[ignore = "requires a real ray-query GPU and pinned Slang"]
-fn huge_triangle_alongside_implicit_grid_renders_finitely() -> Result<()> {
-    // Regression for #6442: a valid finite mesh with ~3e38 vertices alongside a
-    // valid implicit grid must not poison downstream ray origins or trigger
-    // IMPLICIT_INVALID in std/final or std/path.
+fn huge_triangle_reports_its_range_without_blaming_the_implicit_grid() -> Result<()> {
+    // #6442, #6495: the grid is valid. An overflowing triangle must never
+    // shade an interior hit with the first vertex's attributes.
     let renderer = crate::test_renderer()?;
     let document = serde_json::json!({
         "version": 2,
@@ -1160,24 +1159,24 @@ fn huge_triangle_alongside_implicit_grid_renders_finitely() -> Result<()> {
         "render": {"camera": "cam", "resolution": [16, 16]}
     });
     for strategy in ["std/final", "std/path"] {
-        let mut scene = crate::test_scene(document.clone(), Path::new("."))?;
-        scene.render.settings = vork_scene::Settings::for_test_profile(strategy, Default::default());
-        scene.render.settings.samples = 1;
-        scene.render.settings.seed = 1;
-        let installed = renderer.install(scene, Path::new("."))?;
-        let mut frame = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
-        frame.submit_outputs(
-            &installed,
-            &renderer,
-            0.,
-            ReadbackOutputs { float: FloatOutputs { color: true, ..Default::default() }, ..Default::default() },
-        )?;
-        let collected = frame.collect(&renderer)?;
-        let color = collected.linear_rgba.context("expected float color readback")?;
-        assert!(
-            color.iter().all(|px| px.iter().all(|v| v.is_finite() && *v >= 0.)),
-            "{strategy}: nonfinite or negative pixel in huge-triangle + implicit scene"
-        );
+        for transformed in [false, true] {
+            let mut input = document.clone();
+            let size = if transformed { 1. } else { 4294967296. };
+            input["geometry"]["huge"]["attributes"]["POSITION"]["data"] =
+                serde_json::json!([[-size,-size,0.],[size,-size,0.],[0.,size,0.]]);
+            input["geometry"]["huge"]["attributes"]["TEXCOORD_0"] =
+                serde_json::json!({"type":"vec2","data":[[0,0],[1,0],[0.5,1]]});
+            if transformed { input["nodes"][2]["scale"] = serde_json::json!([1e22,1.,1.]); }
+            let mut scene = crate::test_scene(input, Path::new("."))?;
+            scene.render.settings = vork_scene::Settings::for_test_profile(strategy, Default::default());
+            scene.render.settings.samples = 1;
+            let installed = renderer.install(scene, Path::new("."))?;
+            let mut frame = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+            let error = frame.submit(&installed, &renderer, 0.).unwrap_err();
+            let message = format!("{error:#}");
+            ensure!(message.contains("huge") && message.contains("triangle") && !message.contains("implicit grid"),
+                "{strategy}, transformed={transformed}: {message}");
+        }
     }
     Ok(())
 }

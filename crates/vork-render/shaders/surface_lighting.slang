@@ -295,7 +295,7 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         sheet_prepared=transport_prepare<V>(original,view,true,s.normal,geometric);
     }
     let specular=specular_response<V>(l.base,view);
-    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
+    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.substrate_loss : float3(-1.);
     let prepared_diffuse=(base_color_only || is_hair) ? float3(0.) : direct_diffuse<false>(l.base,view,diffuse_albedo,reflection_scale);
     let facet=site.facet;
     var direct=float3(0.);
@@ -626,7 +626,7 @@ Response surface_radiance_at<V:IVariant,S:IShadows>(Varying v, Surface s, Layers
     // and path lighting. Reserve dielectric directional albedo only: the metal
     // mixture (and its compensation) belongs to glossy reflection, not to the
     // remaining dielectric substrate.
-    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
+    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.substrate_loss : float3(-1.);
     let base_response=base_albedo<V>(c,l,view,specular,diffuse_albedo,reflection_scale,prepared_diffuse);
     var diffuse=base_response.diffuse;
     var reflected=base_response.reflected;

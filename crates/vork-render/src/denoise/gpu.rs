@@ -312,6 +312,7 @@ pub(super) struct Workspace {
     bounds: wgpu::Buffer,
     readback: wgpu::Buffer,
     region: [u32; 4],
+    scale: f32,
     alignment: u32,
     halo: u32,
     size: [u32;2],
@@ -365,30 +366,35 @@ impl Workspace {
         let guide_halo = filters[..filters.len()-1].iter().map(|f| parameter(f, c"tileOverlap")).max().unwrap_or(0);
         device.check()?;
         ensure!(alignment.is_power_of_two(), "unsupported OIDN tile alignment {alignment}");
+        let cells = u64::from(size[0].div_ceil(16)) * u64::from(size[1].div_ceil(16));
         let buffer = |label, usage| r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label), size: 16, usage, mapped_at_creation: false,
+            label: Some(label), size: 32 + 4*cells, usage, mapped_at_creation: false,
         });
         let bounds = buffer("OIDN consumed pixel bounds", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let readback = buffer("OIDN bounds readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
-        Ok(Self {filters, shared, size, guides, bounds, readback, alignment,
+        Ok(Self {filters, shared, size, guides, bounds, readback, alignment, scale: 1.,
             halo: beauty_halo + guide_halo, region: [0,0,size[0],size[1]]})
     }
 
-    fn set_region(&mut self, bounds: [u32; 4]) -> Result<()> {
-        let [width, height] = self.size;
-        // Keep the pooling grid anchored at the full-image origin. Coarser
-        // rounding also lets moving silhouettes reuse committed filters.
-        let grid = self.alignment.max(128);
-        let lower = |v: u32| v.saturating_sub(self.halo) / grid * grid;
-        let upper = |v: u32, limit| (v + self.halo).next_multiple_of(grid).min(limit);
-        let region = [lower(width-bounds[0]), lower(height-bounds[1]),
-                      upper(bounds[2], width), upper(bounds[3], height)];
-        if region == self.region { return Ok(()); }
+    fn set_region(&mut self, region: [u32; 4], scale: f32) -> Result<()> {
+        if region == self.region && scale == self.scale { return Ok(()); }
+        let width = self.size[0];
+        let height = self.size[1];
         let [x,y,right,bottom] = region;
         let stride = width as usize * RGB_BYTES;
         let plane_size = stride * height as usize;
         for (index, filter) in self.filters.iter().enumerate() {
             let api = &filter.engine.api;
+            if index+1 == self.filters.len() {
+                unsafe { (api.float)(filter.handle,c"inputScale".as_ptr(),scale); }
+            }
+            if region == self.region {
+                if index+1 == self.filters.len() {
+                    unsafe { (api.commit_filter)(filter.handle); }
+                    filter.engine.check()?;
+                }
+                continue;
+            }
             let image = |name: &CStr, plane: usize| unsafe {
                 (api.image)(filter.handle, name.as_ptr(), self.shared.oidn.handle as Handle, 3,
                     (right-x) as usize, (bottom-y) as usize, plane*plane_size + y as usize*stride + x as usize*RGB_BYTES, RGB_BYTES, stride);
@@ -404,6 +410,7 @@ impl Workspace {
             filter.engine.check()?;
         }
         self.region = region;
+        self.scale = scale;
         Ok(())
     }
 }
@@ -425,6 +432,7 @@ impl super::Stage {
 pub(crate) struct Stage {
     layout: wgpu::BindGroupLayout,
     pack: wgpu::ComputePipeline,
+    meter: wgpu::ComputePipeline,
     unpack: wgpu::ComputePipeline,
 }
 impl Stage {
@@ -443,6 +451,7 @@ impl Stage {
             };
             Ok(Arc::new(Self {
                 pack: build(&crate::native::DENOISE_PACK)?,
+                meter: build(&crate::native::DENOISE_METER)?,
                 unpack: build(&crate::native::DENOISE_UNPACK)?,
                 layout,
             }))
@@ -500,10 +509,10 @@ impl Stage {
         }
         let workspace=engine.gpu_workspace.as_mut().unwrap();
         let count=stage.size[0]*stage.size[1];
-        let mut has_filtered_pixels = true;
+
         for channel in 0..if stage.spectral {3} else {1} {
         let params=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("OIDN preparation parameters"),
-            contents:bytemuck::cast_slice(&[count,samples as u32,stage.guide_alpha as u32,stage.size[0],stage.spectral as u32,channel,input_scale.to_bits(),0]),usage:wgpu::BufferUsages::UNIFORM});
+            contents:bytemuck::cast_slice(&[count,samples as u32,stage.guide_alpha as u32,stage.size[0],stage.spectral as u32,channel,input_scale.to_bits(),workspace.alignment.max(128),workspace.halo,0,0,0]),usage:wgpu::BufferUsages::UNIFORM});
         let buffers=[&params,&stage.accumulation,&stage.guides,&workspace.shared.buffer,&stage.output,&workspace.bounds];
         let entries:Vec<_>=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect();
         let bindings=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("OIDN preparation"),layout:&self.layout,entries:&entries});
@@ -520,7 +529,13 @@ impl Stage {
         }
         if channel == 0 { encoder.clear_buffer(&workspace.bounds, 0, None); }
         dispatch(encoder,&self.pack);
-        if channel == 0 { encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,16); }
+        {
+            let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("OIDN meter"),timestamp_writes:None});
+            pass.set_pipeline(&self.meter);
+            pass.set_bind_group(0,&bindings,&[]);
+            pass.dispatch_workgroups(stage.size[0].div_ceil(16),stage.size[1].div_ceil(16),1);
+        }
+        encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,workspace.bounds.size());
         let plane_bytes = u64::from(count) * RGB_BYTES as u64;
         // Later spectral passes retain the already filtered normal in OIDN.
         let planes = if !stage.use_guides { 1 } else if channel == 0 { 3 } else { 2 };
@@ -540,7 +555,7 @@ impl Stage {
         let (submission,finish)=segments.interop(r,encoder,"after GPU OIDN");
         timing.finish_ms+=finish;
         let (tx, rx) = std::sync::mpsc::channel();
-        if channel == 0 {
+        {
             workspace.readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
         }
         let mapped = workspace.shared.staging.as_ref().map(|staging| {
@@ -549,17 +564,17 @@ impl Stage {
             rx
         });
         r.wait(submission)?;
-        let filtered = (|| -> Result<()> {
-            if channel == 0 {
-                rx.recv()??;
-                let bounds = {
-                    let data = workspace.readback.get_mapped_range(..);
-                    *bytemuck::from_bytes::<[u32;4]>(&data)
-                };
-                workspace.readback.unmap();
-                has_filtered_pixels = bounds[2] != 0;
-                if has_filtered_pixels { workspace.set_region(bounds)?; }
-            }
+        let filtered = (|| -> Result<bool> {
+            rx.recv()??;
+            let (region, scale) = {
+                let data = workspace.readback.get_mapped_range(..);
+                let region = *bytemuck::from_bytes::<[u32;4]>(&data[16..32]);
+                let cells = bytemuck::cast_slice::<_,f32>(&data[32..]);
+                (region, super::beauty_scale(cells.iter().copied()))
+            };
+            workspace.readback.unmap();
+            let has_filtered_pixels = region[2] != 0;
+            if has_filtered_pixels { workspace.set_region(region, scale)?; }
             timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
             if let (Some(mapped), Some(staging)) = (mapped, &workspace.shared.staging) {
                 mapped.recv()??;
@@ -583,7 +598,7 @@ impl Stage {
                 engine.device.check()?;
             }
             timing.filter_ms+=start.elapsed().as_secs_f64()*1000.;
-            Ok(())
+            Ok(has_filtered_pixels)
         })();
         // Synchronous OIDN execution completes writes before Vulkan reacquires
         // ownership or Metal submits the tracked read on the renderer's queue.
@@ -601,7 +616,7 @@ impl Stage {
             r.wait(submission)?;
             timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
         }
-        filtered?;
+        let has_filtered_pixels = filtered?;
         if workspace.shared.staging.is_some() && has_filtered_pixels {
             let start = std::time::Instant::now();
             let mut upload = r.queue.write_buffer_with(&workspace.shared.buffer, 0, plane_bytes.try_into()?)

@@ -6,6 +6,7 @@ import catcher;
 import camera_environment;
 #endif
 import light_tree;
+import lamp_choice;
 import closure;
 import material_layout;
 import material_bindings;

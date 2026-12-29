@@ -50,6 +50,7 @@ export class Session {
   private replies: AsyncIterator<string>;
   private queue: Promise<unknown> = Promise.resolve();
   private next = 1;
+  private pipeError?: Error;
   private closed = false;
   private spawnError?: Error;
   private terminalError?: string;
@@ -59,6 +60,9 @@ export class Session {
     if (options.gpuMemoryMiB !== undefined) args.push('--gpu-memory-mib', String(options.gpuMemoryMiB));
     this.child = spawn(engine(), args, { stdio: ['pipe', 'pipe', 'inherit'] });
     this.child.on('error', error => { this.spawnError ??= error; });
+    // A failed write calls its callback and also emits an error on stdin,
+    // possibly after the request has removed its listeners.
+    this.child.stdin!.on('error', error => { this.pipeError ??= error; });
     this.replies = createInterface({ input: this.child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();
   }
   /** Install the whole scene, a file path or a scene object; omitted fields are defaults. Opening again
@@ -107,8 +111,11 @@ export class Session {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.request({ op: 'close' }, true);
-    this.child.stdin!.end();
+    try {
+      await this.request({ op: 'close' }, true);
+    } finally {
+      this.child.stdin!.end();
+    }
   }
   private request(body: Record<string, unknown>, closing = false): Promise<Record<string, unknown>> {
     if (this.terminalError && !closing) return Promise.reject(new Error(this.terminalError));
@@ -124,6 +131,7 @@ export class Session {
         if (closing) return {};
         throw new Error(this.terminalError);
       }
+      if (closing && (this.child.exitCode !== null || this.child.signalCode !== null)) return {};
       if (this.spawnError) launchError(this.spawnError);
       // Request-local handlers, removed when the request settles so a long
       // session does not accumulate listeners on the child.
@@ -139,10 +147,20 @@ export class Session {
       exit.catch(() => {});
       try {
         const written = new Promise<void>((resolve, reject) => {
+          if (this.pipeError) return reject(this.pipeError);
           this.child.stdin!.write(line, error => error ? reject(error) : resolve());
         });
-        await Promise.race([written, exit]);
-        const answer = await Promise.race([this.replies.next(), exit]);
+        let answer;
+        try {
+          await Promise.race([written, exit]);
+          answer = await Promise.race([this.replies.next(), exit]);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (closing && (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED' ||
+              this.child.exitCode !== null || this.child.signalCode !== null)) return {};
+          throw error;
+        }
+        if (closing && answer.done) return {};
         if (answer.done) throw new Error(`vork session ended (exit ${this.child.exitCode ?? 'unknown'}) before replying to ${op}`);
         const reply = JSON.parse(answer.value) as Record<string, unknown>;
         if (reply.id !== id) throw new Error(`vork session replied out of order (expected ${id}, got ${reply.id})`);

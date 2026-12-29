@@ -89,7 +89,7 @@ ControlResponse control_terms<V:IVariant>(Varying v, Surface s) {
     let view=s.view;
     let roughness=specular_roughness(l.base.specular_roughness);
     var packed_roughness=roughness;
-    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.directional_albedo : float3(-1.);
+    let diffuse_albedo=diffuse_quadrature(l.base) ? specular.substrate_loss : float3(-1.);
     let base_response=base_albedo<V>(c,l,view,specular,diffuse_albedo,1.);
     var diffuse=base_response.diffuse;
     var reflected=base_response.reflected;

@@ -8,6 +8,12 @@ measurements name their earlier revisions because they were not rerun at that ti
 
 ## Fixed scene and output limits
 
+For triangle ray intersections, keep coordinates within ±2^30 in object and
+world space. The renderer checks object bounds and a conservative world bound
+for host placements. Shared animated instances and computed placements can add
+a GPU transform after this check. Rescale large meshes and their placements
+together to avoid overflow when computing triangle normals.
+
 <!-- generated-limits:start -->
 Setup allows 300 seconds per required stage and for default GPU shader warmup. Exhaustive and CPU setup allow up to 90 minutes per shader warmup stage.
 Scene JSON allows up to 2127 nested arrays and objects, supporting node hierarchies 1000 levels deep.
@@ -106,6 +112,13 @@ Profile agreement alone does not establish accuracy. See
 [profile guidance](help/profiles.md).
 
 ## Glass and caustics
+
+When gathering caustic photons across objects, the renderer treats surfaces as
+touching if their separation along the receiving normal is less than 1/65536
+of the current gather radius. It also treats them as touching if their FP32
+position intervals overlap along that normal. A thin gap below either limit
+can therefore let light through an opaque sheet. Keep distinct surfaces farther
+apart than both limits and place small details near the coordinate origin.
 
 Use `--profile std/path` for caustics and angular transmission. The raster
 transport in `std/final` does not trace refracted caustics. Its rough glass shadow

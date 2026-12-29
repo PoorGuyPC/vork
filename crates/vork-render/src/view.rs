@@ -85,6 +85,7 @@ pub(crate) struct ViewLighting {
     pub(crate) uniform: wgpu::Buffer,
     pub(crate) lights: wgpu::Buffer,
     pub(crate) analytic_light_tree: wgpu::Buffer,
+    pub(crate) light_tree_splits: lights::tree::Splits,
     pub(crate) cluster_config: wgpu::Buffer,
     pub(crate) cluster_lights: wgpu::Buffer,
     pub(crate) clusters: Option<(wgpu::ComputePipeline, wgpu::BindGroup, [u32; 3])>,
@@ -98,7 +99,7 @@ impl ViewLighting {
         if !bytes.is_empty() { changes.upload(&self.lights, 0, bytes); }
         let tree = &self.analytic_light_tree;
         changes.derive_upload(crate::values::ChangeKey::LightTree(tree.clone()), bytes, tree, 0, || {
-            Ok((0u32, bytemuck::cast_slice(&crate::lights::distribution::nodes(lights)?).to_vec()))
+            Ok((0u32, bytemuck::cast_slice(&crate::lights::distribution::records(lights, self.light_tree_splits)?).to_vec()))
         })?;
         Ok(())
     }
@@ -481,9 +482,10 @@ impl ViewState {
                 &vec![0; if scene_work {batch.capacity().max(1)} else {1} * std::mem::size_of::<Light>()],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
+            let light_tree_splits = if view_graph.runs(Pass::Path) { lights::tree::Splits::Cheapest } else { lights::tree::Splits::Halves };
             let analytic_light_tree = init(
                 d, "analytic spatial light tree",
-                &vec![0; crate::lights::distribution::node_count(if scene_work {batch.capacity()} else {0}) * std::mem::size_of::<crate::lights::tree::Node>()],
+                &vec![0; crate::lights::distribution::record_count(if scene_work {batch.capacity()} else {0}, light_tree_splits) * std::mem::size_of::<crate::lights::tree::Node>()],
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             let list_stride = batch.capacity() as u32 + constants::CLUSTER_LIST_HEADER;
@@ -542,6 +544,7 @@ impl ViewState {
                 uniform: batch_uniform,
                 lights,
                 analytic_light_tree,
+                light_tree_splits,
                 cluster_config: config,
                 cluster_lights: mask,
                 clusters,

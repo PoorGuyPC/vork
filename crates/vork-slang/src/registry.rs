@@ -349,20 +349,20 @@ registry! {
     // Sum of absolute accumulated camera-path RGB radiance discarded by fog watchdogs.
     DISCARDED_MEDIUM_RADIANCE_WORD: u32 => u32, "REG_DISCARDED_MEDIUM_RADIANCE_WORD" = 14;
     // Shared photon hash table, caster AABB table, fast-skip metadata header, and packed deposit layout (32-bit words).
-    // Meta header layout: [0]=has_deposits, [1..4]=aabb_min_ordered, [4..7]=aabb_max_ordered, [7..39]=1024-bit object bloom filter.
+    // Meta header layout: [0]=has_deposits, [1..4]=aabb_min_ordered, [4..7]=aabb_max_ordered.
     PHOTON_IDS: u32 => u32, "REG_PHOTON_IDS" = 524288;
     PHOTON_BUCKETS: u32 => u32, "REG_PHOTON_BUCKETS" = 262144;
     PHOTON_MAX_CASTERS: u32 => u32, "REG_PHOTON_MAX_CASTERS" = 32;
     PHOTON_CASTER_STRIDE: u32 => u32, "REG_PHOTON_CASTER_STRIDE" = 7;
     // 1 header + 32 * 7 caster records (225) + 95 causal pass-to-pass feedback words.
     PHOTON_CASTER_TABLE_WORDS: u32 => u32, "REG_PHOTON_CASTER_TABLE_WORDS" = 320;
-    PHOTON_META_WORDS: u32 => u32, "REG_PHOTON_META_WORDS" = 40;
+    PHOTON_META_WORDS: u32 => u32, "REG_PHOTON_META_WORDS" = 7;
     PHOTON_FLUX: u32 => u32, "REG_PHOTON_FLUX" = 0;
     PHOTON_INCOMING: u32 => u32, "REG_PHOTON_INCOMING" = 3;
     PHOTON_COUNTS: u32 => u32, "REG_PHOTON_COUNTS" = 6;
     PHOTON_WAVELENGTH: u32 => u32, "REG_PHOTON_WAVELENGTH" = 7;
     PHOTON_SPECTRAL_FLUX: u32 => u32, "REG_PHOTON_SPECTRAL_FLUX" = 8;
-    // Both grid walks read object, position and next before accepting a photon.
+    // Gather checks the deposit object as well as its position.
     // Keep those five words together so rejected links touch fewer cache lines.
     PHOTON_OBJECT: u32 => u32, "REG_PHOTON_OBJECT" = 9;
     PHOTON_POSITION: u32 => u32, "REG_PHOTON_POSITION" = 10;
@@ -672,8 +672,8 @@ registry! {
     RAY_QUERY_CROSSING_ALLOWANCE: u32 => u32, "REG_RAY_QUERY_CROSSING_ALLOWANCE" = RAY_QUERY_CANDIDATE_ALLOWANCE * 2;
     /// Halving a nonempty 32-bit index range takes at most one comparison per bit.
     U32_SEARCH_STEPS: u32 => u32, "REG_U32_SEARCH_STEPS" = u32::BITS;
-    /// One finite/infinite split, then median splits of at most a u32 count of
-    /// units, then of at most a u32 count of sources inside one coincident run.
+    /// One finite/infinite split, then splits of at most a u32 count of units,
+    /// then of at most a u32 count of sources inside one coincident run.
     LIGHT_TREE_MAX_DEPTH: u32 => u32, "REG_LIGHT_TREE_MAX_DEPTH" = 2 * u32::BITS + 1;
     /// A uniform rank among a coincident lamp run's members redraws a 32-bit
     /// word with probability below members / 2^32 <= 2^-9 (at most 2^23 lamps),

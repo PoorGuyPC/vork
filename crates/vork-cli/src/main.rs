@@ -1076,16 +1076,10 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         let mut staged = vork_std::sim::evaluate_parsed(builder, request, &source_base, Some(vork_render::simulation_parts))
             .map_err(vork_render::failure::scene)?;
         if *inline {
-            let mut response = staged.into_inline();
+            let response = staged.into_inline();
             vork_render::validate_sim_builder(builder, &response, &source_base)
                 .map_err(vork_render::failure::scene)?;
-            scene_writer::relocate_to_cwd(
-                response.get_mut("scene").expect("simulation builder reply"),
-                &source_base,
-                &cwd,
-            )
-            .map_err(vork_render::failure::scene)?;
-            std_command::write_builder(response, output.as_deref(), true, true)?;
+            std_command::write_builder(response, output.as_deref(), true, true, &source_base)?;
         } else {
             let mut packed_counts = std::collections::BTreeMap::new();
             let mut staged_words = std::collections::BTreeMap::new();

@@ -787,7 +787,7 @@ fn translated_rectangle_tree_encloses_both_face_edges() -> Result<()> {
     light.position[0] = 262144.;
     light.emitter_u[0] = 0.03125;
     let sources = tree::analytic_sources(&[light]);
-    let tree = tree::Tree::build(&sources)?;
+    let tree = tree::Tree::build(&sources, tree::Splits::Cheapest)?;
     let root = tree.nodes[0];
     let x = f64::from(light.position[0]);
     let half_width = 0.5 * f64::from(light.emitter_u[0]);
@@ -802,7 +802,7 @@ fn translated_rectangle_survives_slab_roundoff() -> Result<()> {
     let mut light = spread_light("rectangle", std::f32::consts::PI);
     light.position[0] = 262144.;
     light.emitter_u[0] = 0.03125;
-    let tree = tree::Tree::build(&tree::analytic_sources(&[light]))?;
+    let tree = tree::Tree::build(&tree::analytic_sources(&[light]), tree::Splits::Cheapest)?;
     let root = tree.nodes[0];
     let origin = -277029.78125_f32;
     let dx = 0.6873227358_f32;

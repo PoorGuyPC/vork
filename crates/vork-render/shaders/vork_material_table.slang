@@ -47,7 +47,7 @@ static const uint MATERIAL_AVERAGE=1u;
 static const uint MATERIAL_COVERED=2u;
 // Both readers of a rule ask here. The path tracer has rays alone: the compiler drops the other rules from its shaders.
 uint opacity_rule(uint opacity_use) {
-#ifdef VORK_QUEUED_PATH
+#if defined(VORK_QUEUED_PATH) || defined(VORK_PATH_MATERIAL_CALLABLE)
     return MATERIAL_AT_POINT;
 #else
     return opacity_use;
@@ -119,10 +119,13 @@ float4 material_image_past_edge(uint2 word,float2 uv,float2 spread,bool2 past) {
 float4 material_image(uint address,float2 uv,float2 dx,float2 dy) {
     let flags=material_words[address+1u];
     let word=uint2(material_words[address],flags&~((REG_FLAG_CLAMP_U|REG_FLAG_CLAMP_V)<<REG_MATERIAL_IMAGE_CLAMP_SHIFT));
+    // Only raster blends send a negative scale across the program boundary.
+#if !defined(VORK_QUEUED_PATH) && !defined(VORK_PATH_MATERIAL_CALLABLE)
     if(material_texture_scale<0.) {
         let past=material_past_edge(flags>>REG_MATERIAL_IMAGE_CLAMP_SHIFT,uv);
         if(any(past)) {return material_image_past_edge(word,uv,sqrt(dx*dx+dy*dy)*-material_texture_scale,past);}
     }
+#endif
     return material_image(word,uv,dx,dy);
 }
 // Texture coordinates and their screen derivatives, taken in uniform control flow so

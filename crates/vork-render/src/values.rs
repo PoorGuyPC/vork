@@ -701,6 +701,69 @@ fn turned(s: &InstalledScene, root: &crate::install::MeshRoot, poses: &std::coll
     })
 }
 
+// camera_ray.slang computes length(cross(e1,e2)) in FP32. For coordinates
+// bounded by L, edge components are at most 2L and cross components at most
+// 8L². The squared length is at most 192L⁴, or 0.75 × 2^128 at L = 2^30.
+// Check object coordinates and the conservative host placement envelope.
+fn triangle_range(bounds: (Vec3, Vec3), model: Mat4) -> bool {
+    const LIMIT: f32 = (1u64 << 30) as f32;
+    if !bounds.0.is_finite() || !bounds.1.is_finite() || !model.is_finite() { return false; }
+    let extent = bounds.0.abs().max(bounds.1.abs());
+    if !extent.cmple(Vec3::splat(LIMIT)).all() { return false; }
+    let world = model.x_axis.abs() * extent.x + model.y_axis.abs() * extent.y
+        + model.z_axis.abs() * extent.z + model.w_axis.abs();
+    world.truncate().cmple(Vec3::splat(LIMIT)).all()
+}
+
+#[test]
+fn triangle_range_reserves_room_for_squared_normals() {
+    let limit = (1u32 << 30) as f32;
+    let extent = Vec3::splat(limit);
+    assert!(triangle_range((-extent, extent), Mat4::IDENTITY));
+    let outside = Vec3::splat(f32::from_bits(limit.to_bits() + 1));
+    assert!(!triangle_range((-outside, outside), Mat4::IDENTITY));
+    assert!(!triangle_range((-extent, extent), Mat4::from_scale(Vec3::splat(2.))));
+    let edge = 2. * limit;
+    assert!(Vec3::splat(2. * edge * edge).length_squared().is_finite());
+}
+
+// The final GPU stage publishes ordered-float bounds, possibly shared by
+// several draws. Read changed sources together before ray traversal. Retain
+// object bounds across transform edits, never a world-space verdict.
+fn read_triangle_bounds(
+    r: &Renderer,
+    sources: std::collections::HashMap<&wgpu::Buffer, u64>,
+    cache: &mut std::collections::HashMap<wgpu::Buffer, (u64, (Vec3, Vec3))>,
+) -> Result<()> {
+    if sources.is_empty() { return Ok(()); }
+    let read = gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
+        label: Some("triangle range"), size: sources.len() as u64 * 28,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    for (i, source) in sources.keys().enumerate() {
+        encoder.copy_buffer_to_buffer(source, 0, &read, i as u64 * 28, 28);
+    }
+    let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
+    r.wait(Some(submission))?;
+    rx.recv()??;
+    let bytes = read.get_mapped_range(..);
+    let decode = |v: u32| f32::from_bits(if v & 0x80000000 != 0 { v ^ 0x80000000 } else { !v });
+    for ((source, revision), words) in sources.iter().zip(bytemuck::cast_slice::<_, u32>(&bytes).chunks_exact(7)) {
+        // Empty live prefixes have no triangles. Producer diagnostics still
+        // report invalid vertices independently of the spatial reduction.
+        let bounds = if words[6] != 0 || words[0] == u32::MAX { (Vec3::ZERO, Vec3::ZERO) } else {
+            let point = |i: usize| Vec3::new(decode(words[i]), decode(words[i+1]), decode(words[i+2]));
+            (point(0), point(3))
+        };
+        cache.insert((*source).clone(), (*revision, bounds));
+    }
+    Ok(())
+}
+
 impl FrameSlot {
     /// Evaluates this sample's time-varying values. Returns the packed upload bytes,
     /// their destinations, the camera view matrix and the frame uniform.
@@ -1317,11 +1380,42 @@ impl FrameSlot {
         if published_objects {
             changes.publish(ChangeKey::Buffer(self.objects.clone()));
         }
+        let ray_triangle = |index: usize| {
+            let draw = &s.draws[index];
+            s.rays.is_some() && draw.implicit.is_none() && draw.curves.is_none()
+                && draw.procedural_points.is_none() && draw.count != 0
+        };
+        if s.rays.is_some() && (s.displacement.is_some() || s.compute.is_some()) {
+            let mut sources = std::collections::HashMap::new();
+            for (index, geometry) in self.deforms.iter().enumerate() {
+                let Some(source) = geometry.as_ref().and_then(|g| g.gpu_bounds.as_ref()) else { continue };
+                if !ray_triangle(index) { continue; }
+                let revision = changes.buffer_revision(source);
+                if changes.buffer_dirty(source) || self.triangle_bounds.get(source).map(|b| b.0) != Some(revision) {
+                    sources.insert(source, revision);
+                }
+            }
+            read_triangle_bounds(r, sources, &mut self.triangle_bounds)?;
+        }
         let mut shadow_local_bounds=s.rays.as_ref().filter(|r|r.dynamic_shadow_bounds()).map(|_|Vec::with_capacity(s.draws.len()));
         for (index, draw) in s.draws.iter().enumerate() {
             let displaced=displacement_bounds.get(index).copied().flatten();
             let gpu_bounds=self.deforms[index].as_ref().is_some_and(|g|g.gpu_bounds.is_some());
             let evaluated=if gpu_bounds {None} else {displaced.or_else(||draw.deform.as_ref().and_then(|deform|local_bounds[deform.job]))};
+            if ray_triangle(index) {
+                let bounds = match self.deforms[index].as_ref().and_then(|g| g.gpu_bounds.as_ref()) {
+                    Some(source) => self.triangle_bounds[source].1,
+                    None => evaluated.unwrap_or(draw.bounds),
+                };
+                for object in draw.instances.clone() {
+                    let id = object as usize;
+                    if !triangle_range(bounds, self.object_values[id].model) {
+                        return Err(crate::failure::scene(anyhow::anyhow!(
+                            "Mesh {:?} exceeds the triangle ray intersection range (2^30 per coordinate). Rescale the geometry and its transform.",
+                            s.nodes[s.roots[id].node].node.name)));
+                    }
+                }
+            }
             self.geometry_bounds[index]=displaced;
             if let Some(bounds)=&mut shadow_local_bounds {
                 bounds.push(evaluated.unwrap_or_else(||if draw.evaluated() {(Vec3::splat(f32::NEG_INFINITY),Vec3::splat(f32::INFINITY))} else {draw.bounds}));

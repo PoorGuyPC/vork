@@ -1475,7 +1475,7 @@ import bsdf;
         let paint_mip: &[&[BindGroupLayoutEntry]] = &[&crate::footage::movie_upload::REDUCTION_LAYOUT];
         checked.push((&PAINT_MOVIE_PUBLISH, paint_movie));
         checked.push((&PAINT_MIP_REDUCE, paint_mip));
-        for shader in [&DENOISE_PACK, &DENOISE_UNPACK] {checked.push((shader,denoise_groups));}
+        for shader in [&DENOISE_PACK, &DENOISE_METER, &DENOISE_UNPACK] {checked.push((shader,denoise_groups));}
         let aov = crate::aov::layout_entries();
         let aov_groups: &[&[BindGroupLayoutEntry]] = &[&aov];
         checked.push((&AOV_RESOLVE_AOV_ACCUMULATE, aov_groups));

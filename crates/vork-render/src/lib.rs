@@ -4657,11 +4657,9 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
         let Some(image) = scene.images.get(name).filter(|image| image.file.is_some() || image.render.is_some()) else {continue};
         let source = texture_source::TextureSource::scene(name, image);
         let path = match source {
-            texture_source::TextureSource::File(file) => base.join(file),
-            texture_source::TextureSource::Media {file, ..} => {
-                complete &= identity == InputIdentity::Export;
-                base.join(file)
-            }
+            // A sequence's members and a movie's bytes are files like any other. Which picture a request shows is
+            // chosen when it draws, so the same files keep the installation at every time.
+            texture_source::TextureSource::File(file) | texture_source::TextureSource::Media {file, ..} => base.join(file),
             // A rendered image is drawn from this document at the frame's time: its definition is in the scene
             // the export identity digests, and the files it reads are this walk's (its world's sources and image
             // graph) and its canvas's paints, read below. Session reuse does not prove it unchanged.

@@ -16,6 +16,8 @@ struct Source {
     srgb: bool,
     pixels: Vec<u32>,
     media: Option<std::sync::Mutex<crate::footage::Source>>,
+    /// A movie's decoder.
+    movie: Option<std::sync::Mutex<crate::footage::frame_worker::IdleWorker<image::DynamicImage>>>,
     identity: blake3::Hash,
 }
 impl Images {
@@ -46,8 +48,10 @@ impl Images {
                     None => crate::texture_source::missing_image(&path),
                 })
             } else {Vec::new()};
+            let movie=media.as_ref().and_then(|media|media.lock().unwrap().light_reader(r.device.limits().max_texture_dimension_2d,
+                definition.color_space,crate::texture_source::upload(srgb))).map(std::sync::Mutex::new);
             let slot=sources.len() as u32;
-            sources.push(Source {name:name.into(),definition,srgb,pixels,media,identity});
+            sources.push(Source {name:name.into(),definition,srgb,pixels,media,movie,identity});
             Ok(slot)
         })?;
         let images=Self {sources,animation:crate::animation::Plan::compile_in(scene,base,None,opened)?,fps:scene.render.fps,max_side:r.device.limits().max_texture_dimension_2d};
@@ -115,8 +119,12 @@ impl Images {
                 let time=request.exact()?;
             let base=s.definition.time.as_ref().map(|t|vork_time::exact::Germ::point(t.exact())).unwrap_or_else(||time.clone());
             let clock=self.animation.image_time_exact(&samples,&time,&s.name,base)?;
-                words.extend(encode(&s.definition,s.srgb,media.lock().unwrap().frame_color_exact(&clock,self.fps,self.max_side,s.definition.color_space,crate::texture_source::upload(s.srgb),true)
-                    .map_err(|error|crate::texture_source::for_image(error,&s.name))?));
+                let mut media=media.lock().unwrap();
+                let picture=match &s.movie {
+                    Some(movie)=>media.frame_index_exact(&clock,self.fps).and_then(|index|movie.lock().unwrap().frame(index)),
+                    None=>media.frame_color_exact(&clock,self.fps,self.max_side,s.definition.color_space,crate::texture_source::upload(s.srgb),true),
+                }.map_err(|error|crate::texture_source::for_image(error,&s.name))?;
+                words.extend(encode(&s.definition,s.srgb,picture));
             } else {words.extend_from_slice(&s.pixels);}
         }
         Ok(words)

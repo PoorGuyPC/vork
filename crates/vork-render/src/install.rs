@@ -5846,9 +5846,11 @@ impl InstalledScene {
         }
         // The geometry and visibility proofs are install facts. Compile the
         // lamp tree and MIS replay out of both hot stages on other scenes.
-        // Only Metal replays lamp hits. On an L4 the replay leaves the same noise as the
-        // plain method and costs up to 5% more time per picture.
-        slang.shared_lamp_hits = r.adapter_info.backend == wgpu::Backend::Metal
+        // A sharp reflection can hit a lamp whose direct-light probability is
+        // tiny. For tree selection, test the continuation independently so its
+        // contribution never needs the reciprocal of that probability.
+        let tree_lamps = light_plan.nodes.len() > crate::passes::path::FLAT_LAMP_CAPACITY as usize;
+        slang.shared_lamp_hits = (tree_lamps || r.adapter_info.backend == wgpu::Backend::Metal)
             && specular_lamp_receiver && light_plan.nodes.len()>1
             && slang.propagation.is_none() && !slang.procedural_hits && medium.is_none()
             && !queues.fields && !queues.authored_queries && !queues.shadow_shade
@@ -6281,7 +6283,9 @@ impl InstalledScene {
                 programs.as_ref().map_or(Default::default(), |p|p.dependencies()),plan.deform))
         } else {None};
         let probes = probe_compiler.map(|(compiler, bounces)| {
-            let dependencies = programs.as_ref().map_or(Default::default(), |p| p.dependencies());
+            let mut dependencies = programs.as_ref().map_or(Default::default(), |p| p.dependencies());
+            // A built-in material is no program, yet its bounce follows the picture a sequence or movie shows.
+            dependencies.images |= textures.footage.values().any(|image| image.per_sample);
             let timed = dependencies.time || medium.as_ref().is_some_and(|m| crate::proofs::Group::Fog.disabled() || m.native.time_dependent) || compute.is_some() || plan.deform || animation.has_material_bindings();
             {
                 let mut field=probe_field.context("retained indirect lighting: missing receiver field")?;

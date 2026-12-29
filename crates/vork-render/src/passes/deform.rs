@@ -69,7 +69,7 @@ fn vertices_beyond_one_dispatch_row_are_evaluated() -> Result<()> {
     let mut morphs = vec![0.; count * constants::MORPH_FLOATS];
     for delta in morphs.chunks_exact_mut(constants::MORPH_FLOATS) { delta[2] = 1.; }
     let influences = vec![Influence { JOINTS_0: [0; 4], WEIGHTS_0: [1., 0., 0., 0.] }; count];
-    let deform = crate::geometry::deformation(&r, None, 0, None, &vertices, influences, morphs, 1, 1, 1)?;
+    let deform = crate::geometry::deformation(&r, None, 0, None, &vertices, influences, morphs, 1, 1, 1, None)?;
     let mut params = header(&deform).to_vec();
     params.extend(Mat4::IDENTITY.to_cols_array());
     params.extend([2., 0., 0., 0.]);
@@ -114,12 +114,12 @@ fn slang_layout() {
 pub(crate) fn header(deform: &Deform) -> [f32; 4] {
     let count = deform.source.size() / std::mem::size_of::<Vertex>() as u64;
     let sets = deform.influences.size() / std::mem::size_of::<Influence>() as u64 / count;
-    let targets = deform.morphs.size() / (count * constants::MORPH_FLOATS as u64 * 4);
+    // The high bit tells deform.slang that the delta array has an adjacency tail.
     [
         f32::from_bits(count as u32),
-        f32::from_bits(sets as u32),
+        f32::from_bits(sets as u32 | (u32::from(deform.normal_adjacency) << 31)),
         deform.joints as f32,
-        f32::from_bits(targets as u32),
+        f32::from_bits(deform.targets as u32),
     ]
 }
 
@@ -364,7 +364,7 @@ fn generated_normals_follow_evaluated_faces_at_all_poses() -> Result<()> {
             if triangle!=1 && corner==2 {morphs[(triangle*3+corner)*constants::MORPH_FLOATS+2]=1.;}
         }
     }
-    let deform=crate::geometry::deformation(&r,None,0,None,&vertices,influences,morphs,2,1,1)?;
+    let deform=crate::geometry::deformation(&r,None,0,None,&vertices,influences,morphs,2,1,1,None)?;
     let params=|weight:f32,shift:f32| {
         let mut p=header(&deform).to_vec();
         p.extend(Mat4::IDENTITY.to_cols_array());

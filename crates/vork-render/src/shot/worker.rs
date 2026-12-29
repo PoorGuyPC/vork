@@ -1911,8 +1911,13 @@ impl Installed {
 impl InstalledScene {
     pub(crate) fn plan_values(&self, before: &Scene, next: &Scene, animation_changed: bool) -> Result<ValueEdit> {
         let installed = self;
-        if !installed.footage.is_empty() || (installed.compute.is_some() && before.simulation.is_none()) {
-            return Ok(ValueEdit::Reinstall("installation owns evaluated media or compute state"));
+        // A file's pictures are chosen when a frame draws, whatever the values are. A canvas's picture is drawn
+        // from its own part of the document, which this comparison does not reach.
+        if installed.footage.values().any(|image| image.canvas.is_some()) {
+            return Ok(ValueEdit::Reinstall("the installation draws a canvas's picture"));
+        }
+        if installed.compute.is_some() && before.simulation.is_none() {
+            return Ok(ValueEdit::Reinstall("installation owns evaluated compute state"));
         }
         if before.has_composition_parts() {
             return Ok(ValueEdit::Reinstall("the installed world omits nested compositions"));
@@ -4940,8 +4945,9 @@ mod tests {
         for name in ["0001.png", "0002.png", "1.png", "2.png", "movie.MOV"] {
             std::fs::write(base.join(name), b"source bytes")?;
         }
-        for file in ["%04d.png", "%d.png", "movie.MOV"] {
-            assert!(tracked_files(crate::validate_files(&image_scene(file)?, &base)?).is_none(), "{file}");
+        for (file, member) in [("%04d.png", "0002.png"), ("%d.png", "2.png"), ("movie.MOV", "movie.MOV")] {
+            let files = tracked_files(crate::validate_files(&image_scene(file)?, &base)?).expect(file);
+            assert!(files.iter().any(|(path, _)| path == &base.join(member)), "{file}: {files:?}");
         }
         // glTF dependencies use ordinary URI decoding, including BOM admission.
         std::fs::write(base.join("mesh data.payload"), [0u8; 4])?;
@@ -5300,6 +5306,267 @@ mod tests {
         assert_eq!(reuse, Reuse::Reused);
         assert_eq!(report["install_reused"], true);
         assert_eq!(before, after);
+        Ok(())
+    }
+
+    /// A lit floor and a panel that shows a six-picture sequence through one of a world's uses of it.
+    fn sequence_scene(base: &Path, usage: &str, blur: bool) -> Result<serde_json::Value> {
+        for (index, [r, g, b]) in [[230u8, 20, 10], [20, 220, 40], [30, 40, 240], [240, 230, 20], [10, 200, 220], [250, 120, 200]].into_iter().enumerate() {
+            image::RgbImage::from_fn(16, 16, |x, y| image::Rgb(if (x / 4 + y / 4 + index as u32) % 2 == 0 { [r, g, b] } else { [b / 2, r / 2, g / 2] }))
+                .save(base.join(format!("film-{index:03}.png")))?;
+        }
+        let film = json!({"image":"film"});
+        let mut scene = json!({"version":2,"render":{"resolution":[48,32],"fps":24,"duration":0.25,"dither":false},
+            "images":{"film":{"file":"film-%03d.png","color_space":"sRGB"}},
+            "geometry":{"quad":{"attributes":{"POSITION":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]]},
+                "TEXCOORD_0":{"type":"vec2","data":[[0,0],[1,0],[1,1],[0,1]]}},"indices":{"type":"u32","data":[0,1,2,0,2,3]}}},
+            "materials":{"floor":{"program":"std/openpbr","double_sided":true,"inputs":{"base_color":[0.7,0.7,0.7]}},
+                "panel":{"program":"std/openpbr","double_sided":true,"inputs":{"base_color":[0.6,0.6,0.6]}}},
+            "nodes":[{"name":"camera","type":"camera","translation":[0,0.6,4]},
+                {"name":"key","type":"light","shape":"point","translation":[1,2,3],"energy":60},
+                {"name":"ground","type":"mesh","geometry":"quad","materials":["floor"],"translation":[0,-1,0],"rotation":[-0.7071068,0,0,0.7071068],"scale":[3,3,1]},
+                {"name":"screen","type":"mesh","geometry":"quad","materials":["panel"],"translation":[0,0.1,-0.5]}]});
+        if blur { scene["render"]["motion_blur"] = json!({"shutter":1.5,"position":"center"}); }
+        match usage {
+            "base_color" => scene["materials"]["panel"]["inputs"]["base_color"] = film,
+            "lamp" => {
+                scene["materials"]["panel"]["inputs"]["emission_color"] = film;
+                scene["materials"]["panel"]["inputs"]["emission_luminance"] = json!(8);
+            }
+            "cutout" => {
+                scene["images"]["film"]["color_space"] = json!("Non-Color");
+                scene["materials"]["panel"]["inputs"]["geometry_opacity"] = film;
+            }
+            "environment" => {
+                scene["materials"]["world"] = json!({"program":"std/environment_image","inputs":{"image":film}});
+                scene["nodes"].as_array_mut().unwrap().push(json!({"name":"world","type":"light","shape":"environment","material":"world"}));
+            }
+            // Displacement by a changing image is ignored with a warning, so only the surface follows the pictures.
+            "program" | "displacement" => {
+                let displace = if usage == "displacement" {
+                    "float3 displace(DisplacementContext c, Inputs i) { return float3(0., 0., sample(i.film, float2(.5), c).r); }"
+                } else { "" };
+                scene["programs"] = json!({"show":{"source":format!("import vork; struct Inputs {{ Image film; }}; {displace} \
+                    Closure surface(ShadingContext c, Inputs i) {{ Closure r = {{}}; r.base_color = sample(i.film, c.TEXCOORD_0, c).rgb; return r; }}")}});
+                scene["materials"]["panel"] = json!({"program":"show","inputs":{"film":film}});
+            }
+            other => unreachable!("{other}"),
+        }
+        Ok(scene)
+    }
+
+    fn movie_of_the_sequence(base: &Path) -> Result<()> {
+        let encoded = std::process::Command::new("ffmpeg").args(["-v", "error", "-framerate", "24", "-i"])
+            .arg(base.join("film-%03d.png")).args(["-c:v", "ffv1"]).arg(base.join("film.mkv")).status()?;
+        anyhow::ensure!(encoded.success(), "movie fixture");
+        Ok(())
+    }
+
+    /// Every use a world makes of a sequence: one kept installation follows seeds, seeks, ranges, shutters and
+    /// edits, installs once, and draws what an installation that never showed another picture draws.
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn a_kept_world_shows_the_pictures_of_a_sequence_without_installing() -> Result<()> {
+        for profile in ["std/path", "std/final"] { for usage in ["base_color", "lamp", "cutout", "environment", "program", "displacement"] { for blur in [false, true] {
+            let case = format!("{profile} {usage} blur={blur}");
+            let directory = tempfile::tempdir()?;
+            let base = directory.path();
+            let mut scene = sequence_scene(base, usage, blur)?;
+            let shot = |name: &str, seed: u32, frames: std::ops::RangeInclusive<usize>| -> Result<Shot> {
+                let mut shot = edit_picture_shot(base, profile, name)?;
+                shot.settings = serde_json::from_value(json!({"samples":4,"seed":seed,"denoise":false}))?;
+                shot.at = None;
+                shot.frame_start = Some(*frames.start());
+                shot.frame_end = Some(*frames.end());
+                Ok(shot)
+            };
+            let mut kept = Worker::new();
+            let mut fresh = Worker::new();
+            kept.open(Source::Document { document: scene.clone(), base })?;
+            let mut first = true;
+            let mut look = |kept: &mut Worker, scene: &serde_json::Value, step: &str, seed: u32, frames: std::ops::RangeInclusive<usize>| -> Result<Vec<Vec<[f32; 4]>>> {
+                let (report, reuse) = kept.render(shot("kept", seed, frames.clone())?)?;
+                if !std::mem::take(&mut first) {
+                    assert_eq!(report["install_reused"], true, "{case}, {step}");
+                    assert_eq!(reuse, Reuse::Reused, "{case}, {step}");
+                }
+                fresh.close();
+                fresh.open(Source::Document { document: scene.clone(), base })?;
+                let installs = fresh.installs();
+                fresh.render(shot("fresh", seed, frames.clone())?)?;
+                assert!(fresh.installs() > installs, "{case}, {step}: the reference installs");
+                frames.map(|frame| {
+                    let pixels = linear_pixels(&base.join(format!("kept-{frame:06}.exr")))?;
+                    eprintln!("{case}, {step}, frame {frame}");
+                    crate::test_linear::assert_linear_eq(&pixels, &linear_pixels(&base.join(format!("fresh-{frame:06}.exr")))?);
+                    Ok(pixels)
+                }).collect()
+            };
+            let start = look(&mut kept, &scene, "first look", 1, 1..=1)?;
+            let reseeded = look(&mut kept, &scene, "another seed", 2, 1..=1)?;
+            if profile == "std/path" { assert_ne!(start, reseeded, "{case}: the seed must show"); }
+            let later = look(&mut kept, &scene, "forward", 1, 4..=4)?;
+            assert_ne!(start, later, "{case}: the picture must show");
+            look(&mut kept, &scene, "backward", 1, 2..=2)?;
+            look(&mut kept, &scene, "a range", 1, 0..=3)?;
+            assert_eq!(start.len(), look(&mut kept, &scene, "back to the start", 1, 1..=1)?.len());
+            let edits = [("materials", json!("floor"), "inputs"), ("nodes", json!(1), "energy"), ("nodes", json!(2), "translation"), ("nodes", json!(0), "translation")];
+            for (index, (table, key, field)) in edits.into_iter().enumerate() {
+                let value = match index { 0 => json!({"base_color":[0.1,0.6,0.2]}), 1 => json!(20), 2 => json!([0.2,-0.9,0]), _ => json!([0.3,0.5,4]) };
+                match &key { serde_json::Value::String(key) => scene[table][key][field] = value, key => scene[table][key.as_u64().unwrap() as usize][field] = value }
+                let step = format!("edit of {table}.{key}.{field}");
+                let opened = kept.open(Source::Document { document: scene.clone(), base })?;
+                // With any texture, raster owns poses in its frame state, so there a move is a new installation. How
+                // a displacing program takes an edit is not this test's subject.
+                if usage != "displacement" && (index < 2 || profile == "std/path") { assert_eq!(opened.reuse, Reuse::Updated, "{case}, {step}"); }
+                look(&mut kept, &scene, &step, 1, index..=index)?;
+                look(&mut kept, &scene, &format!("{step}, then a seek"), 3, 5 - index..=5 - index)?;
+            }
+        } } }
+        Ok(())
+    }
+
+    /// A kept world shows any picture of a movie without installing.
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and ffmpeg"]
+    fn a_kept_world_shows_the_pictures_of_a_movie() -> Result<()> {
+        for usage in ["base_color", "environment"] {
+            let directory = tempfile::tempdir()?;
+            let base = directory.path();
+            let mut scene = sequence_scene(base, usage, false)?;
+            movie_of_the_sequence(base)?;
+            scene["images"]["film"] = json!({"file":"film.mkv"});
+            let mut kept = Worker::new();
+            let mut fresh = Worker::new();
+            kept.open(Source::Document { document: scene.clone(), base })?;
+            let mut pictures = Vec::new();
+            for (look, frame) in [1, 1, 4, 5, 0, 1].into_iter().enumerate() {
+                // Once past the time a decoder waits, so a new one finds the next picture.
+                if look == 3 { std::thread::sleep(crate::constants::MOVIE_IDLE + std::time::Duration::from_secs(1)); }
+                let shot = |name: &str| -> Result<Shot> {
+                    let mut shot = edit_picture_shot(base, "std/path", name)?;
+                    shot.settings = serde_json::from_value(json!({"samples":2,"denoise":false}))?;
+                    shot.at = None;
+                    (shot.frame_start, shot.frame_end) = (Some(frame), Some(frame));
+                    Ok(shot)
+                };
+                assert_eq!(kept.render(shot("kept")?)?.0["install_reused"], look > 0, "{usage}, look {look}");
+                fresh.close();
+                fresh.open(Source::Document { document: scene.clone(), base })?;
+                fresh.render(shot("fresh")?)?;
+                let picture = linear_pixels(&base.join(format!("kept-{frame:06}.exr")))?;
+                crate::test_linear::assert_linear_eq(&picture, &linear_pixels(&base.join(format!("fresh-{frame:06}.exr")))?);
+                pictures.push(picture);
+            }
+            assert_eq!(pictures[0], pictures[5], "{usage}");
+            assert_ne!(pictures[0], pictures[2], "{usage}: the picture must show");
+        }
+        Ok(())
+    }
+
+    /// A world placed in a canvas, and a canvas's image graph, read a sequence or a movie as a world does: kept
+    /// through seeks and edits. (A new seed installs a placed world again, whatever it shows.)
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn a_kept_canvas_shows_the_pictures_its_worlds_and_graph_read() -> Result<()> {
+        for (usage, file) in [("base_color", "film-%03d.png"), ("lamp", "film-%03d.png"), ("graph", "film-%03d.png"), ("base_color", "film.mkv"), ("graph", "film.mkv")] {
+            let directory = tempfile::tempdir()?;
+            let base = directory.path();
+            let mut world = sequence_scene(base, if usage == "graph" { "base_color" } else { usage }, false)?;
+            if file == "film.mkv" { movie_of_the_sequence(base)?; }
+            world["images"]["film"] = json!({"file":file});
+            let mut scene = world.clone();
+            scene["composition"] = json!({"space":"2d"});
+            scene["render"].as_object_mut().unwrap().remove("dither");
+            if usage == "graph" {
+                scene["materials"]["panel"] = json!({"program":"std/openpbr"});
+                scene["programs"] = json!({"mix":{"source":"import vork; struct Inputs {Image film;}; float4 composite(CompositeContext c, Inputs i) {return 0.5*(compositor_sample(c.uv)+compositor_sample(i.film,c.uv));}"}});
+                scene["materials"]["mix"] = json!({"program":"mix","inputs":{"film":{"image":"film"}}});
+                scene["composition"]["compositor"] = json!(["mix"]);
+            }
+            let case = format!("{usage} {file}");
+            scene["nodes"] = json!([{"name":"world","composition":{"space":"3d"},"children":world["nodes"]},
+                {"type":"path","d":"M40 24H48V32H40Z","fill":"#00ff88"}]);
+            let mut kept = Worker::new();
+            let mut fresh = Worker::new();
+            kept.open(Source::Document { document: scene.clone(), base })?;
+            let mut pictures = Vec::new();
+            for (look, frame) in [1, 1, 4, 2, 1, 1, 3].into_iter().enumerate() {
+                if look == 5 {
+                    scene["materials"]["floor"]["inputs"]["base_color"] = json!([0.1,0.6,0.2]);
+                    assert_eq!(kept.open(Source::Document { document: scene.clone(), base })?.reuse, Reuse::Updated, "{case}");
+                }
+                let shot = |name: &str| -> Result<Shot> {
+                    let mut shot = edit_picture_shot(base, "std/path", name)?;
+                    shot.settings = serde_json::from_value(json!({"samples":2,"denoise":false}))?;
+                    shot.at = None;
+                    (shot.frame_start, shot.frame_end) = (Some(frame), Some(frame));
+                    Ok(shot)
+                };
+                assert_eq!(kept.render(shot("kept")?)?.0["install_reused"], look > 0, "{case}, look {look}");
+                fresh.close();
+                fresh.open(Source::Document { document: scene.clone(), base })?;
+                fresh.render(shot("fresh")?)?;
+                let picture = linear_pixels(&base.join(format!("kept-{frame:06}.exr")))?;
+                eprintln!("{case}, look {look}");
+                crate::test_linear::assert_linear_eq(&picture, &linear_pixels(&base.join(format!("fresh-{frame:06}.exr")))?);
+                pictures.push(picture);
+            }
+            assert_eq!(pictures[0], pictures[4], "{case}");
+            assert_eq!(pictures[0], pictures[1], "{case}");
+            assert_ne!(pictures[0], pictures[2], "{case}: the picture must show");
+            assert_ne!(pictures[4], pictures[5], "{case}: the edit must show");
+        }
+        Ok(())
+    }
+
+    /// Which pictures a kept world may show is settled by the files: any change among them installs again.
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn a_changed_added_or_removed_sequence_picture_installs_again() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let scene = sequence_scene(base, "base_color", false)?;
+        // Readers stop at a PNG's end chunk, so bytes after it give two pictures one length.
+        let padded = |path: &Path| -> Result<Vec<u8>> {
+            let mut bytes = std::fs::read(path)?;
+            anyhow::ensure!(bytes.len() <= 2048, "small picture");
+            bytes.resize(2048, 0);
+            Ok(bytes)
+        };
+        let picture = base.join("film-001.png");
+        std::fs::write(&picture, padded(&picture)?)?;
+        let mut kept = Worker::new();
+        kept.open(Source::Document { document: scene, base })?;
+        let mut look = |name: &str, frame: usize, reused: bool| -> Result<Vec<[f32; 4]>> {
+            let mut shot = edit_picture_shot(base, "std/path", name)?;
+            shot.settings = serde_json::from_value(json!({"samples":2,"denoise":false}))?;
+            shot.at = None;
+            (shot.frame_start, shot.frame_end) = (Some(frame), Some(frame));
+            assert_eq!(kept.render(shot)?.0["install_reused"], reused, "{name}");
+            linear_pixels(&base.join(format!("{name}-{frame:06}.exr")))
+        };
+        let original = look("original", 5, false)?;
+        assert_eq!(original, look("again", 5, true)?);
+        // The same number of bytes, written over the same file, for a picture the last look did not show.
+        let before = std::fs::read(&picture)?;
+        let shown = look("before", 1, true)?;
+        look("elsewhere", 5, true)?;
+        let other = base.join("other.png");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([120, 90, 41])).save(&other)?;
+        let after = padded(&other)?;
+        assert!(after.len() == before.len() && after != before);
+        std::fs::write(&picture, &after)?;
+        assert_ne!(shown, look("rewritten", 1, false)?);
+        std::fs::write(&picture, &before)?;
+        assert_eq!(shown, look("restored", 1, false)?);
+        let last = base.join("film-005.png");
+        let held = std::fs::read(&last)?;
+        std::fs::remove_file(&last)?;
+        assert_ne!(original, look("removed", 5, false)?, "the sequence ends one picture earlier");
+        std::fs::write(&last, &held)?;
+        assert_eq!(original, look("added", 5, false)?);
+        look("settled", 5, true)?;
         Ok(())
     }
 

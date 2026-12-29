@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::LazyLock,
 };
 
@@ -45,16 +45,27 @@ static RESOURCE_SLOTS: LazyLock<ResourceSlots> = LazyLock::new(|| {
         .expect("generated scene resource graph")
 });
 
+// Authored JSON is an immutable tree during discovery. Each value has one
+// path, even if several branches lead to the same definition at that path.
+type Visited = HashSet<(*const Value, *const Slot)>;
+
 impl Slot {
-    fn files<'a>(&self, value: &Value, path: &mut Vec<String>, files: &mut BTreeSet<Vec<String>>) {
-        if self.file && value.is_string() {
-            files.insert(path.clone());
-        }
+    fn visit(
+        &self,
+        value: &Value,
+        path: &mut Vec<String>,
+        visited: &mut Visited,
+        select: &mut impl FnMut(&Slot, &Value, &[String]),
+    ) {
+        select(self, value, path);
         if let Some(reference) = &self.reference {
-            RESOURCE_SLOTS.defs[reference].files(value, path, files);
+            let definition = &RESOURCE_SLOTS.defs[reference];
+            if visited.insert((value, definition)) {
+                definition.visit(value, path, visited, select);
+            }
         }
         for branch in &self.branches {
-            branch.files(value, path, files);
+            branch.visit(value, path, visited, select);
         }
         if let Some(object) = value.as_object() {
             if !self.key_values.is_empty()
@@ -66,7 +77,7 @@ impl Slot {
                 for (index, pair) in keys.iter().enumerate() {
                     if let Some(key) = pair.as_array().and_then(|pair| pair.get(1)) {
                         path.extend([index.to_string(), "1".into()]);
-                        slot.files(key, path, files);
+                        slot.visit(key, path, visited, select);
                         path.truncate(path.len() - 2);
                     }
                 }
@@ -74,15 +85,15 @@ impl Slot {
             }
             for (key, child) in object {
                 if let Some(slot) = self.properties.get(key) {
-                    visit_slot(child, key, slot, path, files);
+                    visit_slot(child, key, slot, path, visited, select);
                 }
                 if let Some(slot) = &self.values {
-                    visit_slot(child, key, slot, path, files);
+                    visit_slot(child, key, slot, path, visited, select);
                 }
             }
         } else if let (Some(items), Some(slot)) = (value.as_array(), &self.items) {
             for (index, item) in items.iter().enumerate() {
-                visit_slot(item, &index.to_string(), slot, path, files);
+                visit_slot(item, &index.to_string(), slot, path, visited, select);
             }
         }
     }
@@ -120,11 +131,26 @@ fn visit_slot(
     key: &str,
     slot: &Slot,
     path: &mut Vec<String>,
-    files: &mut BTreeSet<Vec<String>>,
+    visited: &mut Visited,
+    select: &mut impl FnMut(&Slot, &Value, &[String]),
 ) {
     path.push(key.to_owned());
-    slot.files(value, path, files);
+    slot.visit(value, path, visited, select);
     path.pop();
+}
+
+/// Paths to declared buffers, including inline definitions. Multiple schema
+/// branches may reach the same slot, so return each location only once.
+pub fn authored_buffer_paths(scene: &Value) -> BTreeSet<Vec<String>> {
+    let mut buffers = BTreeSet::new();
+    RESOURCE_SLOTS
+        .root
+        .visit(scene, &mut Vec::new(), &mut Visited::new(), &mut |slot, value, path| {
+            if slot.reference.as_deref() == Some("Buffer") && value.is_object() {
+                buffers.insert(path.to_vec());
+            }
+        });
+    buffers
 }
 
 /// Remap file names in an authored document, including resources in inline animation keys.
@@ -135,7 +161,11 @@ pub fn map_authored_resource_paths(
     let mut files = BTreeSet::new();
     RESOURCE_SLOTS
         .root
-        .files(scene, &mut Vec::new(), &mut files);
+        .visit(scene, &mut Vec::new(), &mut Visited::new(), &mut |slot, value, path| {
+            if slot.file && value.is_string() {
+                files.insert(path.to_vec());
+            }
+        });
     for path in files {
         let mut slot = &mut *scene;
         for key in path {
@@ -151,4 +181,31 @@ pub fn map_authored_resource_paths(
         map(file)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_branches_reach_inline_buffers_and_distinct_files_once() {
+        let mut node = json!({
+            "geometry": {"attributes": {"POSITION": {"file": "vertices.bin"}}},
+            "instances": {"take": "motion.vtake"}
+        });
+        for _ in 0..16 {
+            node = json!({"children": [node]});
+        }
+        let mut scene = json!({"nodes": [node]});
+        let buffers = authored_buffer_paths(&scene);
+        assert_eq!(buffers.len(), 1);
+        let mut files = Vec::new();
+        map_authored_resource_paths(&mut scene, |file| {
+            files.push(file.clone());
+            Ok(())
+        }).unwrap();
+        files.sort();
+        assert_eq!(files, ["motion.vtake", "vertices.bin"]);
+    }
 }

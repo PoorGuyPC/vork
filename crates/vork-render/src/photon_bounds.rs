@@ -820,18 +820,16 @@ mod tests {
             if (u & 0x8000_0000) != 0 { !u } else { u | 0x8000_0000 }
         }
 
-        fn serial_reduce(records: &[(bool, u32, [f32; 3])]) -> [u32; PHOTON_META_WORDS as usize] {
+        fn serial_reduce(records: &[(bool, [f32; 3])]) -> [u32; PHOTON_META_WORDS as usize] {
             let mut meta = [0u32; PHOTON_META_WORDS as usize];
             meta[1] = u32::MAX;
             meta[2] = u32::MAX;
             meta[3] = u32::MAX;
-            for &(retained, object, pos) in records {
+            for &(retained, pos) in records {
                 if !retained {
                     continue;
                 }
                 meta[0] = 1;
-                let word = 7 + (((object >> 5) & 31) as usize);
-                meta[word] |= 1u32 << (object & 31);
                 for k in 0..3 {
                     let ord = order_float(pos[k]);
                     meta[1 + k] = meta[1 + k].min(ord);
@@ -864,15 +862,14 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
     var acc = PhotonMetaAccumulator.empty();
     for (uint step = 0u; step < trips; ++step) {
         let slot = id.x + step * dispatch_width;
-        let base = slot * 5u;
+        let base = slot * 4u;
         if (records[base] == 0u) continue;
-        let obj = records[base + 1u];
         let pos = float3(
+            asfloat(records[base + 1u]),
             asfloat(records[base + 2u]),
             asfloat(records[base + 3u]),
-            asfloat(records[base + 4u]),
         );
-        acc.record(meta_buf, meta, obj, pos);
+        acc.record(pos);
     }
     acc.flush(meta_buf, meta);
 }
@@ -888,19 +885,18 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
         let sentinel = 0xA5A5_5A5Au32;
         let total_meta_words = (meta_offset + PHOTON_META_WORDS + 8) as usize;
 
-        let run_case = |label: &str, dispatch_width: u32, records: &[(bool, u32, [f32; 3])]| -> Result<()> {
-            let mut packed = Vec::with_capacity(records.len().max(1) * 5);
-            for &(retained, object, pos) in records {
+        let run_case = |label: &str, dispatch_width: u32, records: &[(bool, [f32; 3])]| -> Result<()> {
+            let mut packed = Vec::with_capacity(records.len().max(1) * 4);
+            for &(retained, pos) in records {
                 packed.extend_from_slice(&[
                     u32::from(retained),
-                    object,
                     pos[0].to_bits(),
                     pos[1].to_bits(),
                     pos[2].to_bits(),
                 ]);
             }
             if packed.is_empty() {
-                packed.resize(5, 0);
+                packed.resize(4, 0);
             }
             let init_meta = vec![sentinel; total_meta_words];
             let reset_params = [0u32, dispatch_width, records.len() as u32, meta_offset];
@@ -976,36 +972,13 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
         };
 
         // Case 1: Zero retained photons.
-        let empty: Vec<_> = (0..1024).map(|i| (false, i, [1.0, 2.0, 3.0])).collect();
+        let empty: Vec<_> = (0..1024).map(|_| (false, [1.0, 2.0, 3.0])).collect();
         run_case("zero-retained", 256, &empty)?;
 
-        // Case 2: High-deposit multi-trip (8 trips/thread) with colliding object bits,
-        // mixed uniform & divergent waves, and distant extrema in isolated lanes.
+        // Case 2: High-deposit multi-trip (8 trips/thread) with distant extrema in isolated lanes.
         let mut multi_trip = Vec::with_capacity(32_768);
         for slot in 0..32_768u32 {
             let retained = (slot % 5) != 0;
-            // First half: waves share a bloom word with colliding object IDs (obj and obj + 1024*k).
-            // Second half: divergent bloom words within waves and across strided trips, leaving bits 13, 500, 1000 unset.
-            let obj = if slot < 16_384 {
-                let wave = slot / 32;
-                let base_bit = match wave % 4 {
-                    0 => 0u32,
-                    1 => 5u32,
-                    2 => 31u32,
-                    _ => 1023u32,
-                };
-                if base_bit == 1023 && (slot & 1) == 1 {
-                    u32::MAX
-                } else {
-                    base_bit + 1024 * ((slot / 64) % 7)
-                }
-            } else {
-                let mut candidate = ((slot * 37) ^ (slot >> 3)) & 1023;
-                if matches!(candidate, 13 | 500 | 1000) {
-                    candidate += 1;
-                }
-                candidate + 1024 * (slot & 3)
-            };
             let pos = if slot == 31_999 {
                 [-3.402_823_4e38, -0.0, 0.0]
             } else if slot == 17 {
@@ -1022,7 +995,7 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
                 let s = (slot as f32) * 1e-4 - 1.5;
                 [s, -0.25 * s, 0.0]
             };
-            multi_trip.push((retained, obj, pos));
+            multi_trip.push((retained, pos));
         }
         run_case("high-deposit-multi-trip", 4096, &multi_trip)?;
 
@@ -1030,27 +1003,18 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
         let mut neg_only = Vec::with_capacity(32_768);
         for slot in 0..32_768u32 {
             let retained = (slot & 3) == 1 || slot == 32_767;
-            let obj = match slot % 6 {
-                0 => 0,
-                1 => 1024,
-                2 => 31,
-                3 => 1055,
-                4 => 517,
-                _ => 1541,
-            };
             let pos = match slot {
                 1 => [-1.0e30, -2.0e6, -1.0e12],
                 32_767 => [-1.0e6, -1.0e-30, -3.402_823_4e38],
                 _ => [-5.0e10, -4.0e3, -8.0e5],
             };
-            neg_only.push((retained, obj, pos));
+            neg_only.push((retained, pos));
         }
         run_case("single-trip-negative-distant-bounds", 32_800, &neg_only)?;
 
         // Case 4: Distant positive-only bounds.
         let mut pos_only = Vec::with_capacity(4096);
         for slot in 0..4096u32 {
-            let obj = (slot % 32) + 1024 * (slot / 32);
             let pos = if slot == 4095 {
                 [1.0e6, 3.402_823_4e38, 1.0e20]
             } else if slot == 0 {
@@ -1058,7 +1022,7 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
             } else {
                 [2.0e15, 5.0e12, 3.0e15]
             };
-            pos_only.push((true, obj, pos));
+            pos_only.push((true, pos));
         }
         run_case("positive-distant-bounds", 4096, &pos_only)?;
 

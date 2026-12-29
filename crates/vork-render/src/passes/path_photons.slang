@@ -586,9 +586,6 @@ void photon_build_casters() {
 void photon_reset_meta(uint id,uint dispatch_width) {
     photon_meta_reset(path_blockers,photon_meta(),photon_header_words,id,dispatch_width);
 }
-bool photon_has_deposits_for(uint object) {
-    return photon_meta_has_deposits_for(path_blockers,photon_meta(),object);
-}
 // Frame.params packs near, far, inverse display gain and the sun launch distance.
 float photon_launch_distance() { return frame.params.w; }
 // Clip w is axial eye distance for perspective and one for orthographic.
@@ -721,7 +718,7 @@ void photon_finalize(uint id,uint dispatch_width) {
             InterlockedOr(path_blockers[bitmap+(bucket>>5u)],1u<<(bucket&31u),prev_bmap);
         }
         let pos=photon_read3(at+REG_PHOTON_POSITION);
-        acc.record(path_blockers,meta,path_blockers[at+REG_PHOTON_OBJECT],pos);
+        acc.record(pos);
         // Pilot pass 0 observes camera-visible deposit footprint, lobe balance,
         // and caster sub-box productivity; subsequent passes skip feedback.
         if(collect_fb) {
@@ -815,7 +812,7 @@ PhotonReceiverState photon_receiver_prepare(Closure c, float3 interface_normal, 
     c.geometry_normal=interface_normal;
     var directional_albedo=float3(-1.);
     if (diffuse_quadrature(c) && c.base_weight>0. && c.base_metalness<1. && c.transmission_weight<1.) {
-        directional_albedo=surface_directional_albedo(c,view);
+        directional_albedo=substrate_loss(c,view);
     }
     let diffuse=direct_diffuse<false>(c,view,directional_albedo);
     let metal_comp=transport_metal_compensation(c,view);
@@ -901,10 +898,10 @@ PhotonReceiverEval photon_receiver_eval(Closure c, float3 interface_normal, Phot
     return PhotonReceiverEval(base_scale*diff+diffuse_layer,base_scale*specular+glossy_layer,glossy_bound);
 }
 // Conservative pre-shade spatial proximity check: returns true if any deposited
-// photon for `object` lies within `radius` of `position` in the spatial hash
-// grid, avoiding geometry/material decoding on hits far from all caustic patches.
+// photon lies within `radius` of `position` in the spatial hash grid, avoiding
+// geometry/material decoding on hits far from all caustic patches.
 VORK_SURFACE_OUTLINE
-bool photon_grid_has_candidate(uint object, float3 position, float radius, float scale) {
+bool photon_grid_has_candidate(float3 position, float radius, float scale) {
     let base=photon_base();
     let count=photon_count();
     let relative=position-frame.eye.xyz;
@@ -939,7 +936,6 @@ bool photon_grid_has_candidate(uint object, float3 position, float radius, float
                 if(link-photon_link_base>=count) break;
                 let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-photon_link_base);
                 link=path_blockers[at+REG_PHOTON_NEXT];
-                if(path_blockers[at+REG_PHOTON_OBJECT]!=object) continue;
                 let delta=photon_read3(at+REG_PHOTON_POSITION)-position;
                 if(dot(delta,delta)<=radius2) return true;
             }
@@ -947,6 +943,16 @@ bool photon_grid_has_candidate(uint object, float3 position, float radius, float
     }
     return false;
 }
+
+float3 photon_spacing(float3 p, float3 direction) {
+    let bits=asuint(abs(p));
+    let inward=(p<0.)!=(direction<0.);
+    let next=select(inward & (bits!=0u),bits-1u,bits+1u);
+    return abs(asfloat(next)-abs(p));
+}
+
+// The estimate divides by the whole disk, so it takes every photon the disk
+// covers that arrived on the receiver's side, whichever object it landed on.
 VORK_SURFACE_OUTLINE
 bool photon_gather(uint slot,uint object,float3 position,float3 normal,float3 smooth_normal,Closure c,float3 view,
     float throughput_x,float weight_scale,bool exit_surface,bool split_lobes,out float3 rgb_out,out float3 spec_out,out float3 glossy_out) {
@@ -1036,11 +1042,28 @@ bool photon_gather(uint slot,uint object,float3 position,float3 normal,float3 sm
                 if(link-photon_link_base>=count) break;
                 let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-photon_link_base);
                 link=path_blockers[at+REG_PHOTON_NEXT];
-                if(path_blockers[at+REG_PHOTON_OBJECT]!=object) continue;
-                let relative_point=photon_read3(at+REG_PHOTON_POSITION)-frame.eye.xyz;
+                let deposit=photon_read3(at+REG_PHOTON_POSITION);
+                let relative_point=deposit-frame.eye.xyz;
                 let delta=relative_point-relative;
                 let dist2=dot(delta,delta);
                 if(dist2>radius2) continue;
+                // The stored world positions each round by up to half a ULP.
+                // Project that uncertainty onto the receiver normal. A translation
+                // tangent to the plane cannot justify a wider gap across it.
+                if(path_blockers[at+REG_PHOTON_OBJECT]!=object) {
+                    // Use the rounding interval facing the other plane. At a
+                    // power of two the inward step is half the outward step.
+                    let gap=dot(normal,deposit-position);
+                    let towardDeposit=gap<0. ? -normal : normal;
+                    let dp=photon_spacing(deposit,-towardDeposit);
+                    let dq=photon_spacing(position,towardDeposit);
+                    // Surfaces closer than 1/65536 of the gather radius count
+                    // as touching. Overlapping position intervals set a lower
+                    // bound on resolvable separation, independent of disk size.
+                    let rounding=0.5*dot(abs(normal),dp+dq);
+                    let contact=max(r/65536.,rounding);
+                    if(abs(gap)>=contact) continue;
+                }
                 {
                     let cx=packed_cells&1023u;
                     let cy=(packed_cells>>10u)&1023u;
@@ -1140,7 +1163,6 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
     let meta = photon_meta();
     if (path_blockers[meta] == 0u) return;
     let object = path_pixels[column_address(PathColumn.HitObject, slot)];
-    if (!photon_has_deposits_for(object)) return;
     uint material = material_record(object);
     uint flags = material_records[material].tag.z;
     if (!exit_surface && (flags & (REG_FLAG_NO_SURFACE_SCATTER | REG_FLAG_LIT_HOOK)) != 0u) return;
@@ -1165,7 +1187,7 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
             if (any(approx_world + r_pad < aabb_min) || any(approx_world - r_pad > aabb_max)) return;
             let gd = photon_grid_depth(approx_world - frame.eye.xyz);
             if (frame.flags.x > .5 || (eps <= 0.1 * r_base && r_pad <= 0.25 * gd)) {
-                if (!photon_grid_has_candidate(object, approx_world, r_pad, scale)) return;
+                if (!photon_grid_has_candidate(approx_world, r_pad, scale)) return;
             }
         }
     }

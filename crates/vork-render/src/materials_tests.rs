@@ -807,7 +807,7 @@
         scene.render.settings.object_grey = true;
         let names = crate::attributes::names(&scene)?;
         assert_eq!(names, ["cutoff", "opacity"]);
-        let values = pack_openpbr_values(&scene, Some("paint"), &Default::default(), Some(&names), |_| {
+        let values = pack_openpbr_values(&scene, Some("paint"), &Default::default(), Some(&names), |_, _| {
             panic!("attribute bindings do not need textures");
         })?;
         let material = openpbr_pending_unreported(&scene, Some("paint"), &Default::default(), values);

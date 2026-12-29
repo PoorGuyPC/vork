@@ -245,37 +245,6 @@ fn pack_buffer(
     Ok((count, packed))
 }
 
-type BufferObject<'a> = (String, &'a mut Map<String, Value>, BufferType);
-
-fn buffers<'a>(value: &'a mut Value, path: &str, out: &mut Vec<BufferObject<'a>>) {
-    match value {
-        Value::Object(object) => {
-            if let Some(kind) = object.get("type").and_then(Value::as_str)
-                && (object.get("data").is_some_and(Value::is_array)
-                    || object.get("file").is_some_and(Value::is_string))
-                && let Ok(layout) = BufferType::deserialize(serde::de::value::StrDeserializer::<
-                    serde::de::value::Error,
-                >::new(kind))
-            {
-                out.push((path.to_owned(), object, layout));
-                return;
-            }
-            for (key, child) in object {
-                buffers(child, &format!("{path}.{key}"), out);
-            }
-        }
-        // Numeric arrays cannot contain buffer declarations.
-        Value::Array(values) => {
-            for (index, child) in values.iter_mut().enumerate() {
-                if child.is_object() || child.is_array() {
-                    buffers(child, &format!("{path}[{index}]"), out);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn staged(directory: &Path) -> Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     {
@@ -375,10 +344,18 @@ fn externalize(
         }
     }
 
-    let mut objects = Vec::new();
-    buffers(scene, "scene", &mut objects);
     let mut references = Vec::new();
-    for (name, object, layout) in objects {
+    for path in vork_scene::authored_buffer_paths(scene) {
+        let mut pointer = String::new();
+        for key in &path {
+            pointer.push('/');
+            pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+        }
+        let object = scene.pointer(&pointer).and_then(Value::as_object).expect("buffer slot");
+        let Some(kind) = object.get("type").and_then(Value::as_str) else { continue };
+        let Ok(layout) = BufferType::deserialize(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(kind)) else { continue };
         let Some(data) = object.get("data").and_then(Value::as_array) else {
             continue;
         };
@@ -386,9 +363,10 @@ fn externalize(
         if data.len().saturating_mul(stride) < MIN_SCENE_BUFFER_SIDECAR_BYTES {
             continue;
         }
+        let name = format!("scene.{}", path.join("."));
         let (count, packed) = pack_buffer(&name, object, layout, data)
             .context(vork_render::failure::FailureKind::BufferValue)?;
-        references.push((object, packing.append(packed), count));
+        references.push((pointer, packing.append(packed), count));
     }
     if references.is_empty() && column_references.is_empty() && sim_references.is_empty() {
         if !column_buffers.is_empty() {
@@ -408,7 +386,8 @@ fn externalize(
             .expect("generated buffer");
         set_file_view(object, &filename, offset, count);
     }
-    for (object, offset, count) in references {
+    for (pointer, offset, count) in references {
+        let object = scene.pointer_mut(&pointer).and_then(Value::as_object_mut).expect("buffer slot");
         set_file_view(object, &filename, offset, count);
     }
     if !sim_references.is_empty()
@@ -642,6 +621,48 @@ mod publication_tests {
     use super::*;
 
     #[test]
+    fn externalize_packs_declared_buffers_and_preserves_free_form_objects() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let extras = serde_json::json!({
+            "type": "f32",
+            "data": vec![0.5; 2048],
+            "nested": {"type": "vec3", "data": vec![[0.0, 0.0, 0.0]; 1024]},
+        });
+        let scene = serde_json::json!({
+            "version": 2,
+            "nodes": [{
+                "type": "mesh",
+                "name": "box",
+                "extras": extras,
+                "children": [{"name": "child", "extras": {"type": "u32", "data": vec![7; 4096]}}],
+            }],
+            "simulation": {
+                "solvers": [{
+                    "library": "sim/rigid",
+                    "options": {"type": "f32", "data": vec![1.0; 2048]},
+                }],
+            },
+            "geometry": {"mesh": {"attributes": {"custom/~": {"type": "f32", "data": vec![0.75; 2048]}}}},
+            "buffers": {
+                "mesh": {"type": "f32", "data": vec![0.25; 2048]},
+            },
+        });
+        let destination = root.path().join("shot.json");
+        assert!(write(scene.clone(), Some(&destination), root.path(), false)?.is_none());
+        let saved: Value = serde_json::from_slice(&fs::read(&destination)?)?;
+        assert_eq!(saved["nodes"][0]["extras"], scene["nodes"][0]["extras"]);
+        assert_eq!(saved["nodes"][0]["children"][0]["extras"], scene["nodes"][0]["children"][0]["extras"]);
+        assert_eq!(saved["simulation"]["solvers"][0]["options"], scene["simulation"]["solvers"][0]["options"]);
+        assert_eq!(saved["geometry"]["mesh"]["attributes"]["custom/~"]["count"], 2048);
+        assert_eq!(saved["buffers"]["mesh"]["count"], 2048);
+        assert!(saved["buffers"]["mesh"]["data"].is_null());
+        let sidecar = saved["buffers"]["mesh"]["file"].as_str().unwrap();
+        assert!(sidecar.starts_with("shot.json.buffers."), "{sidecar}");
+        assert!(root.path().join(sidecar).is_file());
+        Ok(())
+    }
+
+    #[test]
     fn failed_json_publication_reclaims_its_staging_file() -> Result<()> {
         let root = tempfile::tempdir()?;
         let destination = root.path().join("occupied");
@@ -692,6 +713,7 @@ mod publication_tests {
             "version": 2,
             "nodes": [],
             "images": {"sky": {"file": "../shared/sky.hdr"}},
+            "geometry": {"mesh": {"attributes": {"custom/~": {"type": "f32", "data": vec![0.75; 2048]}}}},
             "buffers": {
                 "mesh": {"type": "f32", "file": "mesh.bin", "count": 1},
                 "missing": {"type": "f32", "file": "does-not-exist.bin", "count": 1},
@@ -705,6 +727,7 @@ mod publication_tests {
         let mut ambiguous = serde_json::json!({
             "version": 2,
             "nodes": [],
+            "geometry": {"mesh": {"attributes": {"custom/~": {"type": "f32", "data": vec![0.75; 2048]}}}},
             "buffers": {
                 "mesh": {"type": "f32", "file": "mesh.bin", "count": 1},
                 "extra": {"type": "f32", "file": "only-in-out.bin", "count": 1},

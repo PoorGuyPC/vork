@@ -618,7 +618,7 @@ TransportPreparation transport_prepare<V:IVariant=Unspecialized>(Closure c, floa
 #endif
     var directional_albedo=float3(-1.);
     if (diffuse_quadrature(c) && c.base_weight>0. && c.base_metalness<1. && c.transmission_weight<1.) {
-        directional_albedo=surface_directional_albedo(c,view);
+        directional_albedo=substrate_loss(c,view);
     }
     let diffuse=direct_diffuse<false>(c,view,directional_albedo);
 #ifdef VORK_BASE_SURFACE

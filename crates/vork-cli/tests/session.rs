@@ -2140,13 +2140,13 @@ fn sampled_sources_match_ordinary_renders_and_invalidate_missing_images() {
         "materials":{"world":{"program":"std/environment_image","inputs":{"image":{"image":"plate"}}}},
         "nodes":[{"type":"light","shape":"environment","material":"world","energy":1},{"type":"camera"}]});
     let mut session = Session::start();
-    // A real file retains; media follows ordinary enumeration/decoding and installs
-    // again. Both opening a path and opening a document exercise the public worker.
-    let movie = Command::new("ffmpeg").args(["-v", "error", "-y", "-loop", "1", "-i"])
-        .arg(root.join("plate.png")).args(["-t", "0.1", "-c:v", "ffv1"])
+    // A still, a sequence and a movie are files whose versions prove the installation.
+    // Both opening a path and opening a document exercise the public worker.
+    let movie = Command::new("ffmpeg").args(["-v", "error", "-y", "-framerate", "24", "-i"])
+        .arg(root.join("%04d.png")).args(["-c:v", "ffv1"])
         .arg(root.join("clip.mkv")).output().expect("install ffmpeg for movie tests");
     assert!(movie.status.success(), "{}", String::from_utf8_lossy(&movie.stderr));
-    for (index, (file, retain)) in [("plate.png", true), ("%04d.png", false), ("clip.mkv", false)].iter().enumerate() {
+    for (index, file) in ["plate.png", "%04d.png", "clip.mkv"].iter().enumerate() {
         let doc = document(file);
         let name = format!("source-{index}");
         let expected = cold(&root, &doc, &name);
@@ -2155,13 +2155,24 @@ fn sampled_sources_match_ordinary_renders_and_invalidate_missing_images() {
         for attempt in 0..2 {
             let path = root.join(format!("source-{index}-{attempt}.png"));
             let rendered = session.render(101, &path);
-            if attempt == 1 { assert_eq!(rendered["install_reused"], *retain, "{rendered}"); }
+            if attempt == 1 { assert_eq!(rendered["install_reused"], true, "{file}: {rendered}"); }
             assert_eq!(std::fs::read(path).unwrap(), expected, "{file}");
         }
         assert_eq!(session.open(102, &doc, &root)["ok"], true);
         let reopened = session.render(103, &root.join("reopened.png"));
-        assert_eq!(reopened["install_reused"], *retain, "{reopened}");
+        assert_eq!(reopened["install_reused"], true, "{file}: {reopened}");
         assert_eq!(std::fs::read(root.join("reopened.png")).unwrap(), expected);
+        // To the second picture and back, without installing.
+        for (at, changed) in [(0.1, *file != "plate.png"), (0., false)] {
+            let expected_at = cold_with(&root, &doc, &format!("{name}-at"), &["--at", &at.to_string()]);
+            let out = root.join("sought.png");
+            let reply = session.send(serde_json::json!({"id":104,"op":"render","out":out,
+                "at":at,"profile":RENDER_ARGS[1],"set":{"samples":1,"denoise":false}}));
+            assert_eq!(reply["install_reused"], true, "{file} at {at}: {reply}");
+            assert_eq!(reply["installs"], reopened["installs"], "{file} at {at}: {reply}");
+            assert_eq!(std::fs::read(out).unwrap(), expected_at, "{file} at {at}");
+            assert_eq!(expected_at != expected, changed, "{file} at {at}");
+        }
     }
     // A source can return to the last-open bytes after a render installed other
     // bytes. Opening must compare with the actual installation, not last-open.

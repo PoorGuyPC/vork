@@ -697,6 +697,7 @@ pub struct FrameSlot {
     pub(crate) main_lighting: crate::values::ViewLightUniform,
     pub(crate) deforms: Vec<Option<EvaluatedGeometry>>,
     pub(crate) geometry_chain: crate::geometry_chain::Frame,
+    pub(crate) triangle_bounds: std::collections::HashMap<wgpu::Buffer, (u64, (Vec3, Vec3))>,
     pub(crate) geometry_bounds: Vec<Option<(Vec3,Vec3)>>,
     /// Frame-private TLAS and deformed BLAS of scenes with a ray technique.
     pub(crate) rays: Option<crate::rt::FrameRays>,
@@ -1937,6 +1938,7 @@ impl FrameSlot {
             spill_page_snapshots: None,
             deforms,
             geometry_chain,
+            triangle_bounds: Default::default(),
             geometry_bounds: vec![None;s.draws.len()],
             rays,
             camera_data: CameraRecord::default(),

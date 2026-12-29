@@ -1,6 +1,6 @@
 // Shared OIDN workspace: three tightly packed RGB float planes.
 import vork_constants;
-struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spectral; uint channel; float input_scale; };
+struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spectral; uint channel; float input_scale; uint grid; uint halo; };
 [[vk::binding(0,0)]] ConstantBuffer<Params> params : register(b0);
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> accumulation : register(u1);
 [[vk::binding(2,0)]] StructuredBuffer<float4> guides : register(t2);
@@ -72,4 +72,46 @@ void unpack(uint3 id : SV_DispatchThreadID) {
     } else if(guides[2*i].a>0.) p.rgb=filtered/params.input_scale;
     output[i]=p;
     accumulation[i]=p*float(params.samples);
+}
+
+// Measure the packed, pre-exposed plane before ownership passes to OIDN.
+// One group per cell, with the same proportional subdivision as CPU metering.
+groupshared float light[DENOISE_GROUP];
+[shader("compute")]
+[numthreads(DENOISE_GROUP,1,1)]
+void meter(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (bounds[2] == 0u) return;
+    uint2 size = uint2(params.width, params.count / params.width);
+    // Anchor pooling at the full-image origin and round moving silhouettes
+    // outward so they can reuse committed filters.
+    uint2 lo = size - uint2(bounds[0],bounds[1]);
+    lo = (max(lo,params.halo) - params.halo) / params.grid * params.grid;
+    uint2 hi = uint2(bounds[2],bounds[3]) + params.halo;
+    hi = min(size, (hi + params.grid - 1u) / params.grid * params.grid);
+    if (cell.x == 0 && cell.y == 0 && lane == 0) {
+        bounds[4]=lo.x; bounds[5]=lo.y; bounds[6]=hi.x; bounds[7]=hi.y;
+    }
+    uint2 extent = hi - lo;
+    uint2 cells = (extent + 15u) / 16u;
+    if (any(cell.xy >= cells)) return;
+    uint2 begin = cell.xy * extent / cells;
+    uint2 span = (cell.xy + 1u) * extent / cells - begin;
+    uint area = span.x * span.y;
+    float sum = 0.;
+    // Cells span at most 16 by 16 pixels. Count rounds with a unit
+    // increment so the loop bound is explicit even for a partial group.
+    uint rounds = (area + DENOISE_GROUP - 1u) / DENOISE_GROUP;
+    for (uint roundIndex=0; roundIndex<rounds; ++roundIndex) {
+        uint j = roundIndex * DENOISE_GROUP + lane;
+        if (j >= area) break;
+        uint2 p = lo + begin + uint2(j % span.x, j / span.x);
+        float3 rgb = asfloat(shared.Load3((p.y * params.width + p.x)*12));
+        sum += dot(max(rgb,0.),float3(.212671,.715160,.072169));
+    }
+    light[lane] = sum;
+    [ForceUnroll] for (uint step=DENOISE_GROUP/2; step>0; step/=2) {
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < step) light[lane] += light[lane+step];
+    }
+    if (lane == 0) bounds[8 + cell.y*cells.x + cell.x] = asuint(light[0]/float(area));
 }

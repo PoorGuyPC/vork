@@ -104,27 +104,6 @@ float mesh_node_score(StructuredBuffer<float> distribution,uint offset,uint leav
     let r=center-world;
     return distribution[5u*stride+node]/max(max(dot(r,r),area/(2.*REG_PI)),1e-12);
 }
-// Convolve the reflected and refracted directions with the angular extent
-// of the family. The diffuse component supplies a broad incidence guide.
-public struct FamilyLobes {
-    public float3 reflected;
-    public float3 transmitted;
-    public float roughness;
-    public float3 weights;
-    public float response(float3 axis,float extent_squared) {
-        let width=clamp(roughness*roughness+extent_squared,.002,1.);
-        let offset=1.-clamp(float2(dot(axis,reflected),dot(axis,transmitted)),-1.,1.);
-        let tail=width+offset;
-        return weights.x+dot(weights.yz,width/(tail*tail));
-    }
-    public float analytic_response(LightTreeNode root,float3 world) {
-        if(light_tree_infinite(root)) return 1.;
-        let center=.5*root.lower_power.xyz+.5*root.upper_infinite.xyz-world;
-        let extent=.5*root.upper_infinite.xyz-.5*root.lower_power.xyz;
-        let d2=max(dot(center,center),1e-12);
-        return response(center*rsqrt(d2),dot(extent,extent)/d2);
-    }
-};
 public float mesh_family_score<G:IHitGeometry>(G g,uint base,StructuredBuffer<float> weights,float3 world,float4 receiver,FamilyLobes lobes) {
     let leaves=emitter_mesh_leaves(mesh_top_count(g,base));
     let stride=2u*leaves;

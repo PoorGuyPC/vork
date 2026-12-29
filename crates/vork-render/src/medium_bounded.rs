@@ -241,7 +241,8 @@ pub(super) fn install(
     let tracking=!native.homogeneous && scene.render.settings.integrator.is_path();
     native.tracking=tracking;
     native.point.push_str("import vork_medium_point;\n");
-    let height_fog = names.keys().find(|name| scene.materials[*name].program == "std/height_fog");
+    let exponential = |name: &str| scene.materials[name].program == "std/height_fog" && !compiled[name].0.homogeneous;
+    let height_fog = names.keys().find(|name| exponential(name));
     let analytic_absorption = height_fog.is_some() && native.finite_analytic
         && native.scattering_free && native.emission_free;
     words.push(u32::from(height_fog.is_some()) | (u32::from(analytic_absorption) << 1));
@@ -293,7 +294,7 @@ pub(super) fn install(
         if animated.contains_key(name) {
             input_bindings.push((name.clone(), base as usize, program.inputs.clone(), 0.));
         }
-        *offsets = (register(program, scene.materials[name].program == "std/height_fog"), base);
+        *offsets = (register(program, exponential(name)), base);
     }
     if let Some(world) = world {
         let (id, base) = names[world];
@@ -678,6 +679,38 @@ fn boundary_triangles(geometry: &geometry::Geometry) -> Result<Vec<[Vec3; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GPU and pinned Slang"]
+    fn height_fog_transport_depends_on_both_bound_layers() -> Result<()> {
+        let mut value = serde_json::json!({
+            "version": 2, "nodes": [],
+            "materials": {
+                "flat": {"program":"std/height_fog", "inputs":{"falloff":0, "falloff2":1}},
+                "second": {"program":"std/height_fog", "inputs":{"density":0, "density2":0.2}},
+                "varying": {"program":"std/height_fog", "inputs":{"falloff":0, "density2":0.2, "falloff2":1}},
+                "default": {"program":"std/height_fog"}
+            }
+        });
+        v2::replace_integrator(&mut value, serde_json::json!({"integrator":"path","denoiser":null}));
+        let scene = v2::from_test_value(value)?;
+        let r = Renderer::new()?;
+        let mut finite = BTreeSet::from(["flat".into(), "second".into()]);
+        let flat = install(&r, &scene, None, Path::new("."), &finite)?;
+        assert!(flat.native.homogeneous && !flat.native.tracking);
+        finite.insert("varying".into());
+        finite.insert("default".into());
+        let mixed = install(&r, &scene, None, Path::new("."), &finite)?;
+        assert!(mixed.native.tracking);
+        for name in finite {
+            let (id, _) = mixed.instances.names[&name];
+            let flags = mixed.words[mixed.words[16] as usize + id as usize];
+            let constant = matches!(name.as_str(), "flat" | "second");
+            assert_eq!(flags & 1 != 0, constant);
+            assert_eq!(flags & 2 != 0, !constant);
+        }
+        Ok(())
+    }
 
     #[test]
     fn carriers_share_a_validated_medium_module() -> Result<()> {

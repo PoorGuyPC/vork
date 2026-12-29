@@ -34,10 +34,59 @@ float param(uint i, uint pose) {
 
 void store(uint at,uint pose,float value) {if(pose==0u) output[at]=value;else previous_output[at]=value;}
 
+// Evaluate the combined native pose before skinning. Explicit normal deltas
+// still contribute independently and never enter this geometric correction.
+float3 implicit_position(uint i, uint pose, float4 header, out float3 rest) {
+    uint count=asuint(header.x), targets=asuint(header.w);
+    uint src=i*REG_VERTEX_VECTORS;
+#ifdef VORK_CHAINED_SOURCE
+    src += pose*count*REG_VERTEX_VECTORS;
+#endif
+    rest=source[src].xyz;
+    float3 p=rest;
+    for (uint t=0; t<targets; ++t) {
+        if (morphs[count*targets*REG_MORPH_FLOATS+t]==0.) continue;
+        float w=param(REG_DEFORM_HEADER_FLOATS+uint(header.z)*REG_MATRIX_FLOATS+t,pose);
+        uint d=(t*count+i)*REG_MORPH_FLOATS;
+        p+=w*float3(morphs[d],morphs[d+1],morphs[d+2]);
+    }
+    return p;
+}
+
+float3 corner_normal(float3 a, float3 b) {
+    float3 face=cross(a,b);
+    float area=length(face);
+    return area>0. ? face*(atan2(area,dot(a,b))/area) : float3(0.);
+}
+
+// A position-only target supplies a normal delta, just like an explicit
+// target. An unchanged neighbourhood contributes zero even for custom normals.
+float3 implicit_normal_delta(uint i, uint pose, float4 header) {
+    uint count=asuint(header.x), targets=asuint(header.w);
+    uint offsets=count*targets*REG_MORPH_FLOATS+targets;
+    uint pairs=offsets+count+1;
+    float3 rest;
+    float3 p=implicit_position(i,pose,header,rest);
+    float3 before=float3(0.), after=float3(0.);
+    // Each incident triangle contributes two opposite vertex indices.
+    uint first=asuint(morphs[offsets+i]);
+    uint triangles=(asuint(morphs[offsets+i+1])-first)/2u;
+    for (uint face=0; face<triangles; ++face) {
+        uint j=first+2u*face;
+        float3 a0,b0;
+        float3 a=implicit_position(asuint(morphs[pairs+j]),pose,header,a0);
+        float3 b=implicit_position(asuint(morphs[pairs+j+1]),pose,header,b0);
+        before+=corner_normal(a0-rest,b0-rest);
+        after+=corner_normal(a-p,b-p);
+    }
+    if (dot(before,before)>0. && dot(after,after)>0.) return normalize(after)-normalize(before);
+    return float3(0.);
+}
+
 struct PoseVertex { float3 position; float3 normal; float4 tangent; };
 PoseVertex evaluate_vertex(uint i, uint pose, float4 header) {
     uint count=asuint(header.x);
-    uint sets=asuint(header.y);
+    uint sets=asuint(header.y) & 0x7fffffffu;
     uint targets=asuint(header.w);
     uint src = i * REG_VERTEX_VECTORS;
 #ifdef VORK_CHAINED_SOURCE
@@ -49,16 +98,19 @@ PoseVertex evaluate_vertex(uint i, uint pose, float4 header) {
     float3 p = pn.xyz;
     float3 n = float3(pn.w, nuv.xy);
     float3 tangent = bind_tangent.xyz;
+    bool generate=false;
     for (uint t = 0u; t < targets; t++) {
         float weight = param(REG_DEFORM_HEADER_FLOATS + uint(header.z) * REG_MATRIX_FLOATS + t, pose);
         if (weight == 0.) { continue; }
         uint delta = (t * count + i) * REG_MORPH_FLOATS;
         p += weight * float3(morphs[delta], morphs[delta+1], morphs[delta+2]);
-        if (true) {
-            n += weight * float3(morphs[delta+3], morphs[delta+4], morphs[delta+5]);
-            tangent += weight * float3(morphs[delta+6], morphs[delta+7], morphs[delta+8]);
+        if ((asuint(header.y)&0x80000000u)!=0u) {
+            if (morphs[count*targets*REG_MORPH_FLOATS+t]!=0.) generate=true;
         }
+        n += weight * float3(morphs[delta+3], morphs[delta+4], morphs[delta+5]);
+        tangent += weight * float3(morphs[delta+6], morphs[delta+7], morphs[delta+8]);
     }
+    if (generate) n+=implicit_normal_delta(i,pose,header);
     float4x4 m = (float4x4)0;
     for (uint influence_set = 0u; influence_set < sets; influence_set++) {
         Influence inf = influences[i * sets + influence_set];

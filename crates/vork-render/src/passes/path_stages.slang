@@ -8,6 +8,7 @@ import path_medium_scene;
 import surface_lighting;
 import emitter_mesh_proposal;
 import light_tree;
+import lamp_choice;
 import material_surface_bucket;
 #ifdef VORK_MEDIUM_WORK_LIMIT
 import path_medium_work;
@@ -776,7 +777,7 @@ void write_world_surface(uint slot, uint object, float3 world, float3 face, Clos
         if (!fibre) {
             let l = layers<Unspecialized,false>(c, view);
             let spec = specular_response<Unspecialized>(l.base,view);
-            let diffuse_albedo = diffuse_quadrature(l.base) ? spec.directional_albedo : float3(-1.);
+            let diffuse_albedo = diffuse_quadrature(l.base) ? spec.substrate_loss : float3(-1.);
             var base = base_albedo<Unspecialized>(c,l,view,spec,diffuse_albedo,1.);
             // Both hemispheres of a thin subsurface sheet feed diffuse lighting.
             base.diffuse += REG_PI * thin_diffuse<false>(l.base,view,diffuse_albedo);
@@ -2092,9 +2093,9 @@ void collect_lamp_hits(uint slot,uint event,RayDesc ray,float blocker) {
         let pdf=asfloat(path_pixels[column_address(PathColumn.PreviousPdf,slot)]);
         let proposal=emitter_proposal(lamp,world,limit<=0.);
         let density=emitter_proposal_pdf(end.pdf,proposal);
-        let guide=SurfaceLightTreeGuide(world,float4(normal,0.));
-        let mass=surface_lamp_tree(count) ? light_tree_probability<SurfaceLightTreeGuide>(path_light_nodes,leaf,guide,.01)
-            : mixture.member_mass(i,world,guide.receiver,replay_lamp_lobes(slot));
+        let guide=LampGuide(world,float4(normal,0.),replay_lamp_lobes(slot));
+        let mass=surface_lamp_tree(count) ? light_tree_pair_probability<LampGuide>(path_light_nodes,leaf,guide,.01)
+            : mixture.member_mass(i,world,guide.receiver,guide.lobes);
         let value=path_spectrum(end.radiance,true)*(pdf>0. ? mis_power(pdf,mass*density) : 1.);
         if(!hit) throughput=load_vector(PathColumn.ThroughputR,slot);
         hit=true;
@@ -4497,6 +4498,7 @@ import catcher;
 import vork_ray_alpha;
 import light_connection;
 import light_tree;
+import lamp_choice;
 import dielectric_interface;
 import vork_shadow_visibility;
 import bsdf;
@@ -5076,124 +5078,13 @@ static const uint first_surface_family=0u;
 bool surface_lamp_tree(uint count) {
     return count>PATH_FLAT_LAMP_CAPACITY_UINT;
 }
-// Transmissive interfaces admit incident light on either side of the face.
-float lamp_incidence(float4 receiver,float3 direction) {
-    if(all(receiver.xyz==float3(0.))) return 1.;
-    let cosine=dot(receiver.xyz,direction);
-    return max(.1,receiver.w>0. ? abs(cosine) : cosine);
-}
-#ifdef VORK_FACE_IMAGES
-float lamp_power_record(Light l) { return lamp_profile_guide(l,max(dot(l.radiance.rgb,REG_LUMINANCE),0.)); }
-#else
-float lamp_power_record(Light l) { return max(dot(l.radiance.rgb,REG_LUMINANCE),0.); }
-#endif
-float lamp_score_record(Light l,float3 world,float power,float4 receiver,FamilyLobes lobes) {
-    // The lamp center approximates its extent. Keep grazing and straddling
-    // emitters in the guided proposal. A zero normal disables projection.
-
-    let directional=any(lobes.weights.yz>0.);
-    if(l.position.w==0.) {
-        let axis=normalize(-l.direction.xyz);
-        return power*lamp_incidence(receiver,axis)*(directional ? lobes.response(axis,0.) : 1.);
-    }
-    let delta=world-l.position.xyz;
-    let squared=max(dot(delta,delta),1e-12);
-    let direction=delta*rsqrt(squared);
-    if(l.position.w==3.) {
-        let facing=dot(l.direction.xyz,delta);
-        let area=l.direction.w;
-        if(facing<=0. || area<=0.) return 0.;
-#ifndef VORK_NO_AREA_SPREAD
-        if(l.emitter_v.w!=0.) {
-            if(!spread_reaches(spread_frame(specialized_light<Unspecialized>(l),world))) return 0.;
-        }
-#endif
-        if(directional) power*=lobes.response(-direction,area/(REG_PI*squared));
-        // Each quadrant lies in the emitter plane, so the numerator of
-        // its emission cosine is the same signed distance for all four.
-        // For a distant emitter its angular radius bounds the variation.
-        if(squared>64.*l.params.y*l.params.y)
-            return power*lamp_incidence(receiver,-direction)*facing*rsqrt(squared)/(REG_PI*squared);
-        let qu=.25*l.emitter_u.xyz;
-        let qv=.25*l.emitter_v.xyz;
-        let min_d2=area/(8.*REG_PI);
-        let has_normal=any(receiver.xyz!=float3(0.));
-        let rd=dot(receiver.xyz,delta);
-        let ru=dot(receiver.xyz,qu);
-        let rv=dot(receiver.xyz,qv);
-        float sum=0.;
-        [unroll] for(uint quadrant=0u;quadrant<4u;++quadrant) {
-            let su=(quadrant&1u)!=0u ? 1. : -1.;
-            let sv=(quadrant&2u)!=0u ? 1. : -1.;
-            let ray=delta-(su*qu+sv*qv);
-            let d2=max(dot(ray,ray),1e-12);
-            let inv=rsqrt(d2);
-            float inc=1.;
-            if(has_normal) {
-                let cosine=-(rd-(su*ru+sv*rv))*inv;
-                inc=max(.1,receiver.w>0. ? abs(cosine) : cosine);
-            }
-            sum+=inc*inv/max(d2,min_d2);
-        }
-        return (power*facing/(4.*REG_PI))*sum;
-    }
-    power*=lamp_incidence(receiver,-direction);
-    if(directional) power*=lobes.response(-direction,l.params.y*l.params.y/squared);
-    let cone=l.position.w==2. ? float(dot(direction,l.direction.xyz)>=l.direction.w) : 1.;
-    return power*cone/(4.*REG_PI*max(squared,l.params.y*l.params.y));
-}
-float lamp_score(uint i,float3 world,float power,float4 receiver,FamilyLobes lobes) {
-    return lamp_score_record(lights[i],world,power,receiver,lobes);
-}
-// Each child supplies a near and a far estimate. Normalize each pair
-// independently so that an overlapping near bound cannot erase the far guide.
-struct SurfaceLightTreeGuide : ILightTreeImportance {
-    float3 world;
-    float4 receiver;
-    __init(float3 world,float4 receiver) { this.world=world;this.receiver=receiver; }
-    float2 bounds(LightTreeNode node) {
-        let power=node.lower_power.w;
-        if(node.links.w==1u) return float2(lamp_score(node.source.y,world,power,receiver,(FamilyLobes)0));
-        if(light_tree_infinite(node)) return float2(power);
-        let lo=node.lower_power.xyz-world;let hi=node.upper_infinite.xyz-world;
-        let near=max(max(lo,-hi),float3(0.));
-        let far=max(abs(lo),abs(hi));
-        let distances=max(float2(dot(near,near),dot(far,far)),float2(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED));
-        let projected_lo=dot(min(receiver.xyz*lo,receiver.xyz*hi),float3(1.));
-        let projected_hi=dot(max(receiver.xyz*lo,receiver.xyz*hi),float3(1.));
-        let projected=receiver.w>0. ? float2(max(-projected_lo,projected_hi),max(projected_lo,-projected_hi))
-            : float2(projected_hi,projected_lo);
-        let incidence=any(receiver.xyz!=0.) ? clamp(projected*rsqrt(distances),.1,1.) : float2(1.);
-        // A spotlight subtree stores the axis of its enclosing cone. Test the
-        // whole receiver-facing box against it before assigning upper mass.
-        if(node.source.x!=0u) {
-            let axis=lights[node.source.x-1u].direction.xyz;
-            let cosine=asfloat(node.source.y);
-            let center=.5*(lo+hi);
-            let radius=length(.5*(hi-lo));
-            let axial=dot(-center,axis);
-            let radial=length(center+axial*axis);
-            if(radial*cosine-axial*sqrt(max(0.,1.-cosine*cosine))>radius) return float2(0.);
-        }
-        return (power/(4.*REG_PI))*incidence/distances;
-    }
-    float branch(LightTreeNode a, LightTreeNode b) {
-        let x=bounds(a);let y=bounds(b);
-        let fallback=saturate(float(a.links.w)/float(a.links.w+b.links.w));
-        let high=light_tree_branch_ratio(x.x,y.x,fallback);
-        let low=light_tree_branch_ratio(x.y,y.y,high);
-        return .5*(high+low);
-    }
-};
-#ifdef VORK_FACE_IMAGES
-float lamp_power(uint i) { return lamp_power_record(lights[i]); }
-#else
-float lamp_power(uint i) { return max(dot(lights[i].radiance.rgb,REG_LUMINANCE),0.); }
-#endif
-// A run's guided score. A lone lamp uses its own power, so its run score is
-// exactly the score LampMixture.member_mass evaluates for it.
-float run_score(uint i,uint members,float3 world,float4 receiver,FamilyLobes lobes) {
-    return lamp_score(i,world,members>1u ? lights[i].params.w : lamp_power(i),receiver,lobes);
+// The root flags lamps that skip some receivers. Those are chosen from a list.
+bool lamps_linked(LightTreeNode root) { return root.links.w>1u && root.source.z!=0u; }
+// prepare_score_runs stores the total even for a singleton. Linked scans
+// never replay, so both passes can use that same precomputed power. Keep
+// unlinked singletons identical to member_mass for continuation replay.
+float run_score(uint i,uint members,bool linked,float3 world,float4 receiver,FamilyLobes lobes) {
+    return lamp_score(i,world,linked || members>1u ? lights[i].params.w : lamp_power(i),receiver,lobes);
 }
 // The receiver's lamp choice mixes a uniform floor over the eligible lamps
 // with a 99% share guided by receiver score. Lamp sampling and lamp-hit replay
@@ -5216,12 +5107,27 @@ float lamp_connection_probability(uint slot,uint leaf,float3 world,float sampled
     path_pixels[column_address(PathColumn.LampLikelihood,slot)]=asuint(clamped ? probability/sampled : 1.);
     return probability;
 }
+// What a continuation needs to give a lamp it hits the same choice probability.
+void store_lamp_replay(uint slot,float total,float4 receiver,FamilyLobes lobes) {
+    path_pixels[lamp_replay_word(slot,LampReplayPlane.SpecularWeight)]=asuint(lobes.weights.y);
+    if(lobes.weights.y>0.) {
+        path_pixels[lamp_replay_word(slot,LampReplayPlane.DiffuseWeight)]=asuint(lobes.weights.x);
+        path_pixels[lamp_replay_word(slot,LampReplayPlane.Roughness)]=asuint(lobes.roughness);
+        path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedX)]=asuint(lobes.reflected.x);
+        path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedY)]=asuint(lobes.reflected.y);
+        path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedZ)]=asuint(lobes.reflected.z);
+    }
+    path_pixels[lamp_replay_word(slot,LampReplayPlane.Total)]=asuint(total);
+    path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalX)]=asuint(receiver.x);
+    path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalY)]=asuint(receiver.y);
+    path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalZ)]=asuint(receiver.z);
+}
 VORK_SURFACE_OUTLINE
 uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes lobes,bool guided,uint groups,out float probability,out float sampled_probability,bool replay,bool clamped,out float family_score) {
     let count=path_light_nodes[0].links.w;
     sampled_probability=0.;
     family_score=0.;
-    bool linked=count>1u && path_light_nodes[0].source.z!=0u;
+    let linked=lamps_linked(path_light_nodes[0]);
     if((!guided && !linked) || count<=1u) {
         path_pixels[column_address(PathColumn.LampLikelihood,slot)]=asuint(1.);
         let picked=pick_light(u,world,probability);
@@ -5234,8 +5140,8 @@ uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes l
         return picked;
     }
     if(guided && !linked && surface_lamp_tree(count)) {
-        let guide=SurfaceLightTreeGuide(world,receiver);
-        let pick=light_tree_pick<SurfaceLightTreeGuide>(path_light_nodes,2u*count-1u,guide,u,.01);
+        let guide=LampGuide(world,receiver,lobes);
+        let pick=lamp_pick(path_light_nodes,world,receiver,lobes,u);
         if(pick.leaf==~0u) { probability=0.;return 0u; }
         let root=path_light_nodes[0];
         if(root.upper_infinite.w==0.) {
@@ -5245,12 +5151,7 @@ uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes l
         }
         sampled_probability=pick.probability;
         probability=lamp_connection_probability(slot,pick.leaf,world,pick.probability,clamped);
-        if(replay) {
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.Total)]=0u;
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalX)]=asuint(receiver.x);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalY)]=asuint(receiver.y);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalZ)]=asuint(receiver.z);
-        }
+        if(replay) store_lamp_replay(slot,0.,receiver,lobes);
         return pick.identity;
     }
     uint installed=uint(frame_light_count(frame));
@@ -5292,7 +5193,7 @@ uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes l
             let group=lights[i];
             if(linked && (all(group.radiance.rgb==float3(0.)) || !light_receives(group.shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD],group.shadow_offsets[REG_LIGHT_LINK_WORD],groups))) continue;
             eligible+=uint(group.params.x)-i;
-            float score=guided ? run_score(i,next_group-i,world,receiver,lobes) : 0.;
+            float score=guided ? run_score(i,next_group-i,linked,world,receiver,lobes) : 0.;
             total+=score;
         }
         if(!linked) eligible=count;
@@ -5300,20 +5201,7 @@ uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes l
     if(eligible==0u) { probability=0.; return 0u; }
     LampMixture mixture={total>0. && isfinite(total) ? total : 0.,eligible};
     family_score=mixture.total;
-    if(replay) {
-        path_pixels[lamp_replay_word(slot,LampReplayPlane.SpecularWeight)]=asuint(lobes.weights.y);
-        if(lobes.weights.y>0.) {
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.DiffuseWeight)]=asuint(lobes.weights.x);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.Roughness)]=asuint(lobes.roughness);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedX)]=asuint(lobes.reflected.x);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedY)]=asuint(lobes.reflected.y);
-            path_pixels[lamp_replay_word(slot,LampReplayPlane.ReflectedZ)]=asuint(lobes.reflected.z);
-        }
-        path_pixels[lamp_replay_word(slot,LampReplayPlane.Total)]=asuint(mixture.total);
-        path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalX)]=asuint(receiver.x);
-        path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalY)]=asuint(receiver.y);
-        path_pixels[lamp_replay_word(slot,LampReplayPlane.NormalZ)]=asuint(receiver.z);
-    }
+    if(replay) store_lamp_replay(slot,mixture.total,receiver,lobes);
     float uniform_mass=mixture.uniform_mass();
     if(flat) {
         uint picked=0u;
@@ -5352,7 +5240,7 @@ uint receiver_lamp(uint slot,float2 u,float3 world,float4 receiver,FamilyLobes l
             continue;
         }
         eligible-=members;
-        float score=run_score(i,members,world,receiver,lobes);
+        float score=run_score(i,members,linked,world,receiver,lobes);
         float guided_mass=mixture.guided_mass(score);
         float sampled=guided_mass+float(members)*uniform_mass;
         if(roll<sampled || eligible==0u) {
@@ -5960,7 +5848,7 @@ uint group_surface_events(uint slot,uint first_term,inout float3 diffuse_value,f
 // Comparable family contributions are stratified. Only collapse the draws when
 // one guide accounts for almost all of the predicted incident illumination.
 [noinline]
-uint surface_family_draw(uint enabled,SurfaceLightTreeGuide guide,FamilyLobes lobes,inout uint rng,out float probability) {
+uint surface_family_draw(uint enabled,LampGuide guide,inout uint rng,out float probability) {
     probability=1.;
     if(countbits(enabled)<2u || (enabled&8u)!=0u) return enabled;
     float3 scores=0.;
@@ -5973,10 +5861,10 @@ uint surface_family_draw(uint enabled,SurfaceLightTreeGuide guide,FamilyLobes lo
         // When the receiver is inside a large cluster its near-distance
         // bound can be arbitrarily loose. Retain the independent draws.
         if(bounds.x>4.*bounds.y) return enabled;
-        scores.x=scale*.5*(bounds.x+bounds.y)*lobes.analytic_response(root,guide.world);
+        scores.x=scale*.5*(bounds.x+bounds.y)*guide.lobes.analytic_response(root,guide.world);
     }
     if((enabled&2u)!=0u) scores.y=REG_PI*max(0.,dot(frame.environment_mean.rgb,REG_LUMINANCE));
-    if((enabled&4u)!=0u) scores.z=mesh_family_score(PathGeometry(path_words,path_hit_buffers),mesh_emitters(),path_emitter_weights,guide.world,guide.receiver,lobes);
+    if((enabled&4u)!=0u) scores.z=mesh_family_score(PathGeometry(path_words,path_hit_buffers),mesh_emitters(),path_emitter_weights,guide.world,guide.receiver,guide.lobes);
     let total=dot(scores,float3(1.));
     if(!isfinite(total) || total<=0. || max(scores.x,max(scores.y,scores.z))<.95*total) return enabled;
     // Bound the likelihood correction even for an inaccurate geometric guide.
@@ -6684,30 +6572,38 @@ void scatter_surface(uint slot, ScatterPoint h,
             // An environment-only receiver has no proposal to score. The BSDF has
             // already normalized the diffuse, reflective and transmissive energies.
 #ifndef VORK_NO_LOCAL_SURFACE_SOURCES
-            if(first_surface_family!=4u && families!=0u && prepared.probabilities.y+prepared.probabilities.z>prepared.probabilities.x) {
+            // Every reflection counts, however weak: a lamp it shows brightly
+            // must not depend on the diffuse share alone. No lamp connection can
+            // use a mirror-smooth lobe, so that one stays out of the lamp choice.
+            let directional=prepared.probabilities.y+prepared.probabilities.z;
+            let directional_dominates=directional>prepared.probabilities.x;
+            if(first_surface_family!=4u && families!=0u && directional>0.) {
                 let mixed_families=countbits(families)+uint(environment_enabled)>1u;
-                let combine=mixed_families && c.transmission_weight==0. && !propagated && !only_null
+                let combine=directional_dominates && mixed_families && c.transmission_weight==0. && !propagated && !only_null
 #ifdef VORK_THIN_ROUGH_SURFACE
                     && !thin_sheet_receiver
 #endif
                     && !forward_lamps && guided && !measured_lamp && !exit_surface && !resumed_lit
                     && !arrival_sensor() && !has_catcher_film() && (published&surface_connection_mask)==0u;
-                let root=path_light_nodes[0];
-                let score_runs=first_surface_family==0u && root.links.w>1u && (!surface_lamp_tree(root.links.w) || root.source.z!=0u);
-                if(combine || score_runs) {
+                let score_lamps=first_surface_family==0u && path_light_nodes[0].links.w>1u;
+                if(combine || score_lamps) {
                     let normal=prepared.interface_normal;
                     let transmitted=prepared.probabilities.z==0. ? float3(0.) : (c.geometry_thin_walled ? -view
                         : refract(-view,normal,incident_ior/max(transmitted_ior,1e-6)));
-                    FamilyLobes computed={reflect(-view,normal),transmitted,c.specular_roughness,prepared.probabilities};
-                    lobes=computed;
+                    lobes=lamp_lobes(c,view,normal,transmitted,prepared.probabilities);
                 }
                 if(combine) {
-                    let guide=SurfaceLightTreeGuide(world,float4(face,0.));
+                    // The choice between families keeps a wider lobe: it compares
+                    // whole families, whose directions are known only roughly.
+                    var guide=LampGuide(world,float4(face,0.),lobes);
+                    guide.lobes.roughness=c.specular_roughness;
                     let enabled=families|(environment_enabled ? 2u : 0u);
-                    let selected=surface_family_draw(enabled,guide,lobes,rng,family_probability);
+                    let selected=surface_family_draw(enabled,guide,rng,family_probability);
                     environment_enabled=(selected&2u)!=0u;
                     families=selected&~2u;
                 }
+                // A lamp connection never meets a mirror-smooth lobe.
+                if(c.specular_roughness==0.) lobes.weights.yz=float2(0.);
             }
             if (environment_enabled) families |= 2u;
 #if (defined(VORK_SURFACE_FAMILY_COUNT) && defined(VORK_NO_FILM) && !defined(VORK_PATH_SURFACE_SLANG_OUTLINE)) || (defined(VORK_NO_FIELD_SOURCE) && defined(VORK_NO_FILM)) || defined(VORK_BASE_SURFACE)
@@ -6756,7 +6652,8 @@ void scatter_surface(uint slot, ScatterPoint h,
                     light_index=path_pixels[at+slab_light];
                     probability=asfloat(path_pixels[at+slab_probability]);
                 } else {
-                    let normal=float4(face,float(c.transmission_weight>0.));
+                    // A thin sheet with subsurface also shows lamps behind it.
+                    let normal=float4(face,float(c.transmission_weight>0. || (c.geometry_thin_walled && c.subsurface_weight>0.)));
                     light_index=receiver_lamp(slot,u.zw,world,normal,lobes,guided,groups,probability,forward_mass,replay_lamps,connection_limit>0. || propagated || arrival_sensor(),analytic_family_score);
                 }
                 visible=lights[light_index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];

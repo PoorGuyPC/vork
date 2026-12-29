@@ -706,8 +706,6 @@ pub(crate) struct PacerPolicy {
     /// to reduce per-submission time proportionally.
     pending_shrink: Option<(u32, f64)>,
     tail_floor_groups: u32,
-    /// Halving a step above the soft cap already failed to reduce its latency.
-    tail_above_soft_cap: bool,
     /// Last full step at the current size, for the soft target only.
     last_step_ms: Option<f64>,
     /// GPU time of the steps so far, until they add up to a measurement.
@@ -759,7 +757,6 @@ impl PacerPolicy {
             ramp_ceiling: max_groups,
             pending_shrink: None,
             tail_floor_groups: min_groups,
-            tail_above_soft_cap: false,
             last_step_ms: None,
             unmeasured_ms: 0.,
         }
@@ -882,7 +879,6 @@ impl PacerPolicy {
             let next = target.min((groups / 2).max(self.min_groups));
             self.set_groups(next.min(self.current_groups));
             self.tail_floor_groups = self.tail_floor_groups.min(self.current_groups);
-            self.tail_above_soft_cap = false;
             self.ramp_ceiling = self.ramp_ceiling.min(self.current_groups);
             return;
         }
@@ -891,13 +887,14 @@ impl PacerPolicy {
             && groups < prev_groups
         {
             self.pending_shrink = None;
-            if serialized_ms > self.chunk_target_ms && serialized_ms > prev_ms * 0.75 {
-                // Halving groups cut time by less than 25%: single-pixel tail latency
-                // dominates. Stop shrinking here and restore the prior size if it was
-                // already comfortably below the soft cap.
-                self.tail_above_soft_cap = prev_ms > soft_cap_ms;
-                let floor = if self.tail_above_soft_cap { groups } else { prev_groups };
-                self.tail_floor_groups = self.tail_floor_groups.max(floor);
+            // A cap between powers of two can make the probe a much
+            // smaller cut than half. Expect at least half the time saving
+            // of linear scaling for the work actually removed.
+            let removed = f64::from(prev_groups - groups) / f64::from(prev_groups);
+            if serialized_ms > prev_ms * (1. - 0.5 * removed) {
+                // A long ray can dominate at either size. Once measured, keep
+                // the more productive size until a hard overrun invalidates it.
+                self.tail_floor_groups = self.tail_floor_groups.max(prev_groups);
                 let restored = self.current_groups.max(self.tail_floor_groups);
                 self.set_groups(restored);
                 if restored == prev_groups && prev_groups > 0 {
@@ -905,11 +902,8 @@ impl PacerPolicy {
                 }
                 return;
             }
-            if serialized_ms <= prev_ms * 0.75 {
-                // Shrinking cut execution time proportionally: remember not to
-                // speculatively ramp back up into the over-budget size.
-                self.ramp_ceiling = self.ramp_ceiling.min(groups);
-            }
+            // A useful reduction limits subsequent speculative growth.
+            self.ramp_ceiling = self.ramp_ceiling.min(groups);
         }
         // Several steps may already be queued. A late observation of an
         // old size must not resize a new one. Hard overruns above always act.
@@ -925,14 +919,7 @@ impl PacerPolicy {
             }
         }
         if serialized_ms > self.chunk_target_ms {
-            // A heavier region can invalidate a floor measured below the soft cap.
-            // Probe again there, but if halving still leaves the same long ray
-            // cost, keep the smaller size until the hard limit forces a cut.
-            let floor = if serialized_ms > soft_cap_ms && !self.tail_above_soft_cap {
-                self.min_groups
-            } else {
-                self.tail_floor_groups.max(self.min_groups)
-            };
+            let floor = self.tail_floor_groups.max(self.min_groups);
             if groups > floor {
                 let half = if groups.is_power_of_two() { groups / 2 } else { 1u32 << groups.ilog2() };
                 let next = half.max(floor);
@@ -1968,24 +1955,19 @@ mod tests {
         assert_eq!(policy.max_in_flight(10.0), HEAVY_IN_FLIGHT_LIMIT);
         policy.observe(128, 220.0); // dropped <25% (tail floor!) and prev 260ms <= 300ms -> restores 256
         assert_eq!(policy.chunk_groups(), 256);
-        // Entering an even heavier region (> 300ms soft cap) overrides the old tail floor.
-        policy.observe(256, 330.0);
-        assert_eq!(policy.chunk_groups(), 128);
+        // Crossing the soft cap cannot invalidate a measured latency floor.
+        for ms in [330., 320., 340., 375.] {
+            policy.observe(256, ms);
+            assert_eq!(policy.chunk_groups(), 256);
+        }
         assert!(!policy.should_wait(1, 280.0, 100.0, 280.0));
         assert!(policy.should_wait(2, 560.0, 100.0, 280.0));
 
-        // Above the soft cap, halving did not shorten these long rays.
-        // Keep the smaller size through successive slow steps, but always
-        // shrink again on a hard overrun.
-        for ms in [320., 340., 375.] {
-            policy.observe(128, ms);
-            assert_eq!(policy.chunk_groups(), 128);
-        }
+        // A hard overrun still cuts immediately, even with late observations.
+        policy.observe(256, TARGET_MS + 1.);
+        assert_eq!(policy.chunk_groups(), 128);
         policy.observe(128, TARGET_MS + 1.);
         assert_eq!(policy.chunk_groups(), 64);
-
-        // A late step from the former size cannot increase the dispatch
-        // on an overrun or trigger another cut on a soft miss.
         policy.observe(256, TARGET_MS + 1.);
         assert_eq!(policy.chunk_groups(), 64);
         let mut burst = PacerPolicy::new(&cold, reflection_cold_ms(1), DISPATCH_TARGET_MS, MIN_GROUPS, 256);
@@ -1999,6 +1981,29 @@ mod tests {
         assert_eq!(burst.chunk_groups(), 256);
         burst.observe(128, 320.);
         assert_eq!(burst.chunk_groups(), 256);
+
+        // The cap is only 32 groups above the next power of two.
+        // A proportional saving should stick, but a flat step should not.
+        for (ms, expected) in [(192., 256), (214., 288)] {
+            let mut capped = PacerPolicy::new(&cold, 0.1, DISPATCH_TARGET_MS, MIN_GROUPS, 288);
+            assert_eq!(capped.chunk_groups(), 288);
+            capped.observe(288, 216.);
+            assert_eq!(capped.chunk_groups(), 256);
+            capped.observe(256, ms);
+            assert_eq!(capped.chunk_groups(), expected);
+        }
+
+        // A marginal improvement can put a tail just under the target.
+        // Crossing that boundary does not make the step scale with its size.
+        let mut tail = PacerPolicy::new(&cold, reflection_cold_ms(1), DISPATCH_TARGET_MS, MIN_GROUPS, 256);
+        tail.observe(256, 220.);
+        assert_eq!(tail.chunk_groups(), 128);
+        tail.observe(128, 190.);
+        assert_eq!(tail.chunk_groups(), 256);
+        tail.observe(256, 310.);
+        assert_eq!(tail.chunk_groups(), 256);
+        tail.observe(256, 425.);
+        assert!(tail.chunk_groups() < 256);
 
         // Fast pass with a single host-jitter spike still reports avg_rate <= TARGET_MS
         // so warm frames return to the zero-overhead unpaced path.

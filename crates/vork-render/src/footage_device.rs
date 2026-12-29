@@ -100,6 +100,7 @@ impl Reader {
             "hardware footage",
             None,
             Some(loss),
+            None,
             move |index| health.checked(health.session.native(|| {
                 let matrix = pictures.native_matrix_at(index)?.context("unsupported pixel format or colour matrix")?;
                 select_frame(session.decoder(), &pictures, &mut next, &mut sought, index)?;

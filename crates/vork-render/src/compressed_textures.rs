@@ -237,7 +237,7 @@ impl Codec {
     ) -> Option<Plan> {
         // wgpu requires block-aligned base dimensions. Preserve authored UVs and
         // filtering by retaining the RGBA path for other sizes and fallback texels.
-        if w % EDGE != 0 || h % EDGE != 0 {
+        if alpha == ImageAlpha::Normal || w % EDGE != 0 || h % EDGE != 0 {
             return None;
         }
         let format = if srgb {

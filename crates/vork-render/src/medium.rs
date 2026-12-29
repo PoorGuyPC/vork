@@ -172,7 +172,14 @@ pub(crate) fn compile(
             && (static_zero("color2", false)? || static_zero("density2", true)?);
         program.emission_free = !generic_transport && static_zero("emission", true)?;
         program.time_dependent = false;
-        program.homogeneous = false;
+        // A layer contributes no spatial variation if it is absent or flat.
+        // Keep the log-domain tail treatment for unbounded world segments.
+        program.homogeneous = !generic_transport && !world && scene.render.settings.integrator.is_path()
+            && (static_zero("density", false)? || static_zero("falloff", false)?)
+            && (static_zero("density2", true)? || static_zero("falloff2", true)?);
+        if program.homogeneous {
+            homogeneous_entry(&mut program);
+        }
         return Ok((program, words));
     }
     let proof = program.inputs.varying_words(&words, &dynamic);
@@ -185,13 +192,17 @@ pub(crate) fn compile(
         force_tracking(&mut program);
     } else if !program.homogeneous && program.homogeneous_for_inputs(&abi,&proof)? {
         program.homogeneous=true;
-        // Two kernel variants per module share the reflected material words.
-        // Distinct bridge names let homogeneous and varying instances coexist.
-        let entry=format!("{}_homogeneous",program.native_point);
-        program.native=program.native.replace(&program.native_point,&entry);
-        program.native_point=entry;
+        homogeneous_entry(&mut program);
     }
     Ok((program, words))
+}
+
+fn homogeneous_entry(program: &mut MediumProgram) {
+    // Two kernel variants per module share the reflected material words.
+    // Distinct bridge names let homogeneous and varying instances coexist.
+    let entry=format!("{}_homogeneous",program.native_point);
+    program.native=program.native.replace(&program.native_point,&entry);
+    program.native_point=entry;
 }
 
 fn admit_height_fog_world(layout: &vork_slang::InputLayout, packed: &[u32],

@@ -149,9 +149,10 @@ test('Session reports a worker that dies instead of hanging', async () => {
   const executable=join(directory,'vork');
   writeExecutable(executable,'#!/usr/bin/env node\nprocess.stdin.once("data",()=>process.exit(3));\n',{mode:0o700});
   const module=new URL('../dist/index.js',import.meta.url).href;
-  const source=`import {Session} from ${JSON.stringify(module)}; const s=new Session(); try { await s.open('shot.json'); } catch (e) { console.log(e.message); }`;
+  const source=`import {Session} from ${JSON.stringify(module)}; const s=new Session(); try { await s.open('shot.json'); } catch (e) { console.log(e.message); } await s.close(); await s.close(); console.log("closed");`;
   const output=execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable},encoding:'utf8'});
   assert.match(output,/vork session ended .*before replying to open/);
+  assert.match(output,/closed/);
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 

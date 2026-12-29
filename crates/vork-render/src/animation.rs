@@ -782,6 +782,7 @@ pub(super) struct Deform {
     pub morphs: wgpu::Buffer,
     pub count: u32,
     pub targets: usize,
+    pub normal_adjacency: bool,
     pub joints: usize,
 }
 #[derive(Clone)]

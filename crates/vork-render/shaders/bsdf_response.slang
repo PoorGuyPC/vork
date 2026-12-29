@@ -29,7 +29,7 @@ float3 transport_metal_compensation(Closure c,float3 view) {
 // F(μ) = Schlick(F0,μ) − b·μ(1−μ)^6, b = Schlick(F0,μ̄)(1−tint)/(μ̄(1−μ̄)^6), μ̄ = 1/7.
 // Material-only Fresnel terms are prepared once, outside the emitter loop.
 float3 substrate_color(Closure c) {return c.base_weight*substrate_albedo(c.base_color,c.subsurface_color,c.subsurface_weight,c.subsurface_scatter_anisotropy,c.geometry_thin_walled);}
-struct SpecularResponse { float3 dielectric; float3 grazing; float3 metal; float3 correction; float weight; float metalness; float3 directional_albedo; float3 metal_compensation; };
+struct SpecularResponse { float3 dielectric; float3 grazing; float3 metal; float3 correction; float weight; float metalness; float3 directional_albedo; float3 substrate_loss; float3 metal_compensation; };
 bool internal_reflection_quadrature<V:IVariant>(Closure c) {
     return V.has_solid_transmission && c.transmission_weight>0. && dielectric_ior(c)<1.;
 }
@@ -53,13 +53,20 @@ bool reflection_quadrature<V:IVariant>(Closure c) {
 uint reflection_quadrature_samples<V:IVariant>(Closure c) {
     return authored_reflection_quadrature<V>(c) ? REG_SURFACE_QUADRATURE_SAMPLES : 1u;
 }
+// OpenPBR dielectric base: tint changes only the initial reflection.
+// Integrate before tint so even a zero channel retains the interface loss.
+// glTF has its own specular-extension energy convention.
+float3 substrate_loss(Closure c,float3 view) {
+    if (!dielectric_specular_only(c)) {c.specular_color=float3(1.);}
+    return surface_directional_albedo(c,view);
+}
 SpecularResponse specular_response<V:IVariant>(Closure c, float3 view, float3 precomputed_albedo=float3(-1.), bool has_metal_compensation=false, float3 precomputed_metal=float3(0.)) {
     let ior=dielectric_ior(c);
     let f0=float3(fresnel(1.,ior));
     let gltf=dielectric_specular_only(c);
     let grazing=gltf ? float3(gltf_dielectric_grazing(c,ior)) : (any(f0!=float3(0.)) ? c.specular_color : float3(0.));
     var response=SpecularResponse(gltf ? gltf_dielectric_f0(c,ior) : f0*c.specular_color,grazing,
-        float3(0.),float3(0.),metal_specular_weight(c),0.,float3(-1.),float3(0.));
+        float3(0.),float3(0.),metal_specular_weight(c),0.,float3(-1.),float3(-1.),float3(0.));
     if (ior<1. && dot(refract(-view,c.geometry_normal,1./ior),refract(-view,c.geometry_normal,1./ior))==0.) {
         // At total internal reflection the dielectric reflects all incident energy;
         // Schlick's external-interface F0 cannot describe this boundary.
@@ -73,7 +80,8 @@ SpecularResponse specular_response<V:IVariant>(Closure c, float3 view, float3 pr
         if (V.has_tint) {response.correction=metal_edge_correction(response.metal,metal_specular_color(c));}
     }
     if (directional_dielectric_response<V>(c) || (c.base_metalness<1. && c.transmission_weight<1. && c.base_weight>0. && reflection_quadrature<V>(c))) {
-        response.directional_albedo=all(precomputed_albedo>=float3(0.)) ? precomputed_albedo : surface_directional_albedo(c,view);
+        response.substrate_loss=all(precomputed_albedo>=float3(0.)) ? precomputed_albedo : substrate_loss(c,view);
+        response.directional_albedo=response.substrate_loss*dielectric_reflection_tint(c);
     }
     return response;
 }
@@ -98,9 +106,9 @@ float3 direct_diffuse<let allow_quadrature:bool=true>(Closure c, float3 view, fl
         var albedo=directional_albedo;
         if (any(albedo<float3(0.))) {
             if (allow_quadrature && diffuse_quadrature(c)) {
-                albedo=surface_directional_albedo(c,view);
+                albedo=substrate_loss(c,view);
             } else {
-                albedo=c.specular_color*dielectric_albedo(max(dot(c.geometry_normal,view),.0001),c.specular_roughness,dielectric_ior(c));
+                albedo=float3(dielectric_albedo(max(dot(c.geometry_normal,view),.0001),c.specular_roughness,dielectric_ior(c)));
             }
         }
         if (dielectric_specular_only(c)) {

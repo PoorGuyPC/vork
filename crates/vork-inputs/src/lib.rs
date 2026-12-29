@@ -225,9 +225,40 @@ impl FileWitness {
         self.observed_ns > self.version.proof_after_ns() && self.matches_binding(path)
     }
     fn matches_binding(&self, path: &Path) -> bool {
+        // A name that is the file itself, with no link to follow, is bound once its folder is resolved.
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+            && self.target.file_name() == Some(name)
+            && path.symlink_metadata().ok().and_then(FileStat::read) == Some(self.version)
+            && Folders::resolve(folder).is_some_and(|folder| self.target.parent() == Some(&folder))
+        {
+            return true;
+        }
         path.metadata().ok().and_then(FileStat::read) == Some(self.version)
             && path.canonicalize().is_ok_and(|target| target == self.target)
     }
+}
+
+thread_local! {
+    static FOLDERS: RefCell<Option<BTreeMap<PathBuf, Option<PathBuf>>>> = const { RefCell::new(None) };
+}
+/// Resolves each folder once while one pass over a receipt looks at every file: a picture sequence can hold
+/// thousands in one folder, and each lookup can be a round trip to storage.
+struct Folders(Option<BTreeMap<PathBuf, Option<PathBuf>>>);
+impl Folders {
+    fn enter() -> Self { Self(FOLDERS.replace(Some(BTreeMap::new()))) }
+    fn resolve(folder: &Path) -> Option<PathBuf> {
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        FOLDERS.with_borrow_mut(|known| match known {
+            Some(known) => match known.get(folder) {
+                Some(target) => target.clone(),
+                None => known.entry(folder.to_owned()).or_insert(folder.canonicalize().ok()).clone(),
+            },
+            None => folder.canonicalize().ok(),
+        })
+    }
+}
+impl Drop for Folders {
+    fn drop(&mut self) { FOLDERS.set(self.0.take()); }
 }
 
 pub trait Query: Send + Sync + 'static {
@@ -1125,6 +1156,7 @@ impl Receipt {
     }
     pub fn valid(&self) -> bool {
         let _live = Scope::replace(None);
+        let _folders = Folders::enter();
         self.0.lock().unwrap().values().all(|entry| entry.current())
     }
     pub fn live_stamp(&self) -> blake3::Hash {
@@ -1552,6 +1584,41 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_binding_follows_its_file_its_links_and_its_folder() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("take");
+        std::fs::create_dir(&folder)?;
+        let file = folder.join("a.png");
+        std::fs::write(&file, b"first")?;
+        std::os::unix::fs::symlink(&file, folder.join("link.png"))?;
+        std::os::unix::fs::symlink(&folder, root.path().join("latest"))?;
+        let bound = |path: &Path| FileSignal::open(path).unwrap().witness;
+        for path in [file.clone(), folder.join("link.png"), root.path().join("latest/a.png"), folder.join("../take/a.png")] {
+            let witness = bound(&path);
+            for in_pass in [false, true] {
+                let _folders = in_pass.then(Folders::enter);
+                assert!(witness.matches_binding(&path), "{path:?}");
+            }
+        }
+        // One inode under two folders: only where the folder link leads tells the two names apart.
+        let other = root.path().join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::hard_link(&file, other.join("a.png"))?;
+        let through = root.path().join("latest/a.png");
+        let (direct, link, linked_folder) = (bound(&file), bound(&folder.join("link.png")), bound(&through));
+        std::fs::remove_file(root.path().join("latest"))?;
+        std::os::unix::fs::symlink(&other, root.path().join("latest"))?;
+        assert!(direct.matches_binding(&file) && link.matches_binding(&folder.join("link.png")));
+        assert!(!linked_folder.matches_binding(&through));
+        // The same number of bytes, written in place.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"other")?;
+        assert!(!direct.matches_binding(&file) && !link.matches_binding(&folder.join("link.png")));
+        Ok(())
+    }
 
     #[test]
     fn a_talkative_tool_keeps_the_reason_it_stopped_and_drains_its_pipe() {

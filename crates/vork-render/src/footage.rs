@@ -8,7 +8,7 @@ use vork_time::exact::{Germ, Rational, decimal};
 use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex}};
 
 pub(crate) mod frame_worker;
-use frame_worker::FrameWorker;
+use frame_worker::{FrameWorker, IdleWorker};
 
 pub fn is_media(path: &Path) -> bool {
     is_sequence(path) || vork_scene::v2::is_movie_path(path)
@@ -279,6 +279,20 @@ impl Source {
             Self::Sequence {files,fps,inputs} => Self::Sequence {files:files.clone(),fps:*fps,inputs:inputs.clone()},
             Self::Video(video) => Self::Video(video.fresh()),
         }
+    }
+    /// The pictures of a movie that lights a scene, each with its colour in `upload` ([`Self::frame_color_exact`]).
+    /// `None` for a sequence, whose pictures are read one by one.
+    pub(crate) fn light_reader(&self, max_side: u32, explicit: Option<vork_scene::v2::ColorSpace>,
+        upload: vork_scene::v2::WorkingColorSpace) -> Option<IdleWorker<image::DynamicImage>> {
+        let Self::Video(video) = self else { return None };
+        let idle = video.stopped();
+        Some(IdleWorker::new(None, move || {
+            let available = idle.index.clone();
+            let mut source = Self::Video(idle.stopped());
+            FrameWorker::spawn("environment movie", None, None, Some(crate::constants::MOVIE_IDLE),
+                move |index| source.frame_color_at(index, max_side, explicit, upload, FrameColor::Light),
+                move |index| available.pts(index).is_ok_and(|pts| pts.is_some()))
+        }))
     }
     pub(super) fn canvas_maps_hdr(&self, explicit: Option<vork_scene::v2::ColorSpace>) -> bool {
         explicit.is_none() && matches!(self, Self::Video(video) if video.is_hdr())
@@ -767,6 +781,15 @@ impl Video {
             #[cfg(vork_nvdecode)] loss: Default::default(),
             #[cfg(vork_nvdecode)] deep: None,
             #[cfg(test)] decoded: 0,
+        }
+    }
+    /// The same movie on the same decoder, not yet reading.
+    fn stopped(&self) -> Self {
+        Self {
+            hardware: self.hardware,
+            #[cfg(vork_nvdecode)] nvidia: self.nvidia.clone(),
+            #[cfg(vork_nvdecode)] loss: self.loss.clone(),
+            ..self.fresh()
         }
     }
     fn frame_index(&self,time:&Germ)->Result<usize> {
@@ -1682,7 +1705,7 @@ enum UploadSource {
     Movie {
         index: Arc<vork_media::PictureIndex>,
         timebase: Rational,
-        reader: Mutex<Option<FrameWorker<wgpu::Buffer>>>,
+        reader: Mutex<IdleWorker<wgpu::Buffer>>,
         color: movie_upload::Color,
         rows_per_binding: u32,
     },
@@ -1691,6 +1714,22 @@ enum UploadSource {
 
 fn movie_frame_index(index: &vork_media::PictureIndex, timebase: &Rational, time: &Germ) -> Result<usize> {
     index.select(|pts, origin| displayed_by(time, pts, origin, timebase))
+}
+
+/// The decoder of a movie texture. `first` is a picture already read.
+fn movie_worker(mut video: Video, first: Option<(usize, image::DynamicImage)>, device: wgpu::Device, upload: Upload) -> Result<FrameWorker<wgpu::Buffer>> {
+    let available = video.index.clone();
+    let initial = first.as_ref().map(|(index, _)| *index);
+    let mut first = first.map(|(_, frame)| frame);
+    FrameWorker::spawn("movie texture", initial, None, Some(crate::constants::MOVIE_IDLE),
+        move |index| {
+            let frame = first.take().map_or_else(|| {
+                let _decode = moda_engine::prof::span("canvas.input_decode");
+                video.frame_at(index, upload.max_side)
+            }, Ok)?;
+            upload.stage_movie(&device, frame)
+        },
+        move |index| available.pts(index).is_ok_and(|pts| pts.is_some()))
 }
 
 /// The shared input and its validated extent. Each render lane has its own resident texture.
@@ -1787,7 +1826,7 @@ impl FileInput {
         match self.source.as_ref() {
             UploadSource::Movie { reader, .. } => {
                 let _wait = moda_engine::prof::span("footage.wait");
-                reader.lock().unwrap().as_mut().context("movie input already finished")?.frame(index)
+                reader.lock().unwrap().frame(index)
             }
             UploadSource::Sequence(source) => self.upload.stage(device, self.upload.read(&mut source.lock().unwrap(), index)?),
         }
@@ -1798,7 +1837,7 @@ impl Installed {
     /// End external input work while the completed shot still owns GPU resources.
     pub(crate) fn finish(&mut self) {
         if let Some(file) = &self.file && let UploadSource::Movie { reader, .. } = file.source.as_ref() {
-            reader.lock().unwrap().take();
+            reader.lock().unwrap().stop();
         }
     }
     /// The texture a canvas's picture is drawn into each frame: its size, scene-linear with associated alpha.
@@ -1853,31 +1892,19 @@ impl Installed {
             size: wgpu::Extent3d { width: frame.width(), height: frame.height(), depth_or_array_layers: 1 },
             max_side, encoding: upload, policy: color_policy, color_space,
         };
-        let source = match &source {
+        let source = match source {
             Source::Video(video) => {
                 let rows_per_binding = movie_upload::rows_per_binding(
                     &r.device.limits(), upload.pitch(), upload.size.height,
                 ).map_err(|error| crate::texture_source::for_image(error, name))?;
                 let index = video.index.clone();
-                let available = index.clone();
                 let timebase = video.timebase.clone();
-                let device = r.device.clone();
-                let mut first_frame = Some(frame);
-                let reader = FrameWorker::spawn(
-                    "movie texture", Some(first), None,
-                    move |index| {
-                        let Source::Video(video) = &mut source else { unreachable!() };
-                        let frame = first_frame.take().map_or_else(|| {
-                            let _decode = moda_engine::prof::span("canvas.input_decode");
-                            video.frame_at(index, upload.max_side)
-                        }, Ok)?;
-                        upload.stage_movie(&device, frame)
-                    },
-                    move |index| available.pts(index).is_ok_and(|pts| pts.is_some()),
-                )?;
-                UploadSource::Movie { index, timebase, reader: Mutex::new(Some(reader)), color: color.unwrap(), rows_per_binding }
+                let (idle, device) = (video.stopped(), r.device.clone());
+                let reader = IdleWorker::new(Some(movie_worker(video, Some((first, frame)), device.clone(), upload)?),
+                    move || movie_worker(idle.stopped(), None, device.clone(), upload));
+                UploadSource::Movie { index, timebase, reader: Mutex::new(reader), color: color.unwrap(), rows_per_binding }
             }
-            Source::Sequence { .. } => UploadSource::Sequence(Mutex::new(source)),
+            source @ Source::Sequence { .. } => UploadSource::Sequence(Mutex::new(source)),
         };
         let file = FileInput { source: Arc::new(source), upload };
         Ok(Self::from_file(r, name, time, &file))

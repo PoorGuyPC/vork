@@ -192,3 +192,103 @@ public LightTreePick light_tree_pick_stratum(StructuredBuffer<LightTreeNode> nod
     }
     return light_tree_pick<PointLightImportance>(nodes,node_count,importance,u,REG_LIGHT_TREE_UNIFORM_MIX,root);
 }
+// One child as its parent's pair record stores it (lights/tree.rs Node::pair).
+// packed.x and the low half of packed.y: half extent of the box, or the lamp of
+// a leaf. High half of packed.y: cosine of a spotlight group's enclosing cone.
+// packed.z: mean facing or cone axis, and what reflections and refractions show.
+// packed.w: node index, then one bit each for infinite and leaf.
+public struct LightTreeChild {
+    public float4 center_power;
+    public uint4 packed;
+    public property bool leaf { get { return (packed.w>>31u)!=0u; } }
+    public property bool infinite { get { return ((packed.w>>30u)&1u)!=0u; } }
+    public property uint index { get { return packed.w&0x3fffffffu; } }
+    public property float3 extent { get { return float3(f16tof32(packed.x&0xffffu),f16tof32(packed.x>>16u),f16tof32(packed.y&0xffffu)); } }
+    public property float cone_cosine { get { return f16tof32(packed.y>>16u); } }
+    public property float3 axis { get { return float3(uint3(packed.z,packed.z>>10u,packed.z>>20u)&1023u)/float(REG_LIGHT_TREE_FACING_STEPS)-1.; } }
+    public property bool2 mirrored { get { return (uint2(packed.z>>30u,packed.z>>31u)&1u)!=0u; } }
+};
+// Convolve the reflected and refracted directions with the angular extent
+// of the family. The diffuse component supplies a broad incidence guide.
+public struct FamilyLobes {
+    public float3 reflected;
+    public float3 transmitted;
+    public float roughness;
+    public float3 weights;
+    public bool directional() { return any(weights.yz>0.); }
+    public float response(float3 axis,float extent_squared) {
+        let width=clamp(roughness*roughness+extent_squared,.002,1.);
+        let offset=1.-clamp(float2(dot(axis,reflected),dot(axis,transmitted)),-1.,1.);
+        let tail=width+offset;
+        return weights.x+dot(weights.yz,width/(tail*tail));
+    }
+    public float analytic_response(LightTreeNode root,float3 world) {
+        if(light_tree_infinite(root)) return 1.;
+        let center=.5*root.lower_power.xyz+.5*root.upper_infinite.xyz-world;
+        let extent=.5*root.upper_infinite.xyz-.5*root.lower_power.xyz;
+        let d2=max(dot(center,center),1e-12);
+        return response(center*rsqrt(d2),dot(extent,extent)/d2);
+    }
+};
+public interface ILightTreePairImportance {
+    float branch(LightTreeChild left, LightTreeChild right, float fallback);
+}
+// The same walk over pair records, which follow the tree's 2n-1 nodes.
+public LightTreePick light_tree_pair_pick<I:ILightTreePairImportance>(StructuredBuffer<LightTreeNode> nodes, I importance, float2 u, float uniform_mix) {
+    LightTreePick result = {}; result.leaf = 0xffffffffu;
+    let total = nodes[0].links.w;
+    if(total==0u) return result;
+    if(total==1u) { result.identity = nodes[0].source.y; result.leaf = 0u; result.probability = 1.; return result; }
+    let pairs = 2u*total-1u;
+    uint node = 0u, members = total;
+    let largest = 1. - REG_FP32_EPSILON * .5;
+    float choice = clamp(u.x,0.,largest);
+    let uniform = u.y < uniform_mix;
+    uint rank = min(uint(choice * float(total)), total-1u);
+    float probability = 1.;
+    for(uint depth=0u;;depth++) {
+        if(loop_exhausted(depth,REG_LIGHT_TREE_MAX_DEPTH,REG_LOOP_SITE_LIGHT_CHILDREN)) return result;
+        if(loop_invalid_index(node,pairs,REG_LOOP_SITE_LIGHT_CHILDREN)) return result;
+        let pair = nodes[pairs+node];
+        let a = LightTreeChild(pair.lower_power,pair.links);
+        let b = LightTreeChild(pair.upper_infinite,pair.source);
+        // Preorder: a left subtree of n lamps fills the 2n-1 records before b.
+        let count = (b.index-node)/2u;
+        let p = importance.branch(a,b,float(count)/float(members));
+        bool left;
+        if(uniform) {
+            left = rank < count;
+            if(!left) rank -= count;
+        } else {
+            left = choice < p;
+            choice = min(left ? choice/p : (choice-p)/(1.-p),largest);
+        }
+        probability *= left ? p : 1.-p;
+        members = left ? count : members-count;
+        let packed = left ? a.packed : b.packed;
+        node = packed.w&0x3fffffffu;
+        if((packed.w>>31u)!=0u) { result.identity = packed.x; break; }
+    }
+    result.leaf = node;
+    result.probability = uniform_mix/float(total)+(1.-uniform_mix)*probability;
+    return result;
+}
+public float light_tree_pair_probability<I:ILightTreePairImportance>(StructuredBuffer<LightTreeNode> nodes, uint leaf, I importance, float uniform_mix) {
+    let total = nodes[0].links.w;
+    let pairs = 2u*total-1u;
+    if(loop_invalid_index(leaf,pairs,REG_LOOP_SITE_LIGHT_PARENTS)) return 0.;
+    float probability = 1.;
+    uint child = leaf, parent = nodes[leaf].links.z;
+    for(uint depth=0u;parent!=0xffffffffu;depth++) {
+        if(loop_exhausted(depth,REG_LIGHT_TREE_MAX_DEPTH,REG_LOOP_SITE_LIGHT_PARENTS)) return 0.;
+        if(loop_invalid_index(parent,pairs,REG_LOOP_SITE_LIGHT_PARENTS)) return 0.;
+        let links = nodes[parent].links;
+        let pair = nodes[pairs+parent];
+        let b = LightTreeChild(pair.upper_infinite,pair.source);
+        let count = (b.index-parent)/2u;
+        let p = importance.branch(LightTreeChild(pair.lower_power,pair.links),b,float(count)/float(links.w));
+        probability *= child == b.index ? 1.-p : p;
+        child = parent; parent = links.z;
+    }
+    return uniform_mix/float(total)+(1.-uniform_mix)*probability;
+}

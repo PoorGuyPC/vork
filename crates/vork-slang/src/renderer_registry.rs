@@ -181,6 +181,7 @@ constants! {
     REG_LIGHT_TREE_UNIFORM_MIX: f32 = 0.25 => "f32";
     // Quantization steps of each angle of a light-tree leaf's emission-cone axis (16 bits).
     REG_LIGHT_TREE_AXIS_STEPS: u32 = 65535u32 => "u32";
+    REG_LIGHT_TREE_FACING_STEPS: u32 = 511u32 => "u32";
     // Squared-distance guide regularization inside a punctual source.
     REG_LIGHT_TREE_MIN_DISTANCE_SQUARED: f32 = 1e-12 => "f32";
     // IEEE-754 binary32 spacing at one.

@@ -190,7 +190,7 @@ fn distribution_ffmpeg_movie_clocks_are_exact() {
 
 #[test]
 fn clock_preflight_checks_every_packet_timestamp() {
-    let clock = Clock { packet_clock: true, movie_timescale: true, fps_mode: true };
+    let clock = Clock { packet_clock: true, prescale: true, movie_timescale: true, fps_mode: true };
     let path = Path::new("clip.mp4");
     let frame = 8_388_609u64;
     let fps: Time = "1073741824/1073741823".parse().unwrap();
@@ -377,6 +377,12 @@ fn clock_preflight_selects_fps_mode_on_ffmpeg_without_vsync() {
     assert!(!old.fps_mode);
     let error = Clock::from_help(&ffmpeg9.replace("-fps_mode", "-absent")).err().unwrap().to_string();
     assert!(error.contains("-fps_mode or -vsync"), "{error}");
+}
+
+#[test]
+fn rational_mov_uses_track_ticks_without_an_h264_encoder() {
+    let root = tempfile::tempdir().unwrap();
+    encode(&root.path().join("clip.mov"), "60000/1001".parse().unwrap(), 48);
 }
 
 #[test]

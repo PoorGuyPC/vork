@@ -1355,11 +1355,13 @@ impl From<wgpu::TextureView> for TextureSlot {
     }
 }
 
-/// What a texture's alpha channel means to the inputs that read it.
+/// How the inputs use the texture, including alpha and compression policy.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum ImageAlpha {
     /// No input samples it, so block compression may drop it.
     Unused,
+    /// Preserve all components. Small errors rotate reflected rays.
+    Normal,
     /// A channel like the others.
     Data,
     /// The opacity of the colour beside it: mips weigh colour by it (opacity_mips.rs).
@@ -1833,7 +1835,7 @@ impl<'a> TextureInstaller<'a> {
         // Read-ahead knows the file before program analysis tells us how it uses alpha.
         // The decoded pixels are shared, but coverage needs its own compressed levels.
         if let Some(block) = &mut file.block {
-            if !block.has_alpha {
+            if !block.has_alpha && alpha != ImageAlpha::Normal {
                 alpha = ImageAlpha::Data;
             } else if alpha != ImageAlpha::Data {
                 block.plan = reader.codec.plan(file.key, srgb, alpha, block.width, block.height);
@@ -2039,7 +2041,7 @@ impl<'a> TextureInstaller<'a> {
         // Only block compression drops unsampled alpha; half-float uploads keep
         // every channel, so either request shares one resident texture.
         let alpha = match (alpha, image) {
-            (ImageAlpha::Unused, Some((im, _))) if !eight_bit(im.format) => ImageAlpha::Data,
+            (ImageAlpha::Unused | ImageAlpha::Normal, Some((im, _))) if !eight_bit(im.format) => ImageAlpha::Data,
             (alpha, Some((im, _))) if alpha.covers() && !im.prepared_half && !has_alpha(im.format) => ImageAlpha::Data,
             _ => alpha,
         };
@@ -2761,7 +2763,7 @@ pub(crate) fn install_gltf_surface(
                 normal.tex_coord(),
                 normal.extension_value("KHR_texture_transform"),
                 Transfer::Linear,
-                ImageAlpha::Unused,
+                ImageAlpha::Normal,
             )?;
             b.bind("geometry_normal", normal_tap, CHANNEL_RGB)?;
             b.set("geometry_normal", &[normal.scale()]);
@@ -2923,7 +2925,7 @@ pub(crate) fn install_gltf_surface(
     {
         let texture = normal.texture();
         let (image, key) = images.get(texture.source().index())?;
-        let view = t.upload(Some((image, key)), false, ImageAlpha::Unused)?;
+        let view = t.upload(Some((image, key)), false, ImageAlpha::Normal)?;
         let sampler = t.material_sampler(Some(texture));
         let sample = Tap::plain(t.slot(view, sampler)).usd_coordinates(coordinates);
         b.bind("geometry_normal", sample, CHANNEL_RGB)?;
@@ -4143,9 +4145,9 @@ pub(crate) fn openpbr_values(
     scene: &vork_scene::v2::Scene,
     name: Option<&str>,
     animated: &std::collections::BTreeSet<String>,
-    word: impl FnMut(&str) -> Result<u64>,
+    mut word: impl FnMut(&str) -> Result<u64>,
 ) -> Result<OpenPbrRecord> {
-    pack_openpbr_values(scene, name, animated, None, word)
+    pack_openpbr_values(scene, name, animated, None, |_, image| word(image))
 }
 
 fn pack_openpbr_values(
@@ -4153,7 +4155,7 @@ fn pack_openpbr_values(
     name: Option<&str>,
     animated: &std::collections::BTreeSet<String>,
     attribute_names: Option<&[String]>,
-    mut word: impl FnMut(&str) -> Result<u64>,
+    mut word: impl FnMut(&str, &str) -> Result<u64>,
 ) -> Result<OpenPbrRecord> {
     use ::vork_scene::v2::{Channel, Factor, Input};
     let mut b = RecordBuilder::openpbr();
@@ -4263,7 +4265,7 @@ fn pack_openpbr_values(
         );
         let width = value_width(p.kind);
         let default_channel = if width == 1 { 0 } else { CHANNEL_RGB };
-        let mut tap = Tap::plain(word(image)?).clamped(image_def.sampler().clamped());
+        let mut tap = Tap::plain(word(input, image)?).clamped(image_def.sampler().clamped());
         let image_channel = match openpbr_texture_channel(p.kind, binding) {
             Channel::R => 0, Channel::G => 1, Channel::B => 2,
             Channel::A => 3, Channel::Rgb => CHANNEL_RGB,
@@ -4408,7 +4410,7 @@ fn static_openpbr(scene: &vork_scene::v2::Scene, name: &str) -> Result<(OpenPbrF
     // The caller has compared the resource bindings. No image decoding or
     // descriptor lookup is needed to evaluate constant input words.
     let attribute_names = crate::attributes::names(scene)?;
-    let values = pack_openpbr_values(scene, Some(name), &tracks, Some(&attribute_names), |_| Ok(0))?;
+    let values = pack_openpbr_values(scene, Some(name), &tracks, Some(&attribute_names), |_, _| Ok(0))?;
     let spatial_subsurface = values.spatial_subsurface();
     let pending = openpbr_pending_unreported(scene, Some(name), &tracks, values);
     let record = pending.record;
@@ -4485,9 +4487,12 @@ pub(crate) fn install_openpbr(
         Some(::vork_scene::v2::Input::Texture(binding)) => Some(&scene.images[&binding.image]),
         _ => None,
     }));
-    let values = pack_openpbr_values(scene, name, animated, Some(attribute_names), |image| {
+    let values = pack_openpbr_values(scene, name, animated, Some(attribute_names), |input, image| {
         let image_def = &scene.images[image];
-        let alpha = covering.filter(|(_, picture)| image_def.file == picture.file && image_def.sampler() == picture.sampler()).map_or(ImageAlpha::Data, |(alpha, _)| alpha);
+        let alpha = if matches!(input, "geometry_normal" | "geometry_coat_normal") { ImageAlpha::Normal } else {
+            covering.filter(|(_, picture)| image_def.file == picture.file && image_def.sampler() == picture.sampler())
+                .map_or(ImageAlpha::Data, |(alpha, _)| alpha)
+        };
         let (view, sampler) = t.scene_image(image, image_def, base, alpha)?;
         Ok(t.slot(view, sampler))
     })?;

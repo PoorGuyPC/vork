@@ -755,6 +755,7 @@ pub(crate) fn deformation(
     joint_count: usize,
     sets: usize,
     targets: usize,
+    generated_normals: Option<(&[u32], Vec<bool>)>,
 ) -> Result<Deform> {
     if let Some(vertex) = crate::deformation::normalize(&mut influences, source.len(), sets, joint_count)?
         // Imported skins already reported the source vertex before flat shading expanded the corners.
@@ -766,6 +767,33 @@ pub(crate) fn deformation(
         targets == 0 || morphs.len() == targets * source.len() * constants::MORPH_FLOATS,
         "morph delta count differs from geometry"
     );
+    // Native position-only targets need the incident triangles at each smooth vertex.
+    // Append target flags, then CSR offsets and oriented pairs of opposite vertices.
+    // glTF explicitly leaves supplied base normals intact for an absent delta.
+    let normal_adjacency = generated_normals.is_some();
+    if let Some((indices, missing)) = generated_normals {
+        let count = source.len();
+        let words = morphs.len() + targets + count + 1 + 2 * indices.len();
+        ensure!(words <= r.device.limits().max_storage_buffer_binding_size as usize / 4,
+            "Morph normals exceed GPU buffer capacity. Split the mesh or supply NORMAL deltas.");
+        morphs.reserve(words - morphs.len());
+        morphs.extend(missing.into_iter().map(|v| if v { 1. } else { 0. }));
+        let mut offsets = vec![0u32; count + 1];
+        for &id in indices { offsets[id as usize + 1] += 2; }
+        for i in 0..count { offsets[i+1] += offsets[i]; }
+        morphs.extend(offsets.iter().copied().map(f32::from_bits));
+        let start = morphs.len();
+        morphs.resize(words, 0.);
+        for face in indices.chunks_exact(3) {
+            for i in 0..3 {
+                let cursor = &mut offsets[face[i] as usize];
+                let at = start + *cursor as usize;
+                morphs[at] = f32::from_bits(face[(i+1)%3]);
+                morphs[at+1] = f32::from_bits(face[(i+2)%3]);
+                *cursor += 2;
+            }
+        }
+    }
     if morphs.is_empty() {
         morphs.push(0.);
     }
@@ -827,6 +855,7 @@ pub(crate) fn deformation(
         ),
         count: u32::try_from(source.len())?,
         targets,
+        normal_adjacency,
         joints: joint_count,
     })
 }

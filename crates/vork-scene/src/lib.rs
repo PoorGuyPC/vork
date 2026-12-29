@@ -14,7 +14,7 @@ pub const STARTER_SCENE: &str = include_str!(concat!(env!("OUT_DIR"), "/starter.
 pub mod libraries;
 pub mod migration;
 mod resource_slots;
-pub use resource_slots::map_authored_resource_paths;
+pub use resource_slots::{authored_buffer_paths, map_authored_resource_paths};
 pub mod v2;
 pub use v2::*;
 

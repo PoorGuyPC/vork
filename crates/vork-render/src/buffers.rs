@@ -1345,7 +1345,7 @@ pub(crate) fn deformation(
         cpu.base = geometry.vertices.clone();
         let mut deform = crate::geometry::deformation(r, None, 0, None, &geometry.vertices,
             vec![Influence {JOINTS_0:[0;4],WEIGHTS_0:[1.,0.,0.,0.]}; geometry.vertices.len()],
-            vec![0.; 3*geometry.vertices.len()*constants::MORPH_FLOATS], 1, 1, 3)?;
+            vec![0.; 3*geometry.vertices.len()*constants::MORPH_FLOATS], 1, 1, 3, None)?;
         deform.cpu = Some(std::sync::Arc::new(cpu));
         deform.native = Some(binding);
         return Ok(Some(deform));
@@ -1372,6 +1372,9 @@ pub(crate) fn deformation(
         joint_count,
         1,
         source.morphs.len(),
+        (geometry.vertex_ids.is_empty() && source.attributes.contains_key("NORMAL")
+            && source.morphs.values().any(|m| m.NORMAL.is_none()))
+            .then(|| (geometry.indices.as_slice(), source.morphs.values().map(|m| m.NORMAL.is_none()).collect())),
     )?;
     deform.native = Some(binding);
     Ok(Some(deform))

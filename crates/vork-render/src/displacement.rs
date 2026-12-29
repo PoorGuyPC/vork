@@ -426,7 +426,7 @@ pub(crate) fn resources(
                 // Path traversal uses the displaced vertices directly. Publish their
                 // reduced bounds to shading without fencing each shutter sample on the host.
                 let gpu_bounds=(mesh.point_vertices!=0 || s.render.settings.integrator.is_path()).then(||gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {
-                    label:Some("displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
+                    label:Some("displacement bounds"),size:32,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
                 frames[i] = Some(Frame {
                     geometry: EvaluatedGeometry {
                         curves:None,
@@ -734,6 +734,7 @@ pub(crate) fn evaluate(
         if frames[batch.jobs[0]].as_ref().unwrap().geometry.gpu_bounds.is_none() {encoder.copy_buffer_to_buffer(&batch.scratch, batch.bounds_offset, &batch.readback, 0, batch.jobs.len() as u64 * 32);}
         else {for (slot,&i) in batch.jobs.iter().enumerate().filter(|(_,i)|active[**i]) {
             let frame=frames[i].as_ref().unwrap();
+            changes.publish(values::ChangeKey::Buffer(frame.geometry.gpu_bounds.as_ref().unwrap().clone()));
             encoder.copy_buffer_to_buffer(&batch.scratch,batch.bounds_offset+slot as u64*32,frame.geometry.gpu_bounds.as_ref().unwrap(),0,32);
             let receipt=gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("displacement validation"),size:4,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
             encoder.copy_buffer_to_buffer(&batch.scratch,batch.bounds_offset+slot as u64*32+24,&receipt,0,4);

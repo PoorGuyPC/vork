@@ -707,6 +707,11 @@ impl SlangScene {
         if !compose {
             kernel_defines.push(format!("-DVORK_SHADOW_CAPACITY={}", self.shadow_capacity));
         }
+        // Callable Slang units are compiled independently of the queued stage.
+        // Their texture scales come exclusively from ray hits.
+        if material_callable {
+            kernel_defines.push("-DVORK_PATH_MATERIAL_CALLABLE".into());
+        }
         if !metal && main == "path_material" {
             kernel_defines.push("-DVORK_PATH_MATERIAL_COLORS".into());
         }

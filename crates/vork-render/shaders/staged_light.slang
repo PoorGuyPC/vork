@@ -3,8 +3,7 @@ import loop_bound;
 // Position-dependent analytic source proposal; both direct strategies divide
 // by this same complete mixture mass at the scattering vertex.
 uint pick_light(float2 u, float3 world, out float probability) {
-    let count=path_light_nodes[0].links.w;
-    let pick=light_tree_pick(path_light_nodes,count==0u ? 0u : 2u*count-1u,world,u);
+    let pick=lamp_pick(path_light_nodes,world,float4(0.),(FamilyLobes)0,u);
     probability=pick.probability;
     return pick.identity;
 }

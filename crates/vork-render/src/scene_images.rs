@@ -203,6 +203,9 @@ enum Slot {
 struct State {
     queue: std::collections::VecDeque<Request>,
     slots: std::collections::HashMap<Request, Slot>,
+    // Reserve in request order. A large image can otherwise wait indefinitely
+    // while smaller images behind it consume each newly freed slice of memory.
+    opening: std::collections::VecDeque<Request>,
     held: usize,
     /// What the installer waits for. It passes the memory bound, or the images
     /// that fill it, asked for later, would block both sides for good.
@@ -241,6 +244,8 @@ impl Shared {
                 Ok(Some(file))
             });
             let mut state = self.state.lock().unwrap();
+            // A missing or failed file never reached reserve.
+            state.opening.retain(|pending| pending != &request);
             state.slots.insert(request, Slot::Done(file, held));
             self.changed.notify_all();
         }
@@ -254,6 +259,7 @@ impl Shared {
             // The installer takes a request that no thread has begun yet.
             if let Some(slot @ Slot::Queued) = state.slots.get_mut(&request) {
                 *slot = Slot::Running;
+                state.opening.push_back(request.clone());
                 return Some(request);
             }
         }
@@ -265,15 +271,17 @@ impl Shared {
             .changed
             .wait_while(self.state.lock().unwrap(), |state| {
                 !state.stopped
-                    && state.held != 0
-                    && state.held + bytes > self.bound
                     && state.wanted.as_ref() != Some(request)
+                    && (state.opening.front() != Some(request)
+                        || (state.held != 0 && state.held + bytes > self.bound))
             })
             .unwrap();
         if state.stopped {
             return false;
         }
+        state.opening.retain(|pending| pending != request);
         state.held += bytes;
+        self.changed.notify_all();
         true
     }
 }
