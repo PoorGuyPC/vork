@@ -176,6 +176,7 @@ mod raster_budget;
 mod rt;
 mod gpu_tlas;
 mod instance_poses;
+mod triangle_range;
 mod sampling;
 mod shutter_warning;
 mod shadow_envelope;

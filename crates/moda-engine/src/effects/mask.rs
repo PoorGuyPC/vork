@@ -2550,6 +2550,16 @@ fn full_rect_masks(masks: &[MaskPlan], projection: [f64; 4]) -> Vec<bool> {
     full
 }
 
+// Already rasterized sources use their picture grid. Recovering that scale
+// from clip space can push a unit projection above one and filter edges twice.
+fn mask_scale(mask: &MaskPlan, pixel_scale: f64, projection: [f32; 4]) -> f64 {
+    if mask.reads_group_publication() {
+        coverage_scale(f64::from(projection[0].abs().max(projection[1].abs())))
+    } else {
+        coverage_scale(pixel_scale)
+    }
+}
+
 /// Shared geometry for coverage allocation and pixel rendering. Ancestors precede their children.
 pub(crate) fn coverage_layout(
     masks: &[MaskPlan],
@@ -2558,7 +2568,6 @@ pub(crate) fn coverage_layout(
     coverage_projection: [f64; 4],
     max_dim: u32,
 ) -> Result<(Vec<bool>, Vec<CoveragePlacement>)> {
-    let scale = coverage_scale(px_scale);
     let full_rect = full_rect_masks(masks, coverage_projection);
     let mut placements = Vec::with_capacity(masks.len());
     for (i, m) in masks.iter().enumerate() {
@@ -2571,16 +2580,7 @@ pub(crate) fn coverage_layout(
                 scale: 1.0,
             }
         } else {
-            // The source is already rasterized. Its coverage must use the same
-            // canvas-to-pixel grid. Recovering scale from the f32 clip-space
-            // projection can promote e.g. 48/48 just above one, which rebuilds
-            // a 2x mask and filters its edge again on the way back.
-            let scale = if m.reads_group_publication() {
-                let [sx, sy, ..] = projection;
-                coverage_scale(f64::from(sx.abs().max(sy.abs())))
-            } else {
-                scale
-            };
+            let scale = mask_scale(m, px_scale, projection);
             match m.visible_grid {
                 Some(grid) => grid,
                 None => coverage_placement(m.origin, m.size, scale, max_dim)
@@ -2657,10 +2657,11 @@ pub(crate) fn visible_masks(
     coverage_projection: [f64; 4],
     device_side: u32,
 ) -> Result<Option<Vec<MaskPlan>>> {
-    let scale = coverage_scale(pixel_scale);
+    let projection = coverage_projection.map(|v| v as f32);
     let mut cropped: Option<Vec<MaskPlan>> = None;
     let full = full_rect_masks(masks, coverage_projection);
     for (i, m) in masks.iter().enumerate() {
+        let scale = mask_scale(m, pixel_scale, projection);
         if full[i] || m.visible_grid.is_some()
             || coverage_placement(m.origin, m.size, scale, device_side).is_ok()
         {
@@ -4955,6 +4956,26 @@ mod tests {
         masks[0].invert = true;
         assert_eq!(full_rect_masks(&masks, [1., 1., 0., 0.]), [false, false]);
         assert!(visible_masks(&masks, view, 1., [1., 1., 0., 0.], 8192).is_err());
+    }
+
+    #[test]
+    fn oversize_mask_crops_at_the_density_used_for_drawing() {
+        let scene = scene(moda_scene::value::json!({
+            "nodes":[{"id":"g","type":"group","children":["m","c"],"clipMaskNodeId":"m"},
+                {"id":"m","type":"ellipse","width":9200,"height":64,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#fff"}}]},
+                {"id":"c","type":"ellipse","width":1920,"height":64}],
+            "pages":[{"id":"p","width":1920,"height":1080,"nodeIds":["g"]}]
+        }));
+        let mut plan = PlanMasks::default();
+        plan.mask_ref_for_node(&scene, "c").unwrap();
+        let projection = [1., 1., 0., 0.];
+        let scale = f64::from(2.0_f32 / 1920.) * 960.;
+        let masks = visible_masks(&plan.masks, [0., 0., 1920., 1080.], scale, projection, 16384)
+            .unwrap().unwrap();
+        let (_, placements) = coverage_layout(&masks, scale, [1., 1., 0., 0.], projection, 16384).unwrap();
+        assert_eq!(placements[0].scale, 2.);
+        assert!((3840..=3846).contains(&placements[0].tex[0]));
     }
 
     #[test]

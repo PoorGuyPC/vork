@@ -247,6 +247,22 @@ pub fn expand_geometry_with(document: &mut Value, base: &Path, mode: Expansion<'
         if let Some(kind) = io { return Err(std::io::Error::new(kind, messages).into()); }
         anyhow::bail!("{messages}");
     }
+    // Preserve independent geometry slots for edits and diagnostics. Only the
+    // generated buffer payloads need to be shared across repeated loads.
+    if let Some(load) = &mut terrain {
+        for (key, (geometry, uses)) in &mut built {
+            if *uses < 2 { continue; }
+            let id = blake3::hash(key);
+            let attributes = geometry.get_mut("attributes").and_then(Value::as_object_mut)
+                .context("std geometry attributes")?;
+            for (semantic, buffer) in attributes {
+                load.share_buffer(&id, semantic, buffer);
+            }
+            if let Some(indices) = geometry.get_mut("indices") {
+                load.share_buffer(&id, "indices", indices);
+            }
+        }
+    }
     // Publish only after every builder succeeds. The existing deduplication map
     // owns the prepared geometry, so this walk does not evaluate builders again.
     if let Some(table) = document.get_mut("geometry").and_then(Value::as_object_mut) {
@@ -314,6 +330,14 @@ impl<'a> PackedTerrain<'a> {
         self.built.insert(key, packed.geometry.clone());
         *value = packed.geometry;
         Ok(())
+    }
+
+    fn share_buffer(&mut self, id: &blake3::Hash, semantic: &str, buffer: &mut Value) {
+        if !buffer.is_object() { return; }
+        let mut name = format!("~std-{id}-{semantic}");
+        while !self.reserved.insert(name.clone()) { name.push('_'); }
+        self.descriptors.insert(name.clone(), buffer.take());
+        *buffer = name.into();
     }
 
     fn publish(self, document: &mut Value) -> Result<PackedColumns> {
@@ -397,6 +421,23 @@ mod tests {
         assert_eq!(geometry["attributes"]["NORMAL"], payload);
         assert_eq!(geometry["indices"], payload);
         assert!(geometry["attributes"]["ABSENT"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_load_shares_columns_across_independent_geometry_slots() -> Result<()> {
+        let shape = json!({"std":"box"});
+        let mut scene = json!({"geometry":{"a":shape,"b":shape},
+            "nodes":[{"geometry":shape,"children":[{"geometry":shape}]}]});
+        expand_geometry_with(&mut scene, Path::new("."), Expansion::Load {
+            operands: &Default::default(), erosion: &crate::terrain::erode_on_cpu,
+        }, &|_, _, name, args| crate::evaluate(name, args))?;
+        let position = scene["geometry"]["a"]["attributes"]["POSITION"].as_str().unwrap().to_owned();
+        assert!(scene["buffers"][&position]["data"].is_array());
+        scene["geometry"]["a"]["attributes"]["POSITION"] = Value::Null;
+        for pointer in ["/geometry/b", "/nodes/0/geometry", "/nodes/0/children/0/geometry"] {
+            assert_eq!(scene.pointer(pointer).unwrap()["attributes"]["POSITION"], position);
+        }
         Ok(())
     }
 

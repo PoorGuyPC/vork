@@ -131,6 +131,20 @@ pub(crate) struct OutputPlaneLayout {
     pub display_base: Option<u32>,
 }
 impl Entry {
+    /// Output planes retained alongside the sequence's shared geometry.
+    pub(crate) fn sequence_pass_bytes(&self, outputs: crate::ReadbackOutputs) -> u64 {
+        self.copies.iter().filter(|copy| copy.sink.enabled(outputs)).map(|copy| {
+            match copy.sink {
+                // Float geometry and IDs already belong to the live window.
+                // Delivery replaces beauty after accumulation.
+                Sink::FloatDepth | Sink::FloatMotion | Sink::Color | Sink::Color16 | Sink::FloatColor => 0,
+                Sink::DepthIds => copy.size / 2, // only the u16 depth remains
+                Sink::Normal => copy.size / 4 * 3, // unpack strips the padding byte
+                _ => copy.size,
+            }
+        }).sum()
+    }
+
     /// Staging covers the planes up to the highest one the install reads back.
     pub(crate) fn new(
         device: &wgpu::Device,

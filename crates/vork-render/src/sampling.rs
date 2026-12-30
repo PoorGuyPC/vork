@@ -204,7 +204,7 @@ pub(crate) fn path_filter_table(radius: f32) -> PathFilterTable {
 // lattice remapping can leave pixel, shutter and aperture on a lower-dimensional
 // lattice. Cycle walking a keyed bijection preserves one visit per stratum for
 // arbitrary budgets without tying their ordering to the reconstruction jitter.
-fn camera_permutation(index: usize, count: usize, stream: u32) -> usize {
+pub(crate) fn camera_permutation(index: usize, count: usize, stream: u32) -> usize {
     let count = count.max(1);
     let mask = count.next_power_of_two() - 1;
     let shift = ((count.next_power_of_two().trailing_zeros() / 2) as usize).max(1);

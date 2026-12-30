@@ -891,6 +891,7 @@ impl Stage {
         input_scale: f32,
         timing: &mut Timing,
         segments: &mut crate::command_finish::Segments,
+        tiles: Option<&crate::secondary_tiles::SecondaryTiles>,
     ) -> Result<()> {
         // The pack and unpack pipelines are created by Stage::new. OIDN itself
         // consumes frame pixels and has no vork pipeline to record.
@@ -910,7 +911,7 @@ impl Stage {
                 timing.wait_ms += start.elapsed().as_secs_f64()*1000.;
                 if feedback.rejected() { return Ok(()); }
             }
-            let result = gpu.run(self, r, encoder, samples, input_scale, timing, segments);
+            let result = gpu.run(self, r, encoder, samples, input_scale, timing, segments, tiles);
             if let Err(error) = &result {
                 let rejected = matches!(error.downcast_ref::<vork_encode::gpu_memory::NativeStatus>(),
                     Some(vork_encode::gpu_memory::NativeStatus::Oidn(1 | 2 | 3 | 5 | 6)));

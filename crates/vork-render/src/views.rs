@@ -38,13 +38,14 @@ pub(crate) struct ViewTable {
     pub entries: Vec<ViewDesc>,
     pub images: Range<usize>,
     pub camera: usize,
+    pub(crate) invariant_captures: bool,
 }
 
 impl ViewTable {
     pub fn new(s: &InstalledScene, r: &Renderer) -> Result<Self> {
         let order = s.image_order.clone();
         let image_renders = crate::render_images::plan(&s.scene, s, r, &order)?;
-        let mut entries = Vec::new();
+        let mut entries: Vec<ViewDesc> = Vec::new();
         // Scene validation owns cycle detection and the stable topological order.
         // Resolve names once; replay uses table indices only.
         let mut producers = std::collections::HashMap::new();
@@ -80,7 +81,7 @@ impl ViewTable {
             (outputs.beauty && settings.studio_contact_enabled())
                 .then(|| crate::passes::resolve::studio_workspace(&r.device.limits(), extent, s.pipelines.raster_samples)).transpose()
         };
-        for (index, (name, render)) in order.iter().zip(image_renders).enumerate() {
+        for (index, (name, mut render)) in order.iter().zip(image_renders).enumerate() {
             let settings = s.scene.images[name]
                 .render
                 .as_ref()
@@ -90,6 +91,11 @@ impl ViewTable {
             let light_groups = s.image_light_groups[index].clone();
             debug_assert_eq!(outputs.light_groups, !light_groups.names.is_empty());
             let reads = dependencies(settings.root.as_deref(), graph, outputs, &producers)?;
+            render.varying |= reads.iter().any(|read| matches!(&entries[read.0].kind,
+                ViewKind::Image { render, .. } if render.varying));
+            if render.varying && !s.plan.effects.path {
+                render.shutter_stream = Some(crate::sampling::sample_hash(index as u32));
+            }
             let id = ViewId(entries.len());
             entries.push(ViewDesc {
                 path_probe: Default::default(),
@@ -122,7 +128,50 @@ impl ViewTable {
             output_resolve: install_resolve(s.main_outputs)?,
             reads: dependencies(s.render.root.as_deref(), &s.render.compositor, s.main_outputs, &producers)?,
         });
+        // Resolve consumer constraints once in reverse dependency order.
+        // A nonlinear consumer needs the conditional mean at its instant:
+        // E[f(X)] need not equal f(E[X]). This also applies transitively.
+        let mut resolved = std::collections::BTreeSet::new();
+        if !images.is_empty() {
+            resolved.extend(crate::compositor::image_reads(&s.compositor, &s.render.compositor));
+            for name in &order {
+                resolved.extend(crate::compositor::image_reads(&s.compositor, s.scene.images[name].compositor()));
+            }
+            for material in s.scene.materials.values() {
+                if material.implementation() != vork_scene::v2::MaterialImplementation::OpenPbr
+                    || material.graph.is_some()
+                {
+                    resolved.extend(material.image_names().cloned());
+                } else {
+                    for (field, input) in &material.inputs {
+                        if field != "emission_color" && let vork_scene::v2::Input::Texture(binding) = input {
+                            resolved.insert(binding.image.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for i in images.clone().rev() {
+            let view = &mut entries[i];
+            let ViewKind::Image { name, render } = &mut view.kind else { unreachable!() };
+            if resolved.contains(name.as_str()) || !render.settings.compositor.is_empty()
+                || view.outputs.coverage || view.outputs.controls()
+            {
+                render.shutter_stream = None;
+            }
+            if render.shutter_stream.is_none() {
+                resolved.extend(view.reads.iter().map(|read| order[read.0].clone()));
+            }
+        }
+        // Ray feedback seeds all captures together. Omit that whole pass
+        // after the first publication only if every possible input is fixed.
+        let invariant_captures = !images.is_empty() && !s.plan.effects.path
+            && s.probes.is_none() && s.fibre.is_none() && !s.environment.animated()
+            && s.animation.targets().next().is_none() && !s.animation.has_clocks()
+            && s.dynamic_objects.is_empty() && entries[images.clone()].iter().all(|view|
+                matches!(&view.kind, ViewKind::Image { render, .. } if !render.varying));
         let table = Self {
+            invariant_captures,
             entries,
             images,
             camera,

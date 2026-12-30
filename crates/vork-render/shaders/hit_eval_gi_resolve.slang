@@ -29,6 +29,7 @@ struct GiQuery {
 static const uint GI_PEND_WORDS = 3u;
 static const uint GI_PEND_FLAG_LIGHT_PILOT = 2u;
 static const uint GI_PEND_FLAG_HAS_HIT = 8u;
+static const uint GI_PEND_FLAG_DEFERRED = 16u;
 
 uint hit_wf_pixel_head_at(uint local_pixel) {
     return 3u + 3u * hit_eval_config.z + hit_eval_config.y + local_pixel;
@@ -62,7 +63,7 @@ void gi_resolve(uint3 gid : SV_DispatchThreadID) {
     let end = pilot ? rays : min(begin + REG_GI_RAY_BATCH, rays);
     let full_world = prepared.geometric_active.w > 1.5;
     var incident = pilot ? float3(0.) : prepared.accumulation.xyz;
-    let hits = pilot ? 0. : prepared.accumulation.w;
+    var hits = pilot ? 0. : prepared.accumulation.w;
     var moments = pilot ? float4(0.) : prepared.moments;
     var learned = pilot ? prepared.accumulation : float4(0.);
     var budget = pilot ? prepared.moments : float4(0.);
@@ -78,18 +79,22 @@ void gi_resolve(uint3 gid : SV_DispatchThreadID) {
         var authored_rgb = p1.rgb;
         var base_delta = p2.rgb;
         var hit_w = p2.w;
+        if ((flags & GI_PEND_FLAG_DEFERRED)!=0u) hits+=hit_w;
         var covered_emission = p1.w;
         var light_pilot = (flags & GI_PEND_FLAG_LIGHT_PILOT) != 0u;
         var has_hit = (flags & GI_PEND_FLAG_HAS_HIT) != 0u;
         var hit_world = hit_eval_requests[node * 4u + 3u].xyz;
-        if (next != 0xffffffffu) {
+        // Mesh and field connections precede the continuation for the same sample.
+        for(uint extra=0u;extra<2u && next!=0xffffffffu;extra++) {
             let np0 = asuint(hit_eval_pending[next * GI_PEND_WORDS + 0u]);
-            if (np0.y == k) {
+            if (np0.y != k) break;
+            {
                 let np1 = hit_eval_pending[next * GI_PEND_WORDS + 1u];
                 let np2 = hit_eval_pending[next * GI_PEND_WORDS + 2u];
                 authored_rgb += np1.rgb;
                 base_delta = np2.rgb;
                 hit_w = np2.w;
+                if ((np0.z & GI_PEND_FLAG_DEFERRED)!=0u) hits+=hit_w;
                 covered_emission = np1.w;
                 light_pilot = (np0.z & GI_PEND_FLAG_LIGHT_PILOT) != 0u;
                 has_hit = (np0.z & GI_PEND_FLAG_HAS_HIT) != 0u;

@@ -19,11 +19,6 @@ pub(super) fn require_compatible_scene(view: Option<&View>, canvas: bool) -> Res
     Ok(())
 }
 
-/// `std/camera` inputs a retained installation can rewrite in place (the rest feed
-/// installation choices). Shared with camera edits through `open`.
-pub(crate) const IN_PLACE_OPTICS: [&str; 6] =
-    ["lens", "focus_distance", "aperture_fstop", "aperture_blades", "aperture_rotation", "aperture_ratio"];
-
 /// A camera given by a session render request: world placement (Y-up, metres,
 /// looking along local -Z) and the `std/camera` inputs of a camera node's material,
 /// with that program's names, units, validation and defaults.
@@ -158,15 +153,9 @@ impl InstalledScene {
         let same_pose = self.nodes[index].node.transform == transform;
         let same_optics = previous.inputs == view.inputs;
         if same_pose && same_optics { return Ok(true); }
-        // The session view is a synthetic static root camera that no simulation,
-        // footage, displacement, probe volume or fibre atlas references. Keep
-        // the installation in place when optics stay within IN_PLACE_OPTICS and
-        // camera_view_proofs pass below.
-        if !self.image_order.is_empty()
-            || previous.inputs.keys().chain(view.inputs.keys())
-                .any(|k| previous.inputs.get(k) != view.inputs.get(k) && !IN_PLACE_OPTICS.contains(&k.as_str())) {
-            return Ok(false);
-        }
+        // A synthetic root has no authored dependents. Pack every input
+        // through the installed program and test the resulting camera.
+        if !self.image_order.is_empty() { return Ok(false); }
         let id = self.camera_programs.iter().position(|camera| camera.node == index)
             .context("installed view camera has no program binding")?;
         let words = if same_optics { None } else {
@@ -182,16 +171,10 @@ impl InstalledScene {
         node.node.transform = transform.clone();
         node.world = transform.matrix();
         if let Some(words) = &words { state.words.clone_from(words); }
-        let calibrated = (|| -> Result<()> {
-            for &[w, h] in self.camera_views.get(Node::SESSION_VIEW_NAME).into_iter().flatten() {
-                self.nodes[index].camera.as_ref().unwrap().calibration(w as f32 / h as f32)?;
-            }
-            Ok(())
-        })();
-        let proofs = match calibrated {
-            Ok(()) => self.camera_view_proofs(&self.nodes),
-            Err(error) => Err(error.context("view").context(FailureKind::InvalidView)),
-        };
+        let proofs = self.camera_optics_fit(&self.nodes[index], id)
+            .map_err(|error| error.context("view").context(FailureKind::InvalidView))
+            .and_then(|fits| if fits { self.camera_view_proofs(&self.nodes) }
+                else { Ok(Err("camera raster aperture admission changed")) });
         let exterior = match proofs {
             Ok(Ok(exterior)) => exterior,
             refused => {

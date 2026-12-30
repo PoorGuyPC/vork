@@ -104,7 +104,9 @@ DielectricHit trace_diffuse_hit<V:IVariant,P:IProgram,G:IHitGeometry>(
 #ifdef VORK_NATIVE_CURVES
     closest=merge_curve_hits<V,P,G>(g,scene,closest,ray,triangle_mask,~0u,footprint);
 #endif
+#ifndef VORK_HIT_WAVEFRONT
     closest=merge_field_hits<P,G>(g,closest,ray_fields(words),ray.Origin,ray.Direction,ray.TMax,field_mask,~0u,field_gi_occluders);
+#endif
     return closest;
 }
 

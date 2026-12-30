@@ -95,6 +95,7 @@ fn abnormal_exit(status: ExitStatus) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Operation {
+    Check,
     Setup,
     Render,
     Session,
@@ -103,6 +104,7 @@ pub enum Operation {
 impl Operation {
     fn description(self) -> &'static str {
         match self {
+            Self::Check => "Scene check",
             Self::Setup => "Shader warmup",
             Self::Render => "Render worker",
             Self::Session => "Session worker",
@@ -164,6 +166,9 @@ pub fn check(status: ExitStatus, path: &Path, operation: Operation) -> Result<Ex
     } else {
         String::new()
     };
+    if operation == Operation::Check {
+        anyhow::bail!("Scene check stopped unexpectedly ({status}).{stage}{report} If memory was exhausted, free memory or reduce the scene size.");
+    }
     let operation = operation.description();
     let message = format!(
         "{operation} failed on {adapter} ({status}).{stage}{report} Completed cache entries are retained."
@@ -591,19 +596,19 @@ pub fn worker() -> bool {
     std::env::var_os(JOURNAL).is_some()
 }
 
-pub fn render() -> Result<()> {
+pub fn foreground(operation: Operation) -> Result<()> {
     let journal = Journal::new()?;
     let mut command = journal.command()?;
     command.args(std::env::args_os().skip(1));
     #[cfg(windows)]
     crate::interrupt::install()?;
-    let status = command.status().context("run render worker")?;
-    let status = check(status, journal.path(), Operation::Render)?;
+    let status = command.status().with_context(|| format!("start {}", operation.description()))?;
+    let status = check(status, journal.path(), operation)?;
     if !status.success() {
         drop(journal);
         std::process::exit(exit_code(status));
     }
-    if let Err(error) = crate::setup::start_catalogue(journal.path()) {
+    if operation == Operation::Render && let Err(error) = crate::setup::start_catalogue(journal.path()) {
         eprintln!("Could not start background shader setup: {error:#}");
     }
     Ok(())

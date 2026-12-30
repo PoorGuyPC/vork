@@ -344,7 +344,9 @@ pub(crate) fn secondary_wavefront_buffers(
 ) -> Result<WavefrontBuffers> {
     let max_hits = tile.hits;
     let authored_bins = u32::try_from(s.hit_eval_units.len())?;
-    let total_bins = authored_bins + 1;
+    // The final bin temporarily owns rays that overlap a field. Its
+    // indirect count is consumed before hits are sorted by material.
+    let total_bins = s.secondary_bins()?;
     let stride = d.limits().min_uniform_buffer_offset_alignment.max(16);
     let words_per_entry = (stride as usize) / 4;
     let mut config_words = vec![0u32; (authored_bins as usize + 1) * words_per_entry];
@@ -359,14 +361,14 @@ pub(crate) fn secondary_wavefront_buffers(
         bytemuck::cast_slice(&config_words),
         wgpu::BufferUsages::UNIFORM,
     );
-    let requests_bytes = u64::from(max_hits) * 4 * 16;
+    let requests_bytes = u64::from(max_hits) * tile.request_bytes;
     let bins_words = 3u64
         + 3 * u64::from(total_bins)
         + u64::from(max_hits)
         + u64::from(pixel_slots)
         + if has_continue { u64::from(max_hits) } else { 0 };
     let bins_bytes = bins_words * 4;
-    let transfer_bytes = u64::from(max_hits) * u64::from(crate::programs::hit_transfer_planes()) * 16;
+    let transfer_bytes = u64::from(max_hits) * tile.transfer_bytes;
     let pending_bytes = (u64::from(max_hits) * u64::from(pending_vec4s) + u64::from(extra_pending_vec4s)) * 16;
     let args_bytes = (8 + 4 * u64::from(total_bins)) * 4;
 
@@ -390,7 +392,8 @@ pub(crate) fn secondary_wavefront_buffers(
         d,
         "secondary hit wavefront indirect args",
         args_bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT
+            | if has_continue { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
     );
 
     let config_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {

@@ -18,6 +18,9 @@ import curve_geometry;
 import gaussian_geometry;
 #endif
 import hit_eval_wavefront;
+#ifndef VORK_NO_IMPLICIT
+import implicit_scene;
+#endif
 
 [[vk::binding(11,0)]] StructuredBuffer<uint> ray_alpha : register(t6);
 #if (defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)) || defined(VORK_PACKED_SECONDARY_HITS)
@@ -63,29 +66,38 @@ public bool hit_eval_prepare(uint3 gid, out PreparedHitEvalSite site) {
     let record_idx = material_record(object);
     let record = material_records[record_idx];
     let grad = (record.tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u;
-    HitTriangle triangle;
-#ifdef VORK_NATIVE_CURVES
-    if (bary.x == -2.) {
-        let local = mul(world_to_object, float4(hit_world, 1.));
-        float2 weights;
-        triangle = curve_surface_plane<RayGeometry>(g, instance, object, primitive, bary.y, local, direction, world_to_object, weights);
-        bary = weights;
-    } else
-#endif
-#ifndef VORK_NO_PROCEDURAL_HITS
-#ifdef VORK_HIT_ATTRIBUTE_TABLE
-    if (bary.x < 0.) {
-#else
-    if (gaussian_geometry<RayGeometry>(g, instance)) {
-#endif
-        triangle = gaussian_triangle<RayGeometry>(g, instance, primitive, object, world_to_object, hit_world);
-        bary = float2(0.);
+    HitSurface hs;
+#ifndef VORK_NO_IMPLICIT
+    let root=hit_wf_field(slot,ids.w);
+    if(root.found) {
+        hs=field_point(object,root,direction,footprint,grad);
     } else
 #endif
     {
-        triangle = hit_triangle<RayGeometry>(g, instance, primitive, object, world_to_object);
+        HitTriangle triangle;
+#ifdef VORK_NATIVE_CURVES
+        if (bary.x == -2.) {
+            let local = mul(world_to_object, float4(hit_world, 1.));
+            float2 weights;
+            triangle = curve_surface_plane<RayGeometry>(g, instance, object, primitive, bary.y, local, direction, world_to_object, weights);
+            bary = weights;
+        } else
+#endif
+#ifndef VORK_NO_PROCEDURAL_HITS
+#ifdef VORK_HIT_ATTRIBUTE_TABLE
+        if (bary.x < 0.) {
+#else
+        if (gaussian_geometry<RayGeometry>(g, instance)) {
+#endif
+            triangle = gaussian_triangle<RayGeometry>(g, instance, primitive, object, world_to_object, hit_world);
+            bary = float2(0.);
+        } else
+#endif
+        {
+            triangle = hit_triangle<RayGeometry>(g, instance, primitive, object, world_to_object);
+        }
+        hs = triangle_point(triangle, primitive, bary, direction, footprint, grad);
     }
-    var hs = triangle_point(triangle, primitive, bary, direction, footprint, grad);
     hs.k.material_filter = float3(0.);
     surface_material_context(hs.v, hs.k);
     material_texture_scale = program_texture_scale(record_idx, hs.k.opacity_use);

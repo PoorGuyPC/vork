@@ -151,6 +151,24 @@
                 path_kernel: None,
             },
         };
+        // Sequence transport moves these three planes out of the readback.
+        // Both file formats must still receive exactly the original values.
+        {
+            let mut moved = pixels.clone();
+            moved.motion_f32 = Some(vec![[2., -3.], [0., 1.]]);
+            let outputs = Outputs(vec![Output::ObjectIndex, Output::Depth, Output::Motion]);
+            let expected = encode_exr(1, 2, &moved, &outputs, Default::default())?;
+            let geometry = Geometry {
+                ids: std::mem::take(&mut moved.ids),
+                depth: moved.depth_f32.take().unwrap(),
+                motion: moved.motion_f32.take().unwrap(),
+            };
+            assert_eq!(encode_exr_clock_planes(1, 2, &moved, &outputs, Default::default(),
+                None, Default::default(), 1, &[], Some(&geometry))?, expected);
+            assert_eq!(encode_planes(1, 2, &moved, &outputs, PngDepth::Eight,
+                Default::default(), Some(&geometry))?,
+                encode(1, 2, &pixels, &outputs, PngDepth::Eight, Default::default())?);
+        }
         // Raw storage converts colour only: beauty and colour AOVs. Alpha, indices, value AOVs and the catcher
         // ratio keep their values, and the file names its primaries, white point, space and reference domain.
         // The second beauty pixel is light without coverage (a bloom halo on transparent film): it keeps its energy.

@@ -184,6 +184,9 @@ impl Drop for Preparation {
 }
 
 pub(crate) struct Plan {
+    // Retain the verified mapping with the exact plan. A different alpha
+    // policy selects a different plan and drops this mapping with the old one.
+    ahead: Option<disk_cache::MappedPayload>,
     path: std::path::PathBuf,
     w: u32,
     h: u32,
@@ -194,8 +197,16 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn is_cached(&self) -> bool {
-        self.path.is_file()
+    pub(crate) fn cached_size(&self) -> Option<usize> {
+        self.path.is_file().then_some(self.expected)
+    }
+
+    fn read(&self) -> Option<disk_cache::MappedPayload> {
+        disk_cache::read_mapped(&self.path).filter(|bytes| bytes.len() == self.expected)
+    }
+
+    pub(crate) fn read_ahead(&mut self) {
+        self.ahead = self.read();
     }
 }
 
@@ -271,6 +282,7 @@ impl Codec {
         key.update(&h.to_le_bytes());
         let path = self.cache.path("compressed-texture", 3, key.finalize());
         Some(Plan {
+            ahead: None,
             path,
             w,
             h,
@@ -283,9 +295,10 @@ impl Codec {
 }
 
 pub(crate) fn load_cached(r: &Renderer, plan: &Plan) -> Option<wgpu::TextureView> {
-    let cached =
-        disk_cache::read_mapped(&plan.path).filter(|bytes| bytes.len() == plan.expected)?;
-    Some(upload_cached(r, plan, &cached))
+    if let Some(cached) = &plan.ahead {
+        return Some(upload_cached(r, plan, cached));
+    }
+    Some(upload_cached(r, plan, &plan.read()?))
 }
 
 pub(crate) fn encode_and_store(
@@ -508,7 +521,7 @@ mod tests {
     }
 }
 
-fn upload_mips(
+pub(crate) fn upload_mips(
     uploads: &crate::upload::Uploads,
     texture: &wgpu::Texture,
     data: &[u8],

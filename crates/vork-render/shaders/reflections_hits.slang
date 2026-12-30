@@ -34,6 +34,7 @@ import surface_lighting;
 import subsurface_transport;
 #ifdef VORK_HIT_WAVEFRONT
 import hit_eval_wavefront;
+import secondary_field_wavefront;
 public static uint hit_eval_sorted_pos;
 #endif
 // rt::reflections_hits_entries: the scene globals (frame.slang) occupy bindings 0-9.
@@ -215,7 +216,9 @@ struct SurfaceHits<V:IVariant,P:IProgram,C:IProgram=P,S:IProgram=C> : IReflectio
         closest=scan_reflection_candidates<V,C>(closest,desc,RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_TRIANGLES,footprint,cell,index);
 #endif
 #endif
+#ifndef VORK_HIT_WAVEFRONT
         closest=merge_field_hits<C,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),desc.Origin,ray,desc.TMax,REG_RAY_SPECULAR);
+#endif
         return closest;
     }
     // A separate source connection competes only with emitted radiance. Reflected
@@ -287,7 +290,9 @@ struct SurfaceHits<V:IVariant,P:IProgram,C:IProgram=P,S:IProgram=C> : IReflectio
         if(selected.probability<=0.) return false;
         let inverse=(float3x4)object_normal(selected.object);
         let geometry=hit_emitter<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics);
-        axis=normalize(geometry.point-site.position);
+        let delta=geometry.point-site.position;
+        if(dot(delta,delta)==0.) return false;
+        axis=normalize(delta);
         if(dot(axis,site.geometric)<=0.) {return false;}
         let light_pdf=selected.probability*emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,selected.instance,geometry.area,site.position,geometry.point,geometry.face);
         if(light_pdf<=0.) {return false;}
@@ -444,6 +449,31 @@ float3 prepared_refl_emitted<V:IVariant>(HitSurface h, uint sorted_pos) {
     return emitter_mesh_first_lobe<V>(h);
 }
 
+public void reflections_fields<V:IVariant,C:IProgram>(uint3 gid) {
+    let slot=secondary_field_slot(gid.x);
+    if(slot==~0u) return;
+    uint original;float2 footprint;float3 direction,point;
+    let closest=secondary_field_result<C,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),
+        ray_fields(ray_alpha),slot,REG_RAY_SPECULAR,false,original,footprint,direction,point);
+    let at=original*REFL_PEND_WORDS;
+    var p0=asuint(hit_eval_pending[at]);
+    if(closest.t<0. || (!closest.field && ray_alpha[closest.instance*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA)) {
+        if(closest.t<0.) hit_eval_pending[at+1u]=float4(hit_eval_transfer[slot].xyz,hit_eval_pending[at+1u].w);
+        secondary_field_skip(slot);
+        return;
+    }
+    if(closest.field) {
+        p0.z &= ~REFL_PEND_FLAG_TARGET;
+        hit_eval_pending[at]=asfloat(p0);
+    }
+    let tag=material_records[material_record(closest.object)].tag.x;
+    let pick=tag!=0u && V.has_lobes;
+    let cell=uint2(p0.x&0xffffu,p0.x>>16u);
+    let u=pick ? reflection_lobe_sample(cell,p0.y,asuint(hit_eval_pending[at+6u].w),closest) : 0.;
+    hit_wf_store(slot,closest.instance,closest.primitive,closest.object,tag,pick,closest.barycentrics,
+        footprint,direction,u,point,original,true,closest.field_hit);
+}
+
 public void reflections_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
     let size = vork_dimensions(receivers);
     let max_chunk_pixels = hit_eval_config.w / REG_REFLECTION_CLASSES;
@@ -498,20 +528,23 @@ public void reflections_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
             desc.TMin = 0.;
             desc.TMax = REG_FP32_MAX;
             let closest = SurfaceHits<V, NoPrograms, C, NoPrograms>.nearest(desc, footprint, pixel_xy, index);
+            let queued = secondary_field_overlap(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_fields(ray_alpha),desc,closest,REG_RAY_SPECULAR,false);
+            float3 miss=float3(0.);
             if (closest.t < 0.) {
                 if (!connection) {
                     let sky = select(site.world_specular, directional_radiance(site.position, site.normal, -incident, ray, 0., true, frame, env_specular, env_sampler), float3(0.));
-                    total += sky * scale;
+                    miss=sky;
+                    if(!queued) total += sky * scale;
                 }
-                continue;
+                if(!queued) continue;
             }
-            if (ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] == REG_RAY_NO_ALPHA) { continue; }
-            let target = connection && !closest.field && closest.instance == selected.instance && closest.primitive == selected.primitive;
-            let tag = material_records[material_record(closest.object)].tag.x;
+            if (!queued && ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] == REG_RAY_NO_ALPHA) { continue; }
+            let target = connection && closest.t>=0. && closest.instance == selected.instance && closest.primitive == selected.primitive;
+            let tag = queued ? 0u : material_records[material_record(closest.object)].tag.x;
             let hit_world = desc.Origin + ray * closest.t;
             let use_pick = tag != 0u && V.has_lobes;
             let lobe_u = use_pick ? reflection_lobe_sample(pixel_xy, index, 0u, closest) : 0.;
-            let slot = hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, ray, lobe_u, hit_world, 0u, false);
+            let slot = queued ? queue_secondary_field(desc,closest,footprint,float4(miss,0.),~0u) : hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, ray, lobe_u, hit_world, 0u, false, closest.field_hit);
             if (slot != 0xffffffffu) {
                 if (list_head == 0xffffffffu) { list_head = slot; }
                 else {
@@ -555,6 +588,7 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
     let slot = hit_eval_bins[hit_wf_sorted_at(pos)];
     hit_eval_sorted_pos = pos;
     let ids = asuint(hit_eval_requests[slot * 4u + 0u]);
+    if ((ids.w & HIT_REQ_FLAG_MISS)!=0u) return;
     let bary_foot = hit_eval_requests[slot * 4u + 1u];
     let dir_lobe = hit_eval_requests[slot * 4u + 2u];
     let world_orig = hit_eval_requests[slot * 4u + 3u];
@@ -568,7 +602,7 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
     let flags = p0.z;
     let connection = (flags & REFL_PEND_FLAG_CONNECTION) != 0u;
     let target = (flags & REFL_PEND_FLAG_TARGET) != 0u;
-    let crossing = (flags >> 8u) & 0xffu;
+    let crossing = asuint(hit_eval_pending[orig_id * REFL_PEND_WORDS + 6u].w);
     var source = p1.xyz;
     let pdf = p1.w;
     var transmission = p2.xyz;
@@ -578,7 +612,9 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
     let tag = ids.w & HIT_REQ_TAG_MASK;
     let world_to_object = (float3x4)object_normal(ids.z);
     DielectricHit closest = {};
-    closest.t = 1.;
+    closest.field_hit = hit_wf_field(slot, ids.w);
+    closest.field = closest.field_hit.found;
+    closest.t = closest.field ? closest.field_hit.t : 1.;
     closest.instance = ids.x;
     closest.primitive = ids.y;
     closest.object = ids.z;
@@ -608,7 +644,7 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
     }
     if (!connection) {
         let hit = RayIntersection(closest.instance, closest.object, closest.primitive, closest.barycentrics);
-        let light_pdf = (V.has_mesh_emitters && closest.barycentrics.x >= 0. && any(emitted != float3(0.)))
+        let light_pdf = (V.has_mesh_emitters && !closest.field && closest.barycentrics.x >= 0. && any(emitted != float3(0.)))
             ? SurfaceHits<V, NoPrograms, C, S>.emitter_pdf(hit, world_to_object, position) : 0.;
         let world = SecondaryHitWorld<C>(
             sample_2d_installed(sampling, frame.sampling.x, cell, index, sampling[frame.sampling.x], REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT), footprint);
@@ -629,10 +665,8 @@ public void reflections_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:I
         return;
     }
     let next_origin = surface_ray_origin(h.v.world, surface_position_error(closest.object, h.v.world), h.face, ray);
-    let updated_flags = (flags & ~(0xffu << 8u)) | ((next_crossing & 0xffu) << 8u);
-    hit_eval_pending[orig_id * REFL_PEND_WORDS + 0u] = asfloat(uint4(p0.x, p0.y, updated_flags, p0.w));
     hit_eval_pending[orig_id * REFL_PEND_WORDS + 2u] = float4(transmission, p2.w);
-    hit_eval_pending[orig_id * REFL_PEND_WORDS + 6u] = float4(next_origin, 0.);
+    hit_eval_pending[orig_id * REFL_PEND_WORDS + 6u] = float4(next_origin, asfloat(next_crossing));
     uint c;
     InterlockedAdd(hit_eval_bins[1u], 1u, c);
     if (c < hit_eval_config.y) {
@@ -672,6 +706,7 @@ public void reflections_continue<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
     desc.TMin = 0.;
     desc.TMax = REG_FP32_MAX;
     let closest = SurfaceHits<V, NoPrograms, C, NoPrograms>.nearest(desc, footprint, cell, index);
+    let queued = secondary_field_overlap(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_fields(ray_alpha),desc,closest,REG_RAY_SPECULAR,false);
     if (closest.t < 0.) {
         if (!connection) {
             let sky = select(world_specular, directional_radiance(position, normal, -incident, ray, 0., true, frame, env_specular, env_sampler), float3(0.));
@@ -679,19 +714,25 @@ public void reflections_continue<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
         } else {
             source = float3(0.);
         }
-        hit_eval_pending[orig_id * REFL_PEND_WORDS + 1u] = float4(source, pdf);
+        if(!queued) {
+            hit_eval_pending[orig_id * REFL_PEND_WORDS + 1u] = float4(source, pdf);
+            return;
+        }
+    }
+    if (!queued && ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] == REG_RAY_NO_ALPHA) { return; }
+    let target = connection && closest.t>=0. && closest.instance == sel_instance && closest.primitive == sel_primitive;
+    let updated_flags = (flags & ~REFL_PEND_FLAG_TARGET) | (target ? REFL_PEND_FLAG_TARGET : 0u);
+    hit_eval_pending[orig_id * REFL_PEND_WORDS + 0u] = asfloat(uint4(p0.x, p0.y, updated_flags, p0.w));
+    if(queued) {
+        queue_secondary_field(desc,closest,footprint,float4(source,0.),orig_id);
         return;
     }
-    if (ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] == REG_RAY_NO_ALPHA) { return; }
-    let target = connection && !closest.field && closest.instance == sel_instance && closest.primitive == sel_primitive;
     let tag = material_records[material_record(closest.object)].tag.x;
     let hit_world = desc.Origin + ray * closest.t;
     let use_pick = tag != 0u && V.has_lobes;
-    let crossing = (flags >> 8u) & 0xffu;
+    let crossing = asuint(p6.w);
     let lobe_u = use_pick ? reflection_lobe_sample(cell, index, crossing, closest) : 0.;
-    let updated_flags = (flags & ~REFL_PEND_FLAG_TARGET) | (target ? REFL_PEND_FLAG_TARGET : 0u);
-    hit_eval_pending[orig_id * REFL_PEND_WORDS + 0u] = asfloat(uint4(p0.x, p0.y, updated_flags, p0.w));
-    hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, ray, lobe_u, hit_world, orig_id, true);
+    hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, ray, lobe_u, hit_world, orig_id, true, closest.field_hit);
 }
 #endif
 [shader("compute")]

@@ -384,20 +384,20 @@ fn program_images(
         };
         for name in names {
             if !stages[name].surface || !seen.insert(name) { continue; }
-            let mut add = |source: &crate::texture_source::TextureSource, srgb, color_space| {
+            let mut add = |source: &crate::texture_source::TextureSource, srgb, color_space, normal| {
                 if let crate::texture_source::TextureSource::File(file) = source {
-                    requests.push(materials::scene_images::Request { path: base.join(file), srgb, color_space });
+                    requests.push(materials::scene_images::Request { path: base.join(file), srgb, color_space, normal });
                 }
             };
             if let Ok(program) = programs.binary_search_by_key(&name.as_str(), |(name, _)| *name) {
-                for image in &programs[program].1.images { add(&image.source, image.srgb, image.color_space); }
+                for image in &programs[program].1.images { add(&image.source, image.srgb, image.color_space, false); }
             } else {
                 for (field, value) in &input.materials[name].inputs {
                     if let vork_scene::v2::Input::Texture(binding) = value
                         && vork_scene::v2::OpenPbrParam::find(field).is_some_and(|field| !field.approximated)
                     {
                         let image = &input.images[&binding.image];
-                        add(&crate::texture_source::TextureSource::scene(&binding.image, image), image.is_srgb(), image.color_space);
+                        add(&crate::texture_source::TextureSource::scene(&binding.image, image), image.is_srgb(), image.color_space, materials::normal_input(field));
                     }
                 }
             }
@@ -758,6 +758,7 @@ pub(crate) struct MaterialBufferCopy {
 
 
 pub(crate) struct GiWavefrontPipelines {
+    pub(crate) fields: Option<pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) trace: pipelines::Drawn<wgpu::ComputePipeline>,
     pub(crate) shade: pipelines::Drawn<wgpu::ComputePipeline>,
 }
@@ -765,6 +766,7 @@ pub(crate) struct GiWavefrontPipelines {
 pub(crate) struct ReflectionsWavefrontPipelines {
     pub(crate) trace: pipelines::Drawn<wgpu::ComputePipeline>,
     pub(crate) shade: pipelines::Drawn<wgpu::ComputePipeline>,
+    pub(crate) fields: Option<pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) continue_trace: Option<pipelines::Drawn<wgpu::ComputePipeline>>,
 }
 
@@ -843,6 +845,7 @@ pub struct InstalledScene {
     pub(crate) gi_wavefront: Option<GiWavefrontPipelines>,
     pub(crate) hit_eval_units: Vec<pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) hit_mesh_emitters: bool,
+    pub(crate) hit_field_emitters: bool,
     pub(crate) gi_budget: [crate::raster_budget::Budget; 2],
     pub(crate) reflection_budget: crate::raster_budget::Budget,
     /// The irradiance volume when the scene enables probes.
@@ -1796,7 +1799,6 @@ impl InstalledScene {
         let mut imported_camera_materials=vork_scene::v2::Table::new();
         let pipeline_start = Instant::now();
         let mut decoded = std::collections::HashMap::new();
-        let mut image_decoders = materials::ImageDecoders::default();
         // Imported glTF keeps its factors and texture taps in the shared material table.
         let image_order = planned_image_order.clone();
         let image_slots = image_order.iter().enumerate().map(|(slot,name)|(name.clone(),slot)).collect();
@@ -1834,7 +1836,7 @@ impl InstalledScene {
                 let path = base.join(file);
                 let mut selection = None;
                 let simulated_visuals = options.admitted.simulated_visuals.get(&node.node.name);
-                let (doc,buffers,images)=materials::load_cached_selected(&path,&r.disk_cache,&mut image_decoders,r.device.limits().max_texture_dimension_2d, Some(&opened.files), embedded_clips.contains(asset_key), simulated_visuals, |doc| {
+                let (doc,buffers,images)=materials::load_cached_selected(&path,&r.disk_cache,r.device.limits().max_texture_dimension_2d, Some(&opened.files), embedded_clips.contains(asset_key), simulated_visuals, |doc| {
                     if !render.settings.object_grey || crate::import::fbx::is_file(path.as_ref()) { return Ok(None); }
                     let selected = selection.insert(import::SelectedNodes::new(doc)?);
                     let mut images = std::collections::BTreeSet::new();
@@ -5991,13 +5993,12 @@ impl InstalledScene {
         let has_null_connection = records
             .iter()
             .any(|rec| (rec.tag[2] & vork_slang::registry::FLAG_NULL_CONNECTION) != 0);
+        let secondary_fields = slang.path_fields;
         let use_hit_wavefront = (plan.effects.reflections || plan.effects.ray_indirect)
-            && !field_controls
             && !plan.effects.trace
             && medium.is_none()
-            && programs.as_ref().is_some_and(|p| p.native.as_ref().is_some_and(|n| !n.camera.is_empty() && !n.capabilities.lit));
-        let hit_eval_tag_count = if use_hit_wavefront {
-            let progs = programs.as_ref().unwrap();
+            && programs.as_ref().map_or(secondary_fields, |p| p.native.as_ref().is_some_and(|n| !n.camera.is_empty() && !n.capabilities.lit));
+        let hit_eval_tag_count = if let Some(progs) = programs.as_ref().filter(|_| use_hit_wavefront) {
             let count = progs.native.as_ref().unwrap().camera.len() as u32;
             for tag in 1..=count {
                 slang.hit_eval_units.insert(tag, std::sync::Arc::new(progs.hit_eval_unit(tag)?));
@@ -6017,10 +6018,12 @@ impl InstalledScene {
         let gi_wavefront_kernels = (use_hit_wavefront && plan.effects.ray_indirect).then_some((
             pipelines::ProgramKernel::GiWavefront { stage: pipelines::GiStage::Trace, features: secondary_features, emitter_profiles: emitter_profiles_present },
             pipelines::ProgramKernel::GiWavefront { stage: pipelines::GiStage::Shade, features: secondary_features, emitter_profiles: emitter_profiles_present },
+            secondary_fields.then_some(pipelines::ProgramKernel::GiWavefront { stage: pipelines::GiStage::Fields, features: secondary_features, emitter_profiles: emitter_profiles_present }),
         ));
         let reflections_wavefront_kernels = (use_hit_wavefront && plan.effects.reflections).then_some((
             pipelines::ProgramKernel::ReflectionsWavefront { stage: pipelines::ReflectionsStage::Trace, features: secondary_features, emitter_profiles: emitter_profiles_present },
             pipelines::ProgramKernel::ReflectionsWavefront { stage: pipelines::ReflectionsStage::Shade, features: secondary_features, emitter_profiles: emitter_profiles_present },
+            secondary_fields.then_some(pipelines::ProgramKernel::ReflectionsWavefront { stage: pipelines::ReflectionsStage::Fields, features: secondary_features, emitter_profiles: emitter_profiles_present }),
             has_null_connection.then_some(pipelines::ProgramKernel::ReflectionsWavefront { stage: pipelines::ReflectionsStage::Continue, features: secondary_features, emitter_profiles: emitter_profiles_present }),
         ));
         let hit_eval_kernels: Vec<_> = (1..=hit_eval_tag_count)
@@ -6028,10 +6031,12 @@ impl InstalledScene {
             .collect();
         kernels.extend(reflections_kernel);
         kernels.extend(gi_kernel);
-        if let Some((t, s)) = gi_wavefront_kernels {
+        if let Some((t, s, fields)) = gi_wavefront_kernels {
+            kernels.extend(fields);
             kernels.extend([t, s]);
         }
-        if let Some((t, s, c)) = reflections_wavefront_kernels {
+        if let Some((t, s, fields, c)) = reflections_wavefront_kernels {
+            kernels.extend(fields);
             kernels.extend([t, s]);
             kernels.extend(c);
         }
@@ -6082,13 +6087,15 @@ impl InstalledScene {
         let gi_recipe = gi_kernel.map(|kernel| {
             pipelines::KernelRecipe::declare(r, &pipelines, kernel, &kernel_inputs, variants, "ray-traced diffuse indirect")
         });
-        let gi_wavefront_recipes = gi_wavefront_kernels.map(|(trace, shade)| (
+        let gi_wavefront_recipes = gi_wavefront_kernels.map(|(trace, shade, fields)| (
             pipelines::KernelRecipe::declare(r, &pipelines, trace, &kernel_inputs, variants, "ray-traced diffuse indirect trace"),
             pipelines::KernelRecipe::declare(r, &pipelines, shade, &kernel_inputs, variants, "ray-traced diffuse indirect shade"),
+            fields.map(|k| pipelines::KernelRecipe::declare(r, &pipelines, k, &kernel_inputs, variants, "GI field traversal")),
         ));
-        let reflections_wavefront_recipes = reflections_wavefront_kernels.map(|(trace, shade, cont)| (
+        let reflections_wavefront_recipes = reflections_wavefront_kernels.map(|(trace, shade, fields, cont)| (
             pipelines::KernelRecipe::declare(r, &pipelines, trace, &kernel_inputs, variants, "hardware reflections trace"),
             pipelines::KernelRecipe::declare(r, &pipelines, shade, &kernel_inputs, variants, "hardware reflections shade"),
+            fields.map(|k| pipelines::KernelRecipe::declare(r, &pipelines, k, &kernel_inputs, variants, "reflection field traversal")),
             cont.map(|k| pipelines::KernelRecipe::declare(r, &pipelines, k, &kernel_inputs, variants, "hardware reflections continue")),
         ));
         let hit_eval_recipes: Vec<_> = hit_eval_kernels
@@ -6124,18 +6131,20 @@ impl InstalledScene {
                 let pipelines = &pipelines;
                 scope.spawn(move || pipelines.install_hit_with(r, recipe, variants, options.provisional_shaders))
             });
-            let gi_wf = gi_wavefront_recipes.map(|(trace, shade)| {
+            let gi_wf = gi_wavefront_recipes.map(|(trace, shade, fields)| {
                 let pipelines = &pipelines;
                 let t = scope.spawn(move || pipelines.install_hit_with(r, trace, variants, options.provisional_shaders));
                 let s = scope.spawn(move || pipelines.install_hit_with(r, shade, variants, options.provisional_shaders));
-                (t, s)
+                let f = fields.map(|k| scope.spawn(move || pipelines.install_hit_with(r, k, variants, options.provisional_shaders)));
+                (t, s, f)
             });
-            let refl_wf = reflections_wavefront_recipes.map(|(trace, shade, cont)| {
+            let refl_wf = reflections_wavefront_recipes.map(|(trace, shade, fields, cont)| {
                 let pipelines = &pipelines;
                 let t = scope.spawn(move || pipelines.install_hit_with(r, trace, variants, options.provisional_shaders));
                 let s = scope.spawn(move || pipelines.install_hit_with(r, shade, variants, options.provisional_shaders));
                 let c = cont.map(|k| scope.spawn(move || pipelines.install_hit_with(r, k, variants, options.provisional_shaders)));
-                (t, s, c)
+                let f = fields.map(|k| scope.spawn(move || pipelines.install_hit_with(r, k, variants, options.provisional_shaders)));
+                (t, s, f, c)
             });
             let hit_eval = (!hit_eval_recipes.is_empty()).then(|| {
                 let pipelines = &pipelines;
@@ -6170,13 +6179,15 @@ impl InstalledScene {
                     ray_refraction, refraction_capacity, variants, kernels, recipes)).transpose();
             use pipelines::join;
             join(assets)?;
-            let gi_wf = gi_wf.map(|(t, s)| anyhow::Ok(GiWavefrontPipelines {
+            let gi_wf = gi_wf.map(|(t, s, f)| anyhow::Ok(GiWavefrontPipelines {
+                fields: f.map(join).transpose()?,
                 trace: join(t)?,
                 shade: join(s)?,
             })).transpose()?;
-            let refl_wf = refl_wf.map(|(t, s, c)| anyhow::Ok(ReflectionsWavefrontPipelines {
+            let refl_wf = refl_wf.map(|(t, s, f, c)| anyhow::Ok(ReflectionsWavefrontPipelines {
                 trace: join(t)?,
                 shade: join(s)?,
+                fields: f.map(join).transpose()?,
                 continue_trace: c.map(join).transpose()?,
             })).transpose()?;
             let hit_eval_units = hit_eval.map(join).transpose()?.unwrap_or_default();
@@ -6208,7 +6219,6 @@ impl InstalledScene {
         // Complete readback/alpha correction before any shadow or colour draw.
         // Decoder ownership outlives source metadata; unused images retain the
         // same error behavior and every worker finishes before scene readiness.
-        image_decoders.finish()?;
         let texture_finish = Instant::now();
         textures.preparation.finish(r)?;
         textures.upload_ms.set(textures.upload_ms.get() + texture_finish.elapsed().as_secs_f64() * 1000.);
@@ -6350,6 +6360,7 @@ impl InstalledScene {
         let simulated_visual_buffers = (!native_simulated_visuals.is_empty())
             .then_some(program_buffers)
             .flatten();
+        let descriptors = rays.as_ref().map_or(0, |rays| rays.implicit[1]);
         let installed = Self {
             session_view,
             take_indices,
@@ -6405,7 +6416,7 @@ impl InstalledScene {
             plan,
             graph,
             transients,
-            secondary_tiles: crate::secondary_tiles::SecondaryTiles::new(&r.device, r.device_memory, &r.residency),
+            secondary_tiles: crate::secondary_tiles::SecondaryTiles::new(&r.device, r.device_memory, &r.residency, descriptors),
             path,
             reflections,
             reflections_wavefront,
@@ -6415,6 +6426,7 @@ impl InstalledScene {
             gi_wavefront,
             hit_eval_units,
             hit_mesh_emitters: mesh_source_lighting,
+            hit_field_emitters: queues.field_emitters,
             gi_budget: Default::default(),
             reflection_budget: Default::default(),
             probes,
@@ -6671,13 +6683,21 @@ impl InstalledScene {
         self.geometry_pipelines.values().filter(|pipeline| pipeline.pending()).count()
     }
 
-    pub(crate) fn secondary_tile(&self) -> Result<crate::secondary_tiles::Tile> {
-        Ok(self.secondary_tiles.tile(u32::try_from(self.hit_eval_units.len())? + 1))
+    pub(crate) fn secondary_bins(&self) -> Result<u32> {
+        let fields = self.reflections_wavefront.as_ref().is_some_and(|wf| wf.fields.is_some())
+            || self.gi_wavefront.as_ref().is_some_and(|wf| wf.fields.is_some());
+        Ok(u32::try_from(self.hit_eval_units.len())? + 1 + u32::from(fields))
     }
+
+    pub(crate) fn secondary_tile(&self) -> Result<crate::secondary_tiles::Tile> {
+        Ok(self.secondary_tiles.tile(self.secondary_bins()?))
+    }
+
     pub(crate) fn gi_ready(&self) -> bool {
         self.gi.as_ref().is_none_or(|p| p.try_current(true).is_some())
             && self.gi_wavefront.as_ref().is_none_or(|wf| {
-                wf.trace.try_current(true).is_some()
+                wf.fields.as_ref().is_none_or(|f| f.try_current(true).is_some())
+                    && wf.trace.try_current(true).is_some()
                     && wf.shade.try_current(true).is_some()
                     && self.hit_eval_units.iter().all(|u| u.try_current(true).is_some())
             })
@@ -6688,6 +6708,7 @@ impl InstalledScene {
             && self.reflections_wavefront.as_ref().is_none_or(|wf| {
                 wf.trace.try_current(true).is_some()
                     && wf.shade.try_current(true).is_some()
+                    && wf.fields.as_ref().is_none_or(|f| f.try_current(true).is_some())
                     && wf.continue_trace.as_ref().is_none_or(|c| c.try_current(true).is_some())
                     && self.hit_eval_units.iter().all(|u| u.try_current(true).is_some())
             })
@@ -6704,7 +6725,8 @@ impl InstalledScene {
             count += 1;
         }
         if let Some(wf) = &self.gi_wavefront {
-            count += usize::from(wf.trace.pending()) + usize::from(wf.shade.pending());
+            count += usize::from(wf.trace.pending()) + usize::from(wf.shade.pending())
+                + usize::from(wf.fields.as_ref().is_some_and(|f| f.pending()));
         }
         if self.reflections.as_ref().is_some_and(|d| d.pending()) {
             count += 1;
@@ -6712,6 +6734,7 @@ impl InstalledScene {
         if let Some(wf) = &self.reflections_wavefront {
             count += usize::from(wf.trace.pending())
                 + usize::from(wf.shade.pending())
+                + usize::from(wf.fields.as_ref().is_some_and(|f| f.pending()))
                 + usize::from(wf.continue_trace.as_ref().is_some_and(|c| c.pending()));
         }
         count += self.hit_eval_units.iter().filter(|u| u.pending()).count();
@@ -6733,6 +6756,7 @@ impl InstalledScene {
         if let Some(wf) = &self.gi_wavefront {
             wf.trace.check()?;
             wf.shade.check()?;
+            if let Some(fields) = &wf.fields { fields.check()?; }
         }
         if let Some(reflections) = &self.reflections {
             reflections.check()?;
@@ -6740,6 +6764,7 @@ impl InstalledScene {
         if let Some(wf) = &self.reflections_wavefront {
             wf.trace.check()?;
             wf.shade.check()?;
+            if let Some(fields) = &wf.fields { fields.check()?; }
             if let Some(cont) = &wf.continue_trace {
                 cont.check()?;
             }

@@ -154,6 +154,7 @@ impl ViewState {
         queries: &wgpu::QuerySet,
         shared: SharedBindings<'_>,
         subset: Option<&crate::render_images::Subset>,
+        sampling: (u32, u32),
     ) -> Result<Self> {
         let capture = desc.passes == crate::views::PassSet::Image;
         let mut dependencies = desc.outputs;
@@ -173,10 +174,7 @@ impl ViewState {
             desc.extent == settings.resolution,
             "view extent differs from installed render settings"
         );
-        let (exposure_samples, visibility_samples) = match &desc.kind {
-            crate::views::ViewKind::Image { render, .. } => (render.exposure_samples, render.visibility_samples),
-            _ => crate::plan::sampling_counts(settings, true),
-        };
+        let (exposure_samples, visibility_samples) = sampling;
         let visibility_samples=dependencies.visibility_samples(&settings.settings,visibility_samples);
         let d = &r.device;
         let [w, h] = desc.extent;

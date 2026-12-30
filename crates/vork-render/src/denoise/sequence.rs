@@ -16,9 +16,52 @@
 use crate::CameraRecord;
 use rayon::prelude::*;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Default half-window radius `k`: frame `t` uses `t-2..t+2` (5 frames).
 pub(crate) const DEFAULT_WINDOW_RADIUS: usize = 2;
+
+/// Additional plane storage after installing the shot and readback ring.
+/// Host peak includes possible defocus scratch. Device peak combines the
+/// full-frame denoiser workspace with still-live compositor snapshots.
+pub(crate) struct MemoryPlan {
+    pub minimum: u64,
+    pub peak: u64,
+    pub snapshots: u64,
+    pub device_peak: u64,
+}
+
+pub(crate) fn memory_plan(size: [u32; 2], frames: usize, pass_bytes: u64, writers: usize,
+    delivery_bytes_per_pixel: u64, snapshot_bytes: u64, workspace: u64) -> MemoryPlan {
+    let [w, h] = size.map(u64::from);
+    let pixels = w * h;
+    let radius = DEFAULT_WINDOW_RADIUS;
+    let live = frames.min(2 * radius + 1) as u64;
+    let pending = frames.min(radius + 1) as u64;
+    let geometry = 4 + 8 + 2;
+    let capture = 16 + 2 * 12 + 1 + geometry;
+    let prepared = capture + 2 * size_of::<Proxy>() as u64 + 4 + 20;
+    let history = live.saturating_sub(1) * (prepared + 4); // includes flow indices
+    let filtering = prepared + 16; // accumulated RGBA
+    let preparing = capture + 8 + 2 * size_of::<[f64; 4]>() as u64;
+    let prefixes = (w + 1) * 32 * h.min(rayon::current_num_threads() as u64);
+    let window = pixels.saturating_mul(history + preparing.max(filtering)).saturating_add(prefixes);
+    // Only reject storage that the active run must retain. Defocus,
+    // asynchronous writer overlap and file growth are estimates.
+    // Every multi-frame accumulation materializes both proxies on every
+    // live frame, plus one output. A single frame only clones its beauty.
+    let proxies = if live > 1 { 2 * size_of::<Proxy>() as u64 } else { 0 };
+    // Before the first full window emits a center there are radius + 1
+    // pending outputs, even if every writer completes synchronously.
+    let pending_storage = pass_bytes.saturating_mul(pending);
+    let minimum = pixels.saturating_mul(live * (capture + 4 + proxies)
+        + live.saturating_sub(1) * 4 + 16 * u64::from(live > 0)).saturating_add(pending_storage);
+    let writing = pixels.saturating_mul(delivery_bytes_per_pixel)
+        .saturating_add(pass_bytes).saturating_mul(writers as u64);
+    let peak = window.saturating_add(pending_storage).saturating_add(writing);
+    let snapshots = snapshot_bytes.saturating_mul(pending);
+    MemoryPlan { minimum, peak, snapshots, device_peak: snapshots.saturating_add(workspace) }
+}
 
 /// Sentinel threshold above which metric depth represents background/sky.
 const BACKGROUND_DEPTH_MIN: f32 = 1e8;
@@ -34,12 +77,7 @@ pub(crate) struct SequenceFrame {
     pub(crate) normal: Vec<[f32; 3]>,
     /// Whether the denoising guide recorded a surface hit at this pixel.
     pub(crate) surface: Vec<bool>,
-    /// Linear view-axis metric depth (metres; `1e10` for background).
-    pub(crate) depth: Vec<f32>,
-    /// Backward pixel displacement `current_px - previous_px` (+x right, +y down).
-    pub(crate) motion: Vec<[f32; 2]>,
-    /// Object pass index (`0` = background or analytic emitter).
-    pub(crate) ids: Vec<u16>,
+    pub(crate) geometry: Arc<Geometry>,
     /// Nominal frame camera record for 3D static-surface depth and sky reprojection.
     pub(crate) camera: CameraRecord,
     /// Sampled thin-lens aperture radius in metres (`0.0` for pinhole or unsampled).
@@ -54,6 +92,26 @@ pub(crate) struct SequenceFrame {
     pub(crate) display_exposure_gain: f32,
 }
 
+/// Shared with the asynchronous image writer while later centers need history.
+pub(crate) struct Geometry {
+    /// Linear view-axis metric depth (metres; `1e10` for background).
+    pub(crate) depth: Vec<f32>,
+    /// Backward pixel displacement `current_px - previous_px` (+x right, +y down).
+    pub(crate) motion: Vec<[f32; 2]>,
+    /// Object pass index (`0` = background or analytic emitter).
+    pub(crate) ids: Vec<u16>,
+}
+
+impl std::ops::Deref for SequenceFrame {
+    type Target = Geometry;
+    fn deref(&self) -> &Geometry { &self.geometry }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for SequenceFrame {
+    fn deref_mut(&mut self) -> &mut Geometry { Arc::get_mut(&mut self.geometry).unwrap() }
+}
+
 /// Per-frame diagnostics from cross-frame temporal accumulation.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AccumulateStats {
@@ -65,13 +123,31 @@ pub(crate) struct AccumulateStats {
     pub(crate) temporal_ms: f64,
 }
 
+// Only the bounded similarity metric is quantized. Its maximum rounding
+// error is below 1/500 of an 8-bit display step. Beauty stays scene-linear f32.
+#[derive(Clone, Copy, Default)]
+struct Proxy([u16; 3]);
+
+impl Proxy {
+    #[inline]
+    fn pack(rgb: [f32; 3]) -> Self {
+        Self(rgb.map(|v| (v * 65535. + 0.5) as u16))
+    }
+
+    #[inline]
+    fn rgb(self) -> [f32; 3] {
+        self.0.map(|v| v as f32 * (1. / 65535.))
+    }
+}
+
 /// Precomputed per-frame statistics reused across every center frame in the window.
 pub(crate) struct PreparedFrame {
     pub(crate) frame: SequenceFrame,
     /// Perceptual display-proxy colour (`~[0, 1]` sRGB-like units) for similarity gating.
-    perceptual: Vec<[f32; 3]>,
+    proxy_gain: f32,
+    perceptual: Vec<Proxy>,
     /// Guide-aware 3x3 spatial patch mean in `perceptual` space.
-    patch_mean: Vec<[f32; 3]>,
+    patch_mean: Vec<Proxy>,
     /// Local motion discontinuity magnitude (max 4-neighbour motion delta, px).
     motion_grad: Vec<f32>,
     /// Effective thin-lens Circle-of-Confusion radius in pixels (including near-field
@@ -91,16 +167,28 @@ pub(crate) struct PreparedFrame {
 /// built by depth-buffered scatter of frame `f+1`'s backward motion vectors.
 struct ForwardFlow {
     size: [u32; 2],
-    /// `[dx, dy]` displacement `q_{f+1} - p_f`, or `[NaN, NaN]` if uncovered.
-    vectors: Vec<[f32; 2]>,
+    /// Winning pixel in the successor. The original displacement stays in
+    /// its shared motion plane. The renderer indexes pixels with u32.
+    source: Vec<u32>,
+    geometry: Arc<Geometry>,
 }
 
 /// Sliding temporal window of up to `2 * radius + 1` prepared frames.
-pub(crate) struct SequenceWindow {
+pub(crate) struct SequenceWindow<T> {
     radius: usize,
-    frames: VecDeque<PreparedFrame>,
-    /// `forward_flows[i]` maps `frames[i]` -> `frames[i + 1]`.
-    forward_flows: VecDeque<ForwardFlow>,
+    frames: VecDeque<RunFrame<T>>,
+}
+
+struct RunFrame<T> {
+    prepared: PreparedFrame,
+    pending: Option<T>,
+    /// Displacement from this frame to its immediate successor, when present.
+    forward: Option<ForwardFlow>,
+}
+
+impl<T> std::ops::Deref for RunFrame<T> {
+    type Target = PreparedFrame;
+    fn deref(&self) -> &PreparedFrame { &self.prepared }
 }
 
 /// Perceptual Reinhard + gamma 1/2.2 proxy mapping scene-linear HDR across any
@@ -275,11 +363,17 @@ fn cameras_match(a: &CameraRecord, b: &CameraRecord) -> bool {
     a.k == b.k && a.r == b.r && a.t == b.t && a.orthographic == b.orthographic
 }
 
+// Keep center coverage. A mismatched tap would tint the associated color.
+#[inline]
+fn compatible_tap(center: [f32; 4], tap: [f32; 4]) -> bool {
+    center[3] == tap[3] && tap[..3].iter().all(|v| v.is_finite())
+}
+
 /// Evaluate perceptual photometric similarity weight on OIDN-denoised frames.
 /// Returns `None` when the pixel or its 3x3 patch exceeds the change threshold
 /// (rejecting moving sparks/embers, flickering firelight, and bounce-light flashes).
 #[inline]
-fn photometric_weight(p0: [f32; 3], p_s: [f32; 3], mu0: [f32; 3], mu_s: [f32; 3]) -> Option<f32> {
+fn photometric_weight(center: [f32; 4], sample: [f32; 3], p0: [f32; 3], p_s: [f32; 3], mu0: [f32; 3], mu_s: [f32; 3]) -> Option<f32> {
     let d_px = max_abs_diff3(p0, p_s);
     if d_px >= 0.09 {
         return None;
@@ -288,9 +382,33 @@ fn photometric_weight(p0: [f32; 3], p_s: [f32; 3], mu0: [f32; 3], mu_s: [f32; 3]
     if d_patch >= 0.050 {
         return None;
     }
+    // Compression can hide large changes in highlights. Compare radiance
+    // at the reprojected position, not individual texels of a moving edge.
+    // Allow residual noise in the midtones, but do not let its absolute
+    // allowance grow with HDR peaks. Beyond diffuse white use a small
+    // relative tolerance per channel. A bright red channel must not mask
+    // a real change in blue. Fade the weight before the rejection boundary.
+    let rgb = [center[0], center[1], center[2]];
+    let peak = (0..3).fold(0_f32, |m,c| m.max(rgb[c].abs()).max(sample[c].abs()));
+    let delta = max_abs_diff3(rgb, sample);
+    if delta > 0.3 * peak + 0.004 {
+        return None;
+    }
+    let mut linear_weight = 1_f32;
+    if delta > 0.06 {
+        for c in 0..3 {
+            let signal = rgb[c].abs().min(sample[c].abs());
+            let tolerance = 0.12 + 0.03 * signal;
+            let change = (rgb[c] - sample[c]).abs();
+            if change >= tolerance { return None; }
+            if change > 0.5 * tolerance {
+                linear_weight = linear_weight.min(2. * (1. - change / tolerance));
+            }
+        }
+    }
     let w_px = (-(d_px / 0.045).powi(2)).exp();
     let w_patch = (-(d_patch / 0.022).powi(2)).exp();
-    let w = w_px * w_patch;
+    let w = w_px * w_patch * linear_weight;
     (w > 1e-4).then_some(w)
 }
 
@@ -413,9 +531,7 @@ fn compute_effective_coc(frame: &SequenceFrame) -> Option<Vec<f32>> {
 }
 
 /// Separable O(W*H) box blur of 4-channel `f64` moments `[w, w*mx, w*my, w*m2]`.
-fn box_blur_moments(src: &[[f64; 4]], width: usize, height: usize, radius: usize) -> Vec<[f64; 4]> {
-    let count = width * height;
-    let mut tmp = vec![[0f64; 4]; count];
+fn box_blur_moments(src: &mut [[f64; 4]], tmp: &mut [[f64; 4]], width: usize, height: usize, radius: usize) {
 
     // Horizontal pass via exact per-row prefix sums.
     tmp.par_chunks_mut(width).enumerate().for_each(|(y, dst_row)| {
@@ -436,52 +552,24 @@ fn box_blur_moments(src: &[[f64; 4]], width: usize, height: usize, radius: usize
         }
     });
 
-    // Vertical pass: parallelize over column strips for cache locality.
-    let mut dst = vec![[0f64; 4]; count];
-    let strip = 64usize;
-    let n_strips = width.div_ceil(strip);
-    let strips: Vec<(usize, usize, Vec<[f64; 4]>)> = (0..n_strips)
-        .into_par_iter()
-        .map(|s| {
-            let x0 = s * strip;
-            let x1 = (x0 + strip).min(width);
-            let sw = x1 - x0;
-            let mut prefix = vec![[0f64; 4]; (height + 1) * sw];
-            for y in 0..height {
-                let row_off = y * width + x0;
-                let p_prev = y * sw;
-                let p_cur = (y + 1) * sw;
-                for lx in 0..sw {
-                    for c in 0..4 {
-                        prefix[p_cur + lx][c] = prefix[p_prev + lx][c] + tmp[row_off + lx][c];
-                    }
-                }
-            }
-            let mut out_strip = vec![[0f64; 4]; height * sw];
-            for y in 0..height {
-                let lo = y.saturating_sub(radius);
-                let hi = (y + radius + 1).min(height);
-                let inv = 1.0 / (hi - lo) as f64;
-                let p_lo = lo * sw;
-                let p_hi = hi * sw;
-                let o_row = y * sw;
-                for lx in 0..sw {
-                    for c in 0..4 {
-                        out_strip[o_row + lx][c] = (prefix[p_hi + lx][c] - prefix[p_lo + lx][c]) * inv;
-                    }
-                }
-            }
-            (x0, sw, out_strip)
-        })
-        .collect();
-
-    for (x0, sw, out_strip) in strips {
-        for y in 0..height {
-            dst[y * width + x0..y * width + x0 + sw]
-                .copy_from_slice(&out_strip[y * sw..(y + 1) * sw]);
+    // Convert horizontal means to vertical prefix sums in place, preserving
+    // top-to-bottom addition order. The input is now free for the result.
+    for y in 1..height {
+        let (above, below) = tmp.split_at_mut(y * width);
+        for (dst, prev) in below[..width].iter_mut().zip(&above[above.len() - width..]) {
+            for c in 0..4 { dst[c] += prev[c]; }
         }
     }
-    dst
+    src.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+        let lo = y.saturating_sub(radius);
+        let hi = (y + radius + 1).min(height);
+        let inv = 1. / (hi - lo) as f64;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let high = tmp[(hi - 1) * width + x];
+            let low = if lo == 0 { [0.; 4] } else { tmp[(lo - 1) * width + x] };
+            for c in 0..4 { dst[c] = (high[c] - low[c]) * inv; }
+        }
+    });
 }
 
 /// Build a smooth defocus-only backward motion field and local motion spread
@@ -543,13 +631,16 @@ fn compute_bokeh_motion(
 
     // Two separable box-blur passes produce a C1-smooth triangular kernel with
     // no hard crease edges across defocused pinhole silhouettes.
-    let pass1 = box_blur_moments(&moments, width, height, radius);
-    let blurred = box_blur_moments(&pass1, width, height, radius);
+    let mut scratch = vec![[0.; 4]; count];
+    for _ in 0..2 {
+        box_blur_moments(&mut moments, &mut scratch, width, height, radius);
+    }
+    drop(scratch);
 
     let mut bokeh_motion = vec![[f32::NAN, f32::NAN]; count];
     let mut bokeh_spread = vec![0f32; count];
     for i in 0..count {
-        let [sw, smx, smy, sm2] = blurred[i];
+        let [sw, smx, smy, sm2] = moments[i];
         if sw > 1e-5 {
             let mx = smx / sw;
             let my = smy / sw;
@@ -572,14 +663,6 @@ impl PreparedFrame {
         let width = w as usize;
         let height = h as usize;
         let count = width * height;
-        let gain = frame.display_exposure_gain;
-
-        let perceptual: Vec<[f32; 3]> = frame
-            .color
-            .par_iter()
-            .map(|c| perceptual_expose([c[0], c[1], c[2]], gain))
-            .collect();
-
         let defocus_coc = compute_effective_coc(&frame);
         let defocus = defocus_coc.as_ref().map(|coc| {
             let mut def: Vec<f32> = coc
@@ -645,16 +728,40 @@ impl PreparedFrame {
                 (None, None)
             };
 
-        let mut patch_mean = vec![[0.; 3]; count];
-        let mut motion_grad = vec![0f32; count];
-        let defocus_slice = defocus.as_deref();
+        Self {
+            frame,
+            proxy_gain: f32::NAN,
+            perceptual: Vec::new(),
+            patch_mean: Vec::new(),
+            motion_grad: vec![0.; count],
+            defocus_coc,
+            defocus,
+            bokeh_motion,
+            bokeh_motion_spread,
+        }
+    }
+
+    // Reuse both planes for fixed exposure. A change requires remapping every
+    // tap before patch averaging, since the display transform is nonlinear.
+    fn prepare_proxy(&mut self, gain: f32) {
+        if self.proxy_gain == gain { return; }
+        let first = self.perceptual.is_empty();
+        self.proxy_gain = gain;
+        let frame = &self.frame;
+        let [width, height] = frame.size.map(|n| n as usize);
+        frame.color.par_iter()
+            .map(|c| Proxy::pack(perceptual_expose([c[0], c[1], c[2]], gain)))
+            .collect_into_vec(&mut self.perceptual);
+        let perceptual = &self.perceptual;
+        self.patch_mean.resize(frame.color.len(), Proxy::default());
+        let defocus_slice = self.defocus.as_deref();
 
         // Precompute fast guide-aware 3x3 patch mean in perceptual space and local motion shear.
         // For defocused pixels, blend smoothly to an unguided bokeh 3x3 mean (stopping only at
         // sharp in-focus silhouettes) so pinhole ID/depth edges never imprint into patch means.
-        patch_mean
+        self.patch_mean
             .par_chunks_mut(width)
-            .zip(motion_grad.par_chunks_mut(width))
+            .zip(self.motion_grad.par_chunks_mut(width))
             .enumerate()
             .for_each(|(y, (mean_row, grad_row))| {
                 let y_i = y as isize;
@@ -666,7 +773,7 @@ impl PreparedFrame {
                 for x in 0..width {
                     let i = y * width + x;
                     let m0 = frame.motion[i];
-                    if m0[0].is_finite() && m0[1].is_finite() {
+                    if first && m0[0].is_finite() && m0[1].is_finite() {
                         let mut max_g = 0f32;
                         for (ox, oy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
                             let nx = x as isize + ox;
@@ -699,7 +806,7 @@ impl PreparedFrame {
                                 if ni != i && def_arr[ni] < 0.25 {
                                     continue;
                                 }
-                                let val = perceptual[ni];
+                                let val = perceptual[ni].rgb();
                                 bsum[0] += val[0];
                                 bsum[1] += val[1];
                                 bsum[2] += val[2];
@@ -713,7 +820,7 @@ impl PreparedFrame {
                     };
 
                     if def0 >= 1.0 {
-                        mean_row[x] = bokeh_mu;
+                        mean_row[x] = Proxy::pack(bokeh_mu);
                         continue;
                     }
 
@@ -754,7 +861,7 @@ impl PreparedFrame {
                                     }
                                 }
                             }
-                            let val = perceptual[ni];
+                            let val = perceptual[ni].rgb();
                             sum[0] += val[0];
                             sum[1] += val[1];
                             sum[2] += val[2];
@@ -764,7 +871,7 @@ impl PreparedFrame {
 
                     let inv_n = 1. / n.max(1) as f32;
                     let guided_mu = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
-                    mean_row[x] = if def0 > 0. {
+                    mean_row[x] = Proxy::pack(if def0 > 0. {
                         [
                             guided_mu[0] * (1. - def0) + bokeh_mu[0] * def0,
                             guided_mu[1] * (1. - def0) + bokeh_mu[1] * def0,
@@ -772,20 +879,10 @@ impl PreparedFrame {
                         ]
                     } else {
                         guided_mu
-                    };
+                    });
                 }
             });
 
-        Self {
-            frame,
-            perceptual,
-            patch_mean,
-            motion_grad,
-            defocus_coc,
-            defocus,
-            bokeh_motion,
-            bokeh_motion_spread,
-        }
     }
 }
 
@@ -797,7 +894,7 @@ impl ForwardFlow {
         let width = w as usize;
         let height = h as usize;
         let count = width * height;
-        let mut vectors = vec![[f32::NAN, f32::NAN]; count];
+        let mut source = vec![u32::MAX; count];
         let mut best_depth = vec![f32::INFINITY; count];
 
         for y in 0..height {
@@ -831,13 +928,13 @@ impl ForwardFlow {
                         let dst = dst_row + px as usize;
                         if d_key < best_depth[dst] {
                             best_depth[dst] = d_key;
-                            vectors[dst] = m;
+                            source[dst] = i as u32;
                         }
                     }
                 }
             }
         }
-        Self { size: next.size, vectors }
+        Self { size: next.size, source, geometry: next.geometry.clone() }
     }
 
     #[inline]
@@ -848,8 +945,8 @@ impl ForwardFlow {
         if ix < 0 || iy < 0 || ix >= w as isize || iy >= h as isize {
             return None;
         }
-        let v = self.vectors[iy as usize * w as usize + ix as usize];
-        (v[0].is_finite() && v[1].is_finite()).then_some(v)
+        let index = self.source[iy as usize * w as usize + ix as usize];
+        self.geometry.motion.get(index as usize).copied()
     }
 }
 
@@ -968,53 +1065,68 @@ fn sample_step_motion(pf: &PreparedFrame, x: f32, y: f32, expected_id: u16, defo
     }
 }
 
-impl SequenceWindow {
+#[cfg(test)]
+impl SequenceWindow<()> {
+    fn push(&mut self, frame: SequenceFrame) { self.capture(frame, ()); }
+}
+
+impl<T: Sync> SequenceWindow<T> {
     pub(crate) fn new(radius: usize) -> Self {
         let cap = radius * 2 + 1;
         Self {
             radius,
             frames: VecDeque::with_capacity(cap),
-            forward_flows: VecDeque::with_capacity(cap),
         }
     }
 
-    pub(crate) fn radius(&self) -> usize {
-        self.radius
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.frames.len()
-    }
-
-    pub(crate) fn frame(&self, index: usize) -> &SequenceFrame {
+    #[cfg(test)]
+    fn frame(&self, index: usize) -> &SequenceFrame {
         &self.frames[index].frame
     }
 
-    /// Add the next rendered frame to the back of the sliding window, computing
-    /// its perceptual patch statistics and forward-flow inversion once.
-    pub(crate) fn push(&mut self, frame: SequenceFrame) {
-        let prev_cam = self.frames.back().map(|p| p.frame.camera);
-        if !self.frames.is_empty() {
-            let flow = ForwardFlow::invert(&frame);
-            self.forward_flows.push_back(flow);
-        }
-        self.frames.push_back(PreparedFrame::new(frame, prev_cam.as_ref()));
+    pub(crate) fn capture(&mut self, frame: SequenceFrame, pending: T) {
+        let prev_cam = self.frames.back_mut().map(|prev| {
+            prev.forward = Some(ForwardFlow::invert(&frame));
+            prev.frame.camera
+        });
+        self.frames.push_back(RunFrame {
+            prepared: PreparedFrame::new(frame, prev_cam.as_ref()),
+            pending: Some(pending),
+            forward: None,
+        });
     }
 
-    /// Discard the oldest frame from the front of the window.
-    pub(crate) fn pop_front(&mut self) -> Option<SequenceFrame> {
-        let removed = self.frames.pop_front().map(|p| p.frame);
-        if removed.is_some() && !self.forward_flows.is_empty() {
-            self.forward_flows.pop_front();
+    /// Drain before a refusal or end of shot. Only delivered history may be
+    /// retained, and only while another center in this run can use it.
+    pub(crate) fn next_output(&mut self, drain: bool, shutter: f32)
+        -> Option<(T, Vec<[f32; 4]>, AccumulateStats, usize)>
+    {
+        let center = self.frames.iter().position(|f| f.pending.is_some())?;
+        if !drain && self.frames.len() - center <= self.radius {
+            return None;
         }
-        removed
+        let (pixels, stats) = self.accumulate(center, shutter);
+        let samples = self.frames[center].frame.sample_count;
+        let pending = self.frames[center].pending.take()?;
+        if drain && center + 1 == self.frames.len() {
+            self.frames.clear();
+        } else if center >= self.radius {
+            self.frames.pop_front();
+        }
+        Some((pending, pixels, stats, samples))
     }
 
     /// Temporally align, reject unreliable neighbours, and accumulate scene-linear
     /// OIDN-denoised beauty for `self.frames[center]` using all frames currently
     /// in the window within `center - radius ..= center + radius`.
-    pub(crate) fn accumulate(&self, center: usize, shutter: f32) -> (Vec<[f32; 4]>, AccumulateStats) {
+    pub(crate) fn accumulate(&mut self, center: usize, shutter: f32) -> (Vec<[f32; 4]>, AccumulateStats) {
         let started = std::time::Instant::now();
+        let gain = self.frames[center].frame.display_exposure_gain;
+        if self.frames.len() > 1 {
+            for entry in &mut self.frames {
+                entry.prepared.prepare_proxy(gain);
+            }
+        }
         let cur = &self.frames[center];
         let [w, h] = cur.frame.size;
         let width = w as usize;
@@ -1054,8 +1166,8 @@ impl SequenceWindow {
                     let c0 = cur.frame.color[i];
                     total_px += 1;
 
-                    let p0 = cur.perceptual[i];
-                    let mu0 = cur.patch_mean[i];
+                    let p0 = cur.perceptual[i].rgb();
+                    let mu0 = cur.patch_mean[i].rgb();
                     let defocus0 = cur.defocus.as_deref().map_or(0.0, |v| v[i]);
                     let coc0 = cur.defocus_coc.as_deref().map_or(0.0, |v| v[i]);
                     let spread0 = cur.bokeh_motion_spread.as_deref().map_or(0.0, |v| v[i]);
@@ -1103,14 +1215,14 @@ impl SequenceWindow {
                                     continue;
                                 }
                                 let ct = nbr.frame.color[ti];
-                                if !ct[0].is_finite() || !ct[1].is_finite() || !ct[2].is_finite() {
+                                if !compatible_tap(c0, ct) {
                                     continue;
                                 }
                                 valid_tw += tw;
                                 for c in 0..3 {
                                     c_s[c] += ct[c] * tw;
-                                    p_s[c] += nbr.perceptual[ti][c] * tw;
-                                    mu_s[c] += nbr.patch_mean[ti][c] * tw;
+                                    p_s[c] += nbr.perceptual[ti].rgb()[c] * tw;
+                                    mu_s[c] += nbr.patch_mean[ti].rgb()[c] * tw;
                                 }
                             }
                             if valid_tw <= 1e-4 {
@@ -1122,7 +1234,7 @@ impl SequenceWindow {
                                 p_s[c] *= inv_tw;
                                 mu_s[c] *= inv_tw;
                             }
-                            let Some(w_photo) = photometric_weight(p0, p_s, mu0, mu_s) else {
+                            let Some(w_photo) = photometric_weight(c0, c_s, p0, p_s, mu0, mu_s) else {
                                 continue;
                             };
                             let w = temporal_base_weight(dt) * w_photo;
@@ -1234,7 +1346,7 @@ impl SequenceWindow {
                                 continue;
                             }
                             let ct = nbr.frame.color[ti];
-                            if !ct[0].is_finite() || !ct[1].is_finite() || !ct[2].is_finite() {
+                            if !compatible_tap(c0, ct) {
                                 continue;
                             }
                             let defocus_t = nbr.defocus.as_deref().map_or(0.0, |v| v[ti]);
@@ -1302,8 +1414,8 @@ impl SequenceWindow {
                             for c in 0..3 {
                                 c_s[c] += ct[c] * tap_w;
                                 a_s[c] += at[c] * tap_w;
-                                p_s[c] += nbr.perceptual[ti][c] * tap_w;
-                                mu_s[c] += nbr.patch_mean[ti][c] * tap_w;
+                                p_s[c] += nbr.perceptual[ti].rgb()[c] * tap_w;
+                                mu_s[c] += nbr.patch_mean[ti].rgb()[c] * tap_w;
                             }
                         }
 
@@ -1325,7 +1437,7 @@ impl SequenceWindow {
                         let a_diff = albedo_relative_diff(a0, a_s);
                         let w_albedo_strict = (-(a_diff / 0.18).powi(2)).exp();
                         let w_albedo = w_albedo_strict * (1. - pair_def) + pair_def;
-                        let Some(w_photo) = photometric_weight(p0, p_s, mu0, mu_s) else {
+                        let Some(w_photo) = photometric_weight(c0, c_s, p0, p_s, mu0, mu_s) else {
                             return false;
                         };
                         let w_parallax = if pair_def > 0. {
@@ -1379,7 +1491,7 @@ impl SequenceWindow {
                             }
                             let step_speed = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
                             if defocus0 < 0.5 {
-                                if let Some(fwd) = self.forward_flows[to_idx].sample_nearest(nx, ny) {
+                                if let Some(fwd) = self.frames[to_idx].forward.as_ref().expect("adjacent frames").sample_nearest(nx, ny) {
                                     let err_x = (nx + fwd[0]) - qx;
                                     let err_y = (ny + fwd[1]) - qy;
                                     let fb_err = (err_x * err_x + err_y * err_y).sqrt();
@@ -1404,7 +1516,7 @@ impl SequenceWindow {
                             let from_idx = center + dt - 1;
                             let to_idx = center + dt;
                             let init = if defocus0 < 0.5 {
-                                self.forward_flows[from_idx]
+                                self.frames[from_idx].forward.as_ref().expect("adjacent frames")
                                     .sample_nearest(qx, qy)
                                     .or_else(|| {
                                         (from_idx > 0)
@@ -1544,15 +1656,154 @@ mod tests {
             albedo: vec![[0.5, 0.5, 0.5]; count],
             normal: vec![[0., 0., 1.]; count],
             surface: vec![true; count],
-            depth: vec![depth; count],
-            motion: vec![motion; count],
-            ids: vec![id; count],
+            geometry: Arc::new(Geometry {
+                depth: vec![depth; count],
+                motion: vec![motion; count],
+                ids: vec![id; count],
+            }),
             camera: test_camera(0.),
             lens_aperture_radius: 0.,
             lens_focus_distance: 0.,
             lens_aperture_ratio: 1.,
             sample_count: 1,
             display_exposure_gain: 1.,
+        }
+    }
+
+    #[test]
+    fn refusals_drain_only_their_own_run_in_delivery_order() {
+        let mut window = SequenceWindow::new(2);
+        let mut delivered = Vec::new();
+        for id in 0..14 {
+            let gap = matches!(id, 0 | 2 | 3 | 10 | 13);
+            if !gap {
+                let mut frame = constant_frame(32, 32, [0.4; 3], 5., 1, [0.; 2]);
+                frame.sample_count = id;
+                window.capture(frame, id);
+            }
+            while let Some((output, _, stats, samples)) = window.next_output(gap, 0.) {
+                assert_eq!(output, samples);
+                if output == 1 { assert_eq!(stats.mean_neighbor_weight, 0.); }
+                delivered.push(output);
+            }
+            if gap { assert!(window.frames.is_empty()); }
+        }
+        assert_eq!(delivered, [1, 4, 5, 6, 7, 8, 9, 11, 12]);
+    }
+
+    #[test]
+    fn exposure_changes_do_not_hide_linear_flashes_or_disable_static_blending() {
+        for (value, gain, alpha, accept) in [
+            (100., 0.001, 1., true),
+            (140., 0.01, 1., false),
+            (110., 1., 1., false),
+            (200., 0.5, 1., false),
+            (200., 1., 1., false),
+            // Same associated RGB passes both photometric checks. Only
+            // coverage can reject this tap on either sky or surface.
+            (100., 1., 0.9, false),
+            (90., 1., 0.9, false),
+        ] {
+            let mut win = SequenceWindow::new(2);
+            let mut center = constant_frame(32, 32, [100.; 3], 5., 1, [0.; 2]);
+            center.surface[..512].fill(false);
+            center.ids[..512].fill(0);
+            win.push(center);
+            let mut neighbor = constant_frame(32, 32, [value; 3], 5., 1, [0.; 2]);
+            neighbor.surface[..512].fill(false);
+            neighbor.ids[..512].fill(0);
+            neighbor.display_exposure_gain = gain;
+            for c in &mut neighbor.color { c[3] = alpha; }
+            win.push(neighbor);
+            let (pixels, stats) = win.accumulate(0, 0.);
+            if accept {
+                assert!(stats.mean_neighbor_weight > 0.7, "{value} {gain} {alpha} {stats:?}");
+            } else {
+                assert_eq!(stats.mean_neighbor_weight, 0., "{value} {gain} {alpha} {stats:?}");
+            }
+            assert!(pixels.iter().all(|c| (c[0] - 100.).abs() < 0.001));
+            assert_eq!(pixels[512][3], 1.);
+        }
+    }
+
+    fn host_plan(size: [u32; 2], frames: usize, passes: u64, writers: usize, delivery: u64) -> MemoryPlan {
+        memory_plan(size, frames, passes, writers, delivery, 0, 0)
+    }
+
+    #[test]
+    fn pending_snapshots_overlap_the_denoiser_workspace() {
+        let depth_and_ids = 3840 * 2160 * 12;
+        let workspace = 3840 * 2160 * 36;
+        for (frames, live) in [(1, 1), (2, 2), (5, 3), (200, 3)] {
+            let plan = memory_plan([3840, 2160], frames, 0, 0, 0, depth_and_ids, workspace);
+            assert_eq!(plan.snapshots, live * depth_and_ids);
+            assert_eq!(plan.device_peak, live * depth_and_ids + workspace);
+        }
+    }
+
+    #[test]
+    fn pending_lighting_is_required_even_without_writers() {
+        let size = [3840, 2160];
+        let lighting = 3840_u64 * 2160 * 10 * 3 * 4;
+        for (frames, pending) in [(1, 1), (2, 2), (5, 3), (90, 3)] {
+            let plain = host_plan(size, frames, 0, 0, 0);
+            let layered = host_plan(size, frames, lighting, 0, 0);
+            assert_eq!(layered.minimum - plain.minimum, lighting * pending);
+            assert!(layered.minimum <= layered.peak);
+        }
+        let available = 4_u64 << 30;
+        assert!(host_plan(size, 5, 0, 3, 12).minimum < available);
+        assert!(host_plan(size, 5, lighting, 0, 0).minimum > available);
+    }
+
+    #[test]
+    fn host_plan_bounds_long_runs_and_accounts_for_output_backpressure() {
+        let estimate = |n, passes, writers| host_plan([3840, 2160], n, passes, writers, 12).peak;
+        let extra_writer = host_plan([3840, 2160], 5, 0, 2, 20);
+        assert_eq!(extra_writer.peak - estimate(5, 0, 2), 3840 * 2160 * 2 * 8);
+        assert_eq!(extra_writer.minimum, host_plan([3840, 2160], 5, 0, 0, 0).minimum);
+        assert_eq!(estimate(5, 0, 0), estimate(100_000, 0, 0));
+        assert!(estimate(2, 0, 0) < estimate(5, 0, 0));
+        assert!(estimate(5, 100, 0) > estimate(5, 0, 0));
+        assert!(estimate(5, 100, 1) > estimate(5, 100, 0));
+        assert_eq!(host_plan([u32::MAX; 2], 5, 0, 0, 0).peak, u64::MAX);
+    }
+
+    #[test]
+    fn stationary_highlight_texture_does_not_hide_a_light_change() {
+        let mut window = SequenceWindow::new(2);
+        for (scale, gain) in [(1., 1.), (1.3, 0.01)] {
+            let mut frame = constant_frame(32, 32, [0.; 3], 5., 1, [0.; 2]);
+            frame.display_exposure_gain = gain;
+            for (i, pixel) in frame.color.iter_mut().enumerate() {
+                let v = scale * if i % 2 == 0 { 100. } else { 160. };
+                *pixel = [v, v, v, 1.];
+            }
+            window.push(frame);
+        }
+        let (pixels, stats) = window.accumulate(0, 0.);
+        assert_eq!(stats.mean_neighbor_weight, 0.);
+        for pair in pixels.chunks_exact(2) {
+            assert_eq!([pair[0][0], pair[1][0]], [100., 160.]);
+        }
+    }
+
+    #[test]
+    fn moving_highlight_matches_at_the_reprojected_position() {
+        // The same subpixel motion can preserve light or accompany a flash.
+        // The interpolated values are respectively 100 and 130.
+        for (low, high, unchanged) in [(50., 150., true), (65., 195., false)] {
+            let mut previous = constant_frame(32, 32, [100.; 3], 5., 1, [0.; 2]);
+            for (i, c) in previous.color.iter_mut().enumerate() {
+                let value = if i % 2 == 0 { low } else { high };
+                *c = [value, value, value, 1.];
+            }
+            let mut window = SequenceWindow::new(2);
+            window.push(previous);
+            window.push(constant_frame(32, 32, [100.; 3], 5., 1, [0.5, 0.]));
+            let (pixels, stats) = window.accumulate(1, 0.);
+            assert_eq!(stats.mean_neighbor_weight > 0.5, unchanged, "{stats:?}");
+            assert!((pixels[528][0] - 100.).abs() < 0.001);
         }
     }
 

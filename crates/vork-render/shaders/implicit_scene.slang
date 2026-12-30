@@ -41,6 +41,12 @@ uint field_root_limit<G:IHitGeometry>(G g,uint descriptor) {
 bool field_gi_occluder<G:IHitGeometry>(G g,uint descriptor) {
     return g.word(descriptor+6u+4u*g.word(descriptor+3u))!=0u;
 }
+// A triangle within the combined position uncertainty wins the tie.
+bool field_precedes_triangle(uint object,float t,uint triangle,float limit,float3 origin,float3 direction) {
+    let field_error=surface_position_error(object,origin+direction*t);
+    let triangle_error=surface_position_error(triangle,origin+direction*limit);
+    return limit-t>length(field_error)+length(triangle_error);
+}
 struct FieldHit {bool found;float t;float3 local;float3 normal;float3 shading_normal;};
 #ifdef VORK_FIELD_OUTLINE
 // Bound Slang's graph across visibility, shadows and secondary transport.

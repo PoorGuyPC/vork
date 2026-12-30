@@ -311,21 +311,39 @@ pub(super) struct Workspace {
     shared: Shared,
     bounds: wgpu::Buffer,
     readback: wgpu::Buffer,
-    region: [u32; 4],
+    extent: [u32; 2],
+    capacity: u64,
     scale: f32,
     alignment: u32,
     halo: u32,
     size: [u32;2],
     guides: bool,
 }
+// Map the inclusive low / exclusive high bounds to the OIDN pooling grid.
+// The origin remains in film coordinates. Shared storage starts at (0,0).
+fn crop(size: [u32; 2], bounds: [u32; 4], halo: u32, grid: u32) -> ([u32; 2], [u32; 2]) {
+    if bounds[2] == 0 { return ([0,0], [0,0]); }
+    let origin = std::array::from_fn(|i| size[i].saturating_sub(bounds[i]).saturating_sub(halo) / grid * grid);
+    let extent = std::array::from_fn(|i| {
+        let high = bounds[i+2].saturating_add(halo).div_ceil(grid).saturating_mul(grid);
+        high.min(size[i]) - origin[i]
+    });
+    (origin, extent)
+}
+
+fn packed_bytes(pixels: u64, guides: bool) -> u64 {
+    pixels.saturating_mul(RGB_BYTES as u64 * if guides { 3 } else { 1 })
+}
+
 impl Workspace {
-    fn new(r: &Renderer, device: &Arc<Device>, size: [u32;2], guides: bool) -> Result<Self> {
+    fn new(r: &Renderer, device: &Arc<Device>, film: [u32;2], size: [u32;2], guides: bool) -> Result<Self> {
         let bytes = size[0] as u64 * size[1] as u64 * RGB_BYTES as u64;
-        let shared = Shared::new(r, device, bytes * 3)?;
+        let shared_bytes = packed_bytes(u64::from(size[0]) * u64::from(size[1]), guides);
+        let shared = Shared::new(r, device, shared_bytes)?;
         let (usage, headroom) = crate::residency::gpu_usage_headroom(&r.device).unwrap_or_else(|| {
             // Imported planes bypass Vulkan's allocator report.
             let reserved = r.device.generate_allocator_report().map_or(0, |m| m.total_reserved_bytes);
-            (reserved.saturating_add(bytes * 3), r.camera_memory)
+            (reserved.saturating_add(shared_bytes), r.camera_memory)
         });
         let memory_mb = memory_limit_mb(r.camera_memory, r.camera_memory_usage_at_creation, usage, headroom)?;
         let mut filters = Vec::new();
@@ -366,21 +384,19 @@ impl Workspace {
         let guide_halo = filters[..filters.len()-1].iter().map(|f| parameter(f, c"tileOverlap")).max().unwrap_or(0);
         device.check()?;
         ensure!(alignment.is_power_of_two(), "unsupported OIDN tile alignment {alignment}");
-        let cells = u64::from(size[0].div_ceil(16)) * u64::from(size[1].div_ceil(16));
+        let cells = u64::from(film[0].div_ceil(16)) * u64::from(film[1].div_ceil(16));
         let buffer = |label, usage| r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size: 32 + 4*cells, usage, mapped_at_creation: false,
         });
         let bounds = buffer("OIDN consumed pixel bounds", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let readback = buffer("OIDN bounds readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
-        Ok(Self {filters, shared, size, guides, bounds, readback, alignment, scale: 1.,
-            halo: beauty_halo + guide_halo, region: [0,0,size[0],size[1]]})
+        Ok(Self {filters, shared, size: film, guides, bounds, readback, alignment, scale: 1.,
+            halo: beauty_halo + guide_halo, extent: size, capacity: u64::from(size[0]) * u64::from(size[1])})
     }
 
-    fn set_region(&mut self, region: [u32; 4], scale: f32) -> Result<()> {
-        if region == self.region && scale == self.scale { return Ok(()); }
-        let width = self.size[0];
-        let height = self.size[1];
-        let [x,y,right,bottom] = region;
+    fn set_extent(&mut self, extent: [u32; 2], scale: f32) -> Result<()> {
+        if extent == self.extent && scale == self.scale { return Ok(()); }
+        let [width,height] = extent;
         let stride = width as usize * RGB_BYTES;
         let plane_size = stride * height as usize;
         for (index, filter) in self.filters.iter().enumerate() {
@@ -388,7 +404,7 @@ impl Workspace {
             if index+1 == self.filters.len() {
                 unsafe { (api.float)(filter.handle,c"inputScale".as_ptr(),scale); }
             }
-            if region == self.region {
+            if extent == self.extent {
                 if index+1 == self.filters.len() {
                     unsafe { (api.commit_filter)(filter.handle); }
                     filter.engine.check()?;
@@ -397,7 +413,7 @@ impl Workspace {
             }
             let image = |name: &CStr, plane: usize| unsafe {
                 (api.image)(filter.handle, name.as_ptr(), self.shared.oidn.handle as Handle, 3,
-                    (right-x) as usize, (bottom-y) as usize, plane*plane_size + y as usize*stride + x as usize*RGB_BYTES, RGB_BYTES, stride);
+                    width as usize, height as usize, plane*plane_size, RGB_BYTES, stride);
             };
             if index+1 == self.filters.len() {
                 image(c"color",0); image(c"output",0);
@@ -409,7 +425,7 @@ impl Workspace {
             unsafe { (api.commit_filter)(filter.handle); }
             filter.engine.check()?;
         }
-        self.region = region;
+        self.extent = extent;
         self.scale = scale;
         Ok(())
     }
@@ -424,6 +440,23 @@ pub(crate) fn entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 impl super::Stage {
+    /// Additional storage for a full frame after the shot's device slots have
+    /// been allocated. A smaller occupied rectangle can still fit at runtime.
+    pub(crate) fn sequence_workspace(&self, r: &Renderer) -> u64 {
+        if self.gpu.is_none() { return 0; }
+        let [w,h] = self.size.map(u64::from);
+        let pixels = w * h;
+        let Ok(engine) = r.denoiser.lock() else { return 0 };
+        let Some(engine) = engine.as_ref() else { return 0 };
+        let reuse = engine.gpu_workspace.as_ref().filter(|_| !self.outgrows(engine));
+        let retained = reuse.map_or(0, |workspace| workspace.capacity);
+        // Host transfer holds an OIDN buffer, packed GPU buffer and readback.
+        let copies = if engine.device.transfer == Transfer::Host { 3 } else { 1 };
+        let meter = if reuse.is_some() { 0 } else { 2 * (32 + 4 * w.div_ceil(16) * h.div_ceil(16)) };
+        packed_bytes(pixels.saturating_sub(retained), self.use_guides)
+            .saturating_mul(copies).saturating_add(meter)
+    }
+
     fn outgrows(&self, engine: &super::Engine) -> bool {
         engine.gpu_workspace.as_ref().is_none_or(|w| w.size!=self.size || w.guides!=self.use_guides)
     }
@@ -459,17 +492,20 @@ impl Stage {
     }
     /// Whether the next run allocates OIDN's filters and shared planes.
     pub(super) fn needs_workspace(&self, stage: &super::Stage, r: &Renderer) -> bool {
+        // Capacity is a high-water mark. Only a missing or incompatible
+        // workspace is known to need allocation before measuring visibility.
+        // Actual growth is handled after the bounds submission in run().
         r.denoiser.lock().is_ok_and(|engine| engine.as_ref().is_some_and(|engine| stage.outgrows(engine)))
     }
     pub(super) fn run(&self, stage: &super::Stage, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
-        samples: usize, input_scale: f32, timing: &mut Timing, segments: &mut crate::command_finish::Segments) -> Result<()> {
+        samples: usize, input_scale: f32, timing: &mut Timing, segments: &mut crate::command_finish::Segments,
+        tiles: Option<&crate::secondary_tiles::SecondaryTiles>) -> Result<()> {
         use wgpu::util::DeviceExt;
         let mut engine=r.denoiser.lock().map_err(|_| anyhow::anyhow!("OIDN engine lock poisoned"))?;
         let engine=engine.as_mut().context("OIDN runtime not initialized")?;
-        // Drain before replacing storage: a preceding view may still consume it.
-        // Same-size frames keep their filters and model scratch allocations.
-        let rebuild=stage.outgrows(engine);
-        if rebuild {
+        let allocate = |engine: &mut super::Engine, encoder: &mut wgpu::CommandEncoder,
+                        segments: &mut crate::command_finish::Segments, timing: &mut Timing,
+                        extent: [u32;2]| -> Result<()> {
             let start=std::time::Instant::now();
             let mut retired_ms=0.;
             let mut retire = || -> Result<()> {
@@ -482,7 +518,9 @@ impl Stage {
                 retired_ms+=retired.elapsed().as_secs_f64()*1000.;
                 Ok(())
             };
-            if engine.gpu_workspace.is_some() { retire()?; }
+            // Growth follows the completed bounds submission. Only a
+            // workspace from an incompatible stage can still be in use.
+            if engine.gpu_workspace.is_some() && stage.outgrows(engine) { retire()?; }
             engine.gpu_workspace=None;
             let mut first=true;
             engine.gpu_workspace=Some(r.residency.retry(
@@ -492,7 +530,7 @@ impl Stage {
                     if !first { let _=crate::gpu_memory::poll(&r.device); }
                     first=false;
                     r.errors.check()?;
-                    r.errors.health().checked(Workspace::new(r,&engine.device,stage.size,stage.use_guides))
+                    r.errors.health().checked(Workspace::new(r,&engine.device,stage.size,extent,stage.use_guides))
                 },
                 |error| {
                     if error.is::<OutOfMemory>() { return true; }
@@ -506,37 +544,73 @@ impl Stage {
             let setup_ms=(start.elapsed().as_secs_f64()*1000.-retired_ms).max(0.);
             timing.filter_ms+=setup_ms;
             crate::timing::creation(&r.device,"OIDN GPU filters","denoiser workspace",0.,setup_ms);
-        }
-        let workspace=engine.gpu_workspace.as_mut().unwrap();
+            Ok(())
+        };
         let count=stage.size[0]*stage.size[1];
-
-        for channel in 0..if stage.spectral {3} else {1} {
-        let params=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("OIDN preparation parameters"),
-            contents:bytemuck::cast_slice(&[count,samples as u32,stage.guide_alpha as u32,stage.size[0],stage.spectral as u32,channel,input_scale.to_bits(),workspace.alignment.max(128),workspace.halo,0,0,0]),usage:wgpu::BufferUsages::UNIFORM});
-        let buffers=[&params,&stage.accumulation,&stage.guides,&workspace.shared.buffer,&stage.output,&workspace.bounds];
-        let entries:Vec<_>=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect();
-        let bindings=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("OIDN preparation"),layout:&self.layout,entries:&entries});
-        let dispatch=|encoder:&mut wgpu::CommandEncoder,pipeline:&wgpu::ComputePipeline| {
+        let bindings = |workspace: &Workspace, channel: u32, origin: [u32;2], extent: [u32;2]| {
+            let params=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:Some("OIDN preparation parameters"),
+                contents:bytemuck::cast_slice(&[count,samples as u32,stage.guide_alpha as u32,stage.size[0],
+                    stage.spectral as u32,channel,input_scale.to_bits(),stage.use_guides as u32,
+                    origin[0],origin[1],extent[0],extent[1]]),
+                usage:wgpu::BufferUsages::UNIFORM});
+            let buffers=[&params,&stage.accumulation,&stage.guides,&workspace.shared.buffer,&stage.output,&workspace.bounds];
+            let entries:Vec<_>=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect();
+            r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("OIDN preparation"),layout:&self.layout,entries:&entries})
+        };
+        let dispatch=|encoder:&mut wgpu::CommandEncoder,pipeline:&wgpu::ComputePipeline, group:&wgpu::BindGroup| {
             let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("OIDN preparation"),timestamp_writes:None});
-            pass.set_pipeline(pipeline);pass.set_bind_group(0,&bindings,&[]);
+            pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[]);
             pass.dispatch_workgroups(stage.size[0].div_ceil(vork_slang::registry::DENOISE_GROUP),stage.size[1],1);
         };
+
+        // The filters report tile alignment and overlap only after commit.
+        // Bootstrap on a single pixel before allocating the measured region.
+        if stage.outgrows(engine) { allocate(engine,encoder,segments,timing,[1,1])?; }
+        let workspace=engine.gpu_workspace.as_ref().unwrap();
+        let started=std::time::Instant::now();
+        encoder.clear_buffer(&workspace.bounds, 0, None);
+        dispatch(encoder,&self.pack,&bindings(workspace,0,[0,0],[0,0]));
+        encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,16);
+        let (submission,finish)=segments.interop(r,encoder,"OIDN occupied bounds");
+        timing.finish_ms+=finish;
+        let (tx,rx) = std::sync::mpsc::channel();
+        workspace.readback.map_async(wgpu::MapMode::Read,..16,move |result| { let _=tx.send(result); });
+        r.wait(submission)?;
+        rx.recv()??;
+        let raw = *bytemuck::from_bytes::<[u32;4]>(&workspace.readback.get_mapped_range(..16));
+        workspace.readback.unmap();
+        timing.wait_ms+=started.elapsed().as_secs_f64()*1000.;
+        let (origin,extent) = crop(stage.size,raw,workspace.halo,workspace.alignment.max(128));
+        let pixels = u64::from(extent[0]) * u64::from(extent[1]);
+        if pixels > workspace.capacity {
+            // The bounds readback has retired all tile users. Allow eviction
+            // on growth without an extra submission on every cropped frame.
+            if let Some(tiles) = tiles { tiles.spend(); }
+            allocate(engine,encoder,segments,timing,extent)?;
+        }
+        let workspace=engine.gpu_workspace.as_mut().unwrap();
+        for channel in 0..if stage.spectral {3} else {1} {
+        let bindings=bindings(workspace,channel,origin,extent);
         let start=std::time::Instant::now();
         #[cfg(test)] if channel==0 {
             let color_bytes = u64::from(count)*16;
             encoder.copy_buffer_to_buffer(&stage.accumulation,0,stage.staging.as_ref().unwrap(),0,color_bytes);
             encoder.copy_buffer_to_buffer(&stage.guides,0,stage.staging.as_ref().unwrap(),color_bytes,u64::from(count)*32);
         }
-        if channel == 0 { encoder.clear_buffer(&workspace.bounds, 0, None); }
-        dispatch(encoder,&self.pack);
+        if pixels == 0 {
+            dispatch(encoder,&self.unpack,&bindings);
+            break;
+        }
+        dispatch(encoder,&self.pack,&bindings);
         {
             let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("OIDN meter"),timestamp_writes:None});
             pass.set_pipeline(&self.meter);
             pass.set_bind_group(0,&bindings,&[]);
-            pass.dispatch_workgroups(stage.size[0].div_ceil(16),stage.size[1].div_ceil(16),1);
+            pass.dispatch_workgroups(extent[0].div_ceil(16),extent[1].div_ceil(16),1);
         }
         encoder.copy_buffer_to_buffer(&workspace.bounds,0,&workspace.readback,0,workspace.bounds.size());
-        let plane_bytes = u64::from(count) * RGB_BYTES as u64;
+        let plane_bytes = pixels * RGB_BYTES as u64;
         // Later spectral passes retain the already filtered normal in OIDN.
         let planes = if !stage.use_guides { 1 } else if channel == 0 { 3 } else { 2 };
         let input_bytes = plane_bytes * planes;
@@ -564,22 +638,21 @@ impl Stage {
             rx
         });
         r.wait(submission)?;
-        let filtered = (|| -> Result<bool> {
+        let filtered = (|| -> Result<()> {
             rx.recv()??;
-            let (region, scale) = {
+            let scale = {
                 let data = workspace.readback.get_mapped_range(..);
-                let region = *bytemuck::from_bytes::<[u32;4]>(&data[16..32]);
                 let cells = bytemuck::cast_slice::<_,f32>(&data[32..]);
-                (region, super::beauty_scale(cells.iter().copied()))
+                let active = extent[0].div_ceil(16) * extent[1].div_ceil(16);
+                super::beauty_scale(cells[..active as usize].iter().copied())
             };
             workspace.readback.unmap();
-            let has_filtered_pixels = region[2] != 0;
-            if has_filtered_pixels { workspace.set_region(region, scale)?; }
+            workspace.set_extent(extent, scale)?;
             timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
             if let (Some(mapped), Some(staging)) = (mapped, &workspace.shared.staging) {
                 mapped.recv()??;
                 let start = std::time::Instant::now();
-                if has_filtered_pixels {
+                {
                     let data = staging.get_mapped_range(..input_bytes);
                     unsafe { (engine.device.api.write)(workspace.shared.oidn.handle as Handle, 0,
                         data.len(), data.as_ptr().cast()); }
@@ -592,13 +665,12 @@ impl Stage {
             for (index,filter) in workspace.filters.iter().enumerate() {
                 // Normal filtering is independent of tristimulus channel; retain
                 // its first result while albedo and beauty are repacked.
-                if !has_filtered_pixels { break; }
                 if channel>0 && stage.use_guides && index==1 {continue;}
                 unsafe { (engine.device.api.execute)(filter.handle); }
                 engine.device.check()?;
             }
             timing.filter_ms+=start.elapsed().as_secs_f64()*1000.;
-            Ok(has_filtered_pixels)
+            Ok(())
         })();
         // Synchronous OIDN execution completes writes before Vulkan reacquires
         // ownership or Metal submits the tracked read on the renderer's queue.
@@ -616,8 +688,8 @@ impl Stage {
             r.wait(submission)?;
             timing.wait_ms+=start.elapsed().as_secs_f64()*1000.;
         }
-        let has_filtered_pixels = filtered?;
-        if workspace.shared.staging.is_some() && has_filtered_pixels {
+        filtered?;
+        if workspace.shared.staging.is_some() {
             let start = std::time::Instant::now();
             let mut upload = r.queue.write_buffer_with(&workspace.shared.buffer, 0, plane_bytes.try_into()?)
                 .context("could not stage the OIDN output plane")?;
@@ -627,7 +699,7 @@ impl Stage {
             drop(upload);
             timing.upload_ms += start.elapsed().as_secs_f64() * 1000.;
         }
-        dispatch(encoder,&self.unpack);
+        dispatch(encoder,&self.unpack,&bindings);
         }
         Ok(())
     }
@@ -636,6 +708,16 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_planes_include_neighborhood_and_preserve_pooling_origin() {
+        let pixels = 3840 * 2160;
+        assert_eq!(packed_bytes(pixels, false), pixels * 12);
+        assert_eq!(packed_bytes(pixels, true), pixels * 36);
+        assert_eq!(crop([1920,1080],[0;4],96,128), ([0,0],[0,0]));
+        assert_eq!(crop([1920,1080],[1120,480,912,688],96,128), ([640,384],[384,512]));
+        assert_eq!(crop([1920,1080],[12,19,1920,1080],96,128), ([1792,896],[128,184]));
+    }
+
     #[test]
     #[ignore = "requires real CUDA/HIP/Metal GPU, Slang and pinned OIDN"]
     fn shared_images_match_gpu_host_reference_across_reuse_and_resize() -> Result<()> {
@@ -681,7 +763,7 @@ mod tests {
             for rgb in &mut color {for c in rgb.iter_mut() {*c/=scale;}}
             if spectral {for rgb in &mut color { *rgb=spectral_color(*rgb,true); }}
             let mut encoder=r.device.create_command_encoder(&Default::default());
-            stage.run(&r,&mut encoder,samples,scale,&mut Timing::default(),&mut crate::command_finish::Segments::default())?;
+            stage.run(&r,&mut encoder,samples,scale,&mut Timing::default(),&mut crate::command_finish::Segments::default(), None)?;
             let readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:None,size:(count*16) as u64,
                 usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
             encoder.copy_buffer_to_buffer(&output,0,&readback,0,(count*16) as u64);

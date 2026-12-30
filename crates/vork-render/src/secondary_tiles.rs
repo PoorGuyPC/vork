@@ -19,7 +19,8 @@ const FREE_SHARE: u64 = 4;
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Bytes per hit: ray request, transfer planes, pending state and sorted bins.
-const REQUEST_BYTES: u64 = 4 * 16;
+// Four common float4s, then optional field point, face and shading normal.
+fn request_bytes(fields: bool) -> u64 { if fields { 7 * 16 } else { 4 * 16 } }
 const PENDING_BYTES: u64 = 8 * 16;
 const BIN_BYTES: u64 = 3 * 4;
 
@@ -32,15 +33,15 @@ pub(crate) struct Storage {
 }
 impl Storage {
     /// Contained: a refusal neither fails the device nor displaces a cache.
-    fn new(device: &wgpu::Device, hits: u32, material_bins: u32) -> Option<Self> {
+    fn new(device: &wgpu::Device, hits: u32, material_bins: u32, request_bytes: u64, transfer_bytes: u64) -> Option<Self> {
         let buffer = |label, size| crate::gpu_memory::retention_buffer(device, &wgpu::BufferDescriptor {
             label: Some(label), size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
         let hits = u64::from(hits);
         Some(Self {
-            requests: buffer("secondary tile requests", hits * REQUEST_BYTES)?,
+            requests: buffer("secondary tile requests", hits * request_bytes)?,
             bins: buffer("secondary tile bins", hits * BIN_BYTES + (3 + 3 * u64::from(material_bins)) * 4)?,
-            transfer: buffer("secondary tile transfer", hits * transfer_bytes())?,
+            transfer: buffer("secondary tile transfer", hits * transfer_bytes)?,
             pending: buffer("secondary tile pending", hits * PENDING_BYTES)?,
         })
     }
@@ -48,12 +49,19 @@ impl Storage {
         for buffer in [&self.requests, &self.bins, &self.transfer, &self.pending] { buffer.destroy(); }
     }
 }
-fn transfer_bytes() -> u64 { u64::from(crate::programs::hit_transfer_planes()) * 16 }
+// During traversal, plane zero holds a possible miss and each remaining
+// plane holds two independent descriptor cursors. Material evaluation
+// reuses the entire binding after the worker has published all hits.
+fn transfer_bytes(descriptors: u32) -> u64 {
+    u64::from(crate::programs::hit_transfer_planes().max(1 + descriptors.div_ceil(2))) * 16
+}
 
 /// One tile: how many hits it holds, and its storage unless the frame graph owns it.
 #[derive(Clone)]
 pub(crate) struct Tile {
     pub(crate) hits: u32,
+    pub(crate) request_bytes: u64,
+    pub(crate) transfer_bytes: u64,
     /// Size relative to the smallest tile.
     pub(crate) growth: u32,
     pub(crate) storage: Option<Storage>,
@@ -81,6 +89,8 @@ struct Shared {
     device: wgpu::Device,
     device_memory: u64,
     smallest: u32,
+    request_bytes: u64,
+    transfer_bytes: u64,
     state: Mutex<State>,
     recording: Mutex<()>,
 }
@@ -104,11 +114,26 @@ fn growth(smallest: u32, bytes_per_hit: u64, binding_hits: u64, device_memory: u
 }
 
 impl SecondaryTiles {
-    pub(crate) fn new(device: &wgpu::Device, device_memory: u64, ledger: &Arc<crate::residency::Ledger>) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, device_memory: u64, ledger: &Arc<crate::residency::Ledger>, descriptors: u32) -> Self {
+        let mut smallest = crate::rt::smallest_secondary_tile(device);
+        if descriptors != 0 {
+            // One dispatch granule must fit even at the largest sample batch.
+            // A smaller binding is diagnosed by secondary_wavefront_buffers.
+            let minimum = crate::raster_budget::MIN_GROUPS
+                * crate::native::REFLECTIONS_HITS_COMPUTE.threads.0
+                * crate::constants::REFLECTION_BATCH_SAMPLES;
+            let limits = device.limits();
+            let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+            while smallest > minimum && u64::from(smallest) * transfer_bytes(descriptors) > binding {
+                smallest = (smallest / 2).max(minimum);
+            }
+        }
         let shared = Arc::new(Shared {
             device: device.clone(),
             device_memory,
-            smallest: crate::rt::smallest_secondary_tile(device),
+            request_bytes: request_bytes(descriptors != 0),
+            transfer_bytes: transfer_bytes(descriptors),
+            smallest,
             state: Mutex::default(),
             recording: Mutex::default(),
         });
@@ -127,8 +152,8 @@ impl SecondaryTiles {
         let tile = loop {
             if growth == 1 { break shared.smallest_tile(); }
             let hits = shared.smallest * growth;
-            if let Some(storage) = Storage::new(&shared.device, hits, material_bins) {
-                break Tile { hits, growth, storage: Some(storage) };
+            if let Some(storage) = Storage::new(&shared.device, hits, material_bins, shared.request_bytes, shared.transfer_bytes) {
+                break Tile { hits, request_bytes: shared.request_bytes, transfer_bytes: shared.transfer_bytes, growth, storage: Some(storage) };
             }
             growth /= 2;
         };
@@ -164,13 +189,13 @@ impl SecondaryTiles {
     pub(crate) fn release(&self) -> bool { self.shared.release() }
 }
 impl Shared {
-    fn smallest_tile(&self) -> Tile { Tile { hits: self.smallest, growth: 1, storage: None } }
+    fn smallest_tile(&self) -> Tile { Tile { hits: self.smallest, request_bytes: self.request_bytes, transfer_bytes: self.transfer_bytes, growth: 1, storage: None } }
 
     fn growth(&self, free: Option<u64>) -> u32 {
         let limits = self.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        growth(self.smallest, REQUEST_BYTES + PENDING_BYTES + BIN_BYTES + transfer_bytes(),
-            binding / transfer_bytes().max(PENDING_BYTES), self.device_memory, free)
+        growth(self.smallest, self.request_bytes + PENDING_BYTES + BIN_BYTES + self.transfer_bytes,
+            binding / self.transfer_bytes.max(PENDING_BYTES), self.device_memory, free)
     }
 
     /// Memory was short at the last choice and is not any more. Doubling keeps

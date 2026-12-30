@@ -9,10 +9,10 @@ measurements name their earlier revisions because they were not rerun at that ti
 ## Fixed scene and output limits
 
 For triangle ray intersections, keep coordinates within ±2^30 in object and
-world space. The renderer checks object bounds and a conservative world bound
-for host placements. Shared animated instances and computed placements can add
-a GPU transform after this check. Rescale large meshes and their placements
-together to avoid overflow when computing triangle normals.
+world space. The renderer checks evaluated object bounds and a conservative
+world bound for every published placement, including shared animated instances
+and computed placements. Rescale large meshes and their placements together
+to avoid overflow when computing triangle normals.
 
 <!-- generated-limits:start -->
 Setup allows 300 seconds per required stage and for default GPU shader warmup. Exhaustive and CPU setup allow up to 90 minutes per shader warmup stage.

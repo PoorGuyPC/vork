@@ -379,13 +379,13 @@ impl Resources {
                     eval_hits: bufs.eval_hits,
                     eval_units: s.hit_eval_units.clone(),
                     shade: gi_wf.shade.clone(),
+                    fields: gi_wf.fields.clone(),
                     continue_trace: None,
                     resolve: s.pipelines.hit_eval_gi_resolve_pipeline.get().context("secondary hit wavefront GI resolve pipeline")?.clone(),
                     prefix_bind: bufs.prefix_bind,
                     wf_bind: bufs.wf_bind,
                     args: bufs.args,
                     config_stride: bufs.config_stride,
-                    max_continue_rounds: 0,
                 });
                 let resolve_res = GiResolveResources {
                     layout: crate::rt::hit_eval_gi_resolve_layout(d),
@@ -410,7 +410,7 @@ impl Resources {
                     let mut groups = configured_budget.map_or(full_groups, |b| full_groups.min((b / 64).max(1)));
                     let max_batch_rays = batch_rays(visibility_samples);
                     let tile_pixels_for = |growth: u32| gi_wavefront.as_ref().map(|(_, _, max_hits, pixel_slots, _)| {
-                        let hits_per_pixel = if pilot { 1 } else if s.hit_mesh_emitters { 2 * max_batch_rays } else { max_batch_rays };
+                        let hits_per_pixel = if pilot { 1 } else { (1 + u32::from(s.hit_mesh_emitters) + u32::from(s.hit_field_emitters)) * max_batch_rays };
                         (max_hits / growth / hits_per_pixel).max(64).min(*pixel_slots)
                     });
                     let wf_tile_pixels = tile_pixels_for(1);

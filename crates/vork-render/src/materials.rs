@@ -1802,7 +1802,7 @@ impl<'a> TextureInstaller<'a> {
         self.file_image_color(path, srgb, Some(if srgb {::vork_scene::v2::ColorSpace::Srgb} else {::vork_scene::v2::ColorSpace::NonColor}), ImageAlpha::Data)
     }
     fn file_image_color(&mut self, path: PathBuf, srgb: bool, color_space: Option<::vork_scene::v2::ColorSpace>, alpha: ImageAlpha) -> Result<wgpu::TextureView> {
-        let request = (scene_images::Request { path, srgb, color_space }, alpha);
+        let request = (scene_images::Request { path, srgb, color_space, normal: alpha == ImageAlpha::Normal }, alpha);
         if let Some(view) = self.file_views.get(&request) {
             return Ok(view.clone());
         }
@@ -2681,6 +2681,20 @@ pub(crate) fn install_gltf_surface(
     let usd_inputs = mat.filter(|_| usd).map(crate::import::usd::texture_inputs).transpose()?.unwrap_or_default();
     b.set("geometry_opacity", &[if alpha { base[3] } else { 1. }]);
     let mut uv_sources = GltfUvSources::default();
+    let base_map = pbr.as_ref().and_then(|p| p.base_color_texture()).filter(|_| !usd && (!clay || alpha));
+    let lit = !clay && !unlit;
+    let metal_map = pbr.as_ref().and_then(|p| p.metallic_roughness_texture()).filter(|_| lit);
+    let emission_map = mat.and_then(|m| m.emissive_texture()).filter(|_| lit && !usd);
+    let normal_map = mat.and_then(|m| m.normal_texture()).filter(|_| lit && !usd);
+    // These independent inputs will all be sampled. Limit parallel work to
+    // cold sources in this material, after checking both levels of GPU reuse.
+    // Alpha coverage has a cutoff-specific plan, resolved by the tap below.
+    images.prepare_inputs(t, [
+        base_map.as_ref().filter(|_| !alpha).map(|i| (i.texture(), true, ImageAlpha::Unused)),
+        metal_map.as_ref().map(|i| (i.texture(), false, ImageAlpha::Unused)),
+        emission_map.as_ref().map(|i| (i.texture(), true, ImageAlpha::Unused)),
+        normal_map.as_ref().map(|i| (i.texture(), false, ImageAlpha::Normal)),
+    ].into_iter().flatten())?;
     let mut tap = |texture: gltf::Texture<'_>,
                    tex_coord: u32,
                    transform: Option<&serde_json::Value>,
@@ -2712,7 +2726,7 @@ pub(crate) fn install_gltf_surface(
         })
     };
     // USD binds its diffuse texture below, with the node's value transform.
-    if let Some(info) = pbr.as_ref().and_then(|p| p.base_color_texture()).filter(|_| !usd && (!clay || alpha)) {
+    if let Some(info) = base_map {
         let covering = ImageAlpha::opacity(cutoff.filter(|_| gltf_mips(&info.texture())), base[3], gltf_nearest(&info.texture()), gltf_repeat(&info.texture()));
         let base_tap = tap(
             info.texture(),
@@ -2736,7 +2750,7 @@ pub(crate) fn install_gltf_surface(
     b.set("transmission_weight", &[weight]);
     b.set("geometry_thin_walled", &[f32::from(u8::from(thin))]);
     if !clay && !unlit {
-        if let Some(info) = pbr.as_ref().and_then(|p| p.metallic_roughness_texture()) {
+        if let Some(info) = metal_map {
             let mr = tap(
                 info.texture(),
                 info.tex_coord(),
@@ -2747,7 +2761,7 @@ pub(crate) fn install_gltf_surface(
             b.bind("specular_roughness", mr, 1)?;
             b.bind("base_metalness", mr, 2)?;
         }
-        if let Some(info) = mat.and_then(|m| m.emissive_texture()).filter(|_| !usd) {
+        if let Some(info) = emission_map {
             let emission = tap(
                 info.texture(),
                 info.tex_coord(),
@@ -2757,7 +2771,7 @@ pub(crate) fn install_gltf_surface(
             )?;
             b.bind("emission_color", emission, CHANNEL_RGB)?;
         }
-        if let Some(normal) = mat.and_then(|m| m.normal_texture()).filter(|_| !usd) {
+        if let Some(normal) = normal_map {
             let normal_tap = tap(
                 normal.texture(),
                 normal.tex_coord(),
@@ -3096,6 +3110,10 @@ pub(crate) fn material_sampler(
     })
 }
 
+pub(crate) fn normal_input(input: &str) -> bool {
+    matches!(input, "geometry_normal" | "geometry_coat_normal")
+}
+
 type Imported = (
     std::sync::Arc<gltf::Document>,
     std::sync::Arc<Vec<gltf::buffer::Data>>,
@@ -3109,6 +3127,47 @@ pub(crate) struct ImportedImages {
 }
 
 impl ImportedImages {
+    fn prepare_inputs<'a>(
+        &self,
+        installer: &TextureInstaller<'_>,
+        inputs: impl Iterator<Item = (gltf::Texture<'a>, bool, ImageAlpha)>,
+    ) -> Result<()> {
+        let mut misses: Vec<&Image> = Vec::new();
+        for (texture, srgb, alpha) in inputs {
+            let (image, hash) = self.get(texture.source().index())?;
+            if !eight_bit(image.format) || image.data.get().is_some()
+                || misses.iter().any(|other| std::ptr::eq(*other, image))
+                || installer.resident_view(&(hash, srgb, alpha)).is_some()
+                || compressed_textures::Codec::new(installer.r)
+                    .plan(hash, srgb, alpha, image.width, image.height)
+                    .is_some_and(|plan| plan.cached_size().is_some())
+            {
+                continue;
+            }
+            misses.push(image);
+        }
+        if misses.len() < 2 {
+            return Ok(());
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for image in &misses[1..] {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, image.reader()?)?;
+                workers.push((image, worker));
+            }
+            let first = misses[0].data();
+            let mut errors = Vec::new();
+            if let Err(error) = first { errors.push(error); }
+            for (image, worker) in workers {
+                match worker.join().map_err(|_| anyhow::anyhow!("image decoder worker panicked"))? {
+                    Ok(data) => { let _ = image.data.set(data); }
+                    Err(error) => errors.push(error),
+                }
+            }
+            vork_scene::v2::diagnostics::joined(errors)
+        })
+    }
+
     pub(crate) fn get(&self, document_index: usize) -> Result<(&Image, blake3::Hash)> {
         let slot = self.indices.slot(document_index)
             .with_context(|| format!("missing glTF image {document_index}"))?;
@@ -3118,6 +3177,7 @@ impl ImportedImages {
 }
 
 struct ImageSource {
+    asset: PathBuf,
     inputs: crate::asset_revision::SourceFiles,
     document: std::sync::Arc<gltf::Document>,
     buffers: std::sync::Arc<Vec<gltf::buffer::Data>>,
@@ -3144,32 +3204,6 @@ impl ImageSource {
     }
 }
 
-/// One install retains the existing decoder budget across imported assets.
-/// Starting another source joins the previous group while GPU preparation continues.
-#[derive(Default)]
-pub(crate) struct ImageDecoders {
-    handles: Vec<std::thread::JoinHandle<Result<()>>>,
-}
-impl ImageDecoders {
-    pub(crate) fn finish(&mut self) -> Result<()> {
-        let mut failures = Vec::new();
-        for handle in std::mem::take(&mut self.handles) {
-            let result = handle
-                .join()
-                .unwrap_or_else(|panic| Err(crate::failure::panicked("image decoder worker", panic)));
-            if let Err(error) = result {
-                failures.push(error);
-            }
-        }
-        vork_scene::v2::diagnostics::joined(failures)
-    }
-}
-impl Drop for ImageDecoders {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
-
 /// Metadata is enough for an existing GPU mip payload. Expand lossless pixels
 /// only when an upload actually needs them, retaining the original decoder for
 /// unsupported compressed formats, cold preparation and damaged cache entries.
@@ -3184,7 +3218,8 @@ pub(crate) struct Image {
     /// Four 8-bit channels a texel, made ahead on the thread that decoded.
     rgba: std::cell::Cell<Option<Vec<u8>>>,
     source: Option<(std::sync::Arc<ImageSource>, usize, PathBuf)>,
-    pending: Option<std::sync::mpsc::Receiver<Result<gltf::image::Data>>>,
+    // External and data URIs own their bytes. Embedded views borrow the retained buffers.
+    encoded: std::cell::Cell<Option<Vec<u8>>>,
 }
 impl From<gltf::image::Data> for Image {
     fn from(data: gltf::image::Data) -> Self {
@@ -3197,7 +3232,7 @@ impl From<gltf::image::Data> for Image {
             data: std::cell::OnceCell::from(data),
             rgba: Default::default(),
             source: None,
-            pending: None,
+            encoded: Default::default(),
         }
     }
 }
@@ -3211,21 +3246,25 @@ impl Image {
         !eight_bit(self.format) && !self.float()
     }
 
+    fn reader(&self) -> Result<impl FnOnce() -> Result<gltf::image::Data> + Send + '_> {
+        let (source, index, path) = self.source.as_ref().context("missing image source")?;
+        let encoded = self.encoded.take();
+        Ok(move || {
+            if let Some(data) = read_decoded(path) {
+                return Ok(data);
+            }
+            let data = source.decode(*index, encoded.as_deref()).with_context(|| {
+                let name = source.document.images().nth(*index).map(|image| image_name(&image.source())).unwrap_or_default();
+                format!("load {} image {index} ({name}); restore a valid image or re-export the asset", source.asset.display())
+            })?;
+            let _ = write_decoded(path, &data);
+            Ok(data)
+        })
+    }
+
     fn data(&self) -> Result<&gltf::image::Data> {
         if self.data.get().is_none() {
-            let data = if let Some(pending) = &self.pending {
-                pending.recv().context("image decoder worker panicked")??
-            } else {
-                let (source, index, path) = self.source.as_ref().context("missing image source")?;
-                if let Some(data) = read_decoded(path) {
-                    data
-                } else {
-                    let data = source.decode(*index, None)?;
-                    let _ = write_decoded(path, &data);
-                    data
-                }
-            };
-            let _ = self.data.set(data);
+            let _ = self.data.set(self.reader()?()?);
         }
         Ok(self.data.get().unwrap())
     }
@@ -3399,23 +3438,20 @@ pub(crate) fn warn_gltf_extensions(document: &gltf::Document, path: &Path) {
 pub(crate) fn load_cached(
     path: &Path,
     cache: &disk_cache::Store,
-    decoders: &mut ImageDecoders,
     max_side: u32,
 ) -> Result<Imported> {
-    load_cached_selected(path, cache, decoders, max_side, None, true, None, |_| Ok(None))
+    load_cached_selected(path, cache, max_side, None, true, None, |_| Ok(None))
 }
 
 pub(crate) fn load_cached_selected(
     path: &Path,
     cache: &disk_cache::Store,
-    decoders: &mut ImageDecoders,
     max_side: u32,
     files: Option<&crate::asset_revision::SourceFiles>,
     animation: bool,
     simulated_visuals: Option<&import::SimulatedVisuals>,
     select: impl FnOnce(&gltf::Document) -> Result<Option<std::collections::BTreeSet<usize>>>,
 ) -> Result<Imported> {
-    decoders.finish()?;
     let inputs = files.cloned().unwrap_or_default();
     let gltf::Gltf { document, blob } = import::open_with_simulated_visuals(path, files, animation, simulated_visuals)?;
     warn_gltf_extensions(&document, path);
@@ -3423,6 +3459,7 @@ pub(crate) fn load_cached_selected(
     let buffers = std::sync::Arc::new(import::buffers_in(&document, Some(base), blob, &inputs)?);
     let document = std::sync::Arc::new(document);
     let source = std::sync::Arc::new(ImageSource {
+        asset: path.to_owned(),
         inputs,
         document: document.clone(),
         buffers: buffers.clone(),
@@ -3432,111 +3469,52 @@ pub(crate) fn load_cached_selected(
     let mut indices = import::ImageIndices::for_document(&document, import::ImageUse::Render);
     if let Some(selected) = select(&document)? { indices = indices.select(selected); }
     let count = indices.len();
-    // Retain the existing decoder budget. Publish source identities/headers before
-    // pixel work so installation can feed the existing GPU preparation queue.
+    // Headers and identities are the only parallel work here. Pixel requests
+    // belong to the material that consumes them after probing its caches.
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8)
         .min(count);
-    let (ready, batches) = std::sync::mpsc::channel();
-    for worker in 0..workers {
-        let warnings = crate::warnings::Collector::current();
-        let indices = indices.clone();
-        let source = source.clone();
-        let cache = cache.clone();
-        let ready = ready.clone();
-        let path = path.to_owned();
-        let handle = std::thread::spawn(move || -> Result<()> {
-            let _scope = warnings.as_ref().map(|collector| collector.enter());
-            let prepared = (worker..count).step_by(workers)
-                .map(|slot| source.document.images().nth(indices.document_index(slot)).unwrap())
-                .map(|image| {
-                    let index = image.index();
-                    let name = image_name(&image.source());
-                    let (result, notices) = crate::warnings::Notices::defer(|| {
-                        prepare_cached(image, &source, &cache)
-                            .map(|prepared| (index, prepared))
-                            .with_context(|| format!("load {} image {index} ({name}); restore a valid image or re-export the asset", path.display()))
-                    });
-                    (index, result, notices)
-                })
-                .collect::<Vec<_>>();
-            let mut errors = Vec::new();
-            let mut notices = Vec::new();
-            let prepared = prepared.into_iter().filter_map(|(index, result, image_notices)| {
-                if !image_notices.is_empty() { notices.push((index, image_notices)); }
-                match result {
-                    Ok(prepared) => Some(prepared),
-                    Err(error) => {errors.push(error); None}
-                }
-            }).collect::<Vec<_>>();
-            if let Err(error) = vork_scene::v2::diagnostics::joined(errors) {
-                let _ = ready.send((Err(error), notices));
-                return Ok(());
-            }
-            let mut metadata = Vec::with_capacity(prepared.len());
-            let mut tasks = Vec::new();
-            for (index, (image, key, task)) in prepared {
-                let pixels = task.map(|(pixels, task)| {
-                    tasks.push(task);
-                    pixels
-                });
-                metadata.push((index, image, key, pixels));
-            }
-            let _ = ready.send((Ok(metadata), notices));
-            drop(ready);
-            let mut failures = Vec::new();
-            for task in tasks {
-                let result = source
-                    .decode(task.index, Some(&task.encoded))
-                    .with_context(|| {
-                        let name = source.document.images().nth(task.index).map(|image| image_name(&image.source())).unwrap_or_default();
-                        format!("load {} image {} ({name}); restore a valid image or re-export the asset", path.display(), task.index)
-                    });
-                drop(task.encoded);
-                match result {
-                    Ok(data) => {
-                        let _ = write_decoded(&task.path, &data);
-                        let _ = task.pixels.send(Ok(data));
-                    }
-                    Err(error) => {
-                        let _ = task.pixels.send(Err(anyhow::anyhow!("{error:#}")));
-                        failures.push(error);
-                    }
-                }
-            }
-            vork_scene::v2::diagnostics::joined(failures)
-        });
-        decoders.handles.push(handle);
-    }
-    drop(ready);
     let mut images = Vec::with_capacity(count);
     let mut errors = Vec::new();
     let mut notices = Vec::new();
-    for _ in 0..workers {
-        let (batch, image_notices) = match batches.recv() {
-            Ok(batch) => batch,
-            Err(_) => {
-                decoders.finish()?;
-                bail!("image decoder returned no metadata");
-            }
-        };
-        notices.extend(image_notices);
-        let batch = match batch {
-            Ok(batch) => batch,
-            Err(error) => { errors.push(error); continue; }
-        };
-        for (index, mut image, key, pixels) in batch {
-            image.pending = pixels;
-            images.push((index, (image, key)));
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let warnings = crate::warnings::Collector::current();
+            let indices = &indices;
+            let source = &source;
+            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _scope = warnings.as_ref().map(|collector| collector.enter());
+                (worker..count).step_by(workers).map(|slot| {
+                    let index = indices.document_index(slot);
+                    let image = source.document.images().nth(index).unwrap();
+                    let name = image_name(&image.source());
+                    let (result, notices) = crate::warnings::Notices::defer(|| {
+                        prepare_cached(image, source, cache)
+                            .with_context(|| format!("load {} image {index} ({name}); restore a valid image or re-export the asset", path.display()))
+                    });
+                    (index, result, notices)
+                }).collect::<Vec<_>>()
+            })?);
         }
-    }
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => for (index, result, image_notices) in batch {
+                    if !image_notices.is_empty() { notices.push((index, image_notices)); }
+                    match result {
+                        Ok(image) => images.push((index, image)),
+                        Err(error) => errors.push(error),
+                    }
+                },
+                Err(panic) => errors.push(crate::failure::panicked("image metadata worker", panic)),
+            }
+        }
+        Ok(())
+    })?;
     notices.sort_unstable_by_key(|(index, _)| *index);
     for (_, notices) in notices { notices.replay(); }
-    if !errors.is_empty() {
-        if let Err(error) = decoders.finish() {errors.push(error);}
-        vork_scene::v2::diagnostics::joined(errors)?;
-    }
+    vork_scene::v2::diagnostics::joined(errors)?;
     images.sort_unstable_by_key(|(index, _)| *index);
     let entries = images.into_iter().map(|(_, entry)| entry).collect();
     Ok((document, buffers, ImportedImages { indices, entries }))
@@ -3557,21 +3535,6 @@ const DECODED_FORMATS: [gltf::image::Format; 10] = {
         R32G32B32A32FLOAT,
     ]
 };
-
-struct DecodeTask<'a> {
-    index: usize,
-    encoded: std::borrow::Cow<'a, [u8]>,
-    path: PathBuf,
-    pixels: std::sync::mpsc::Sender<Result<gltf::image::Data>>,
-}
-type PreparedImage<'a> = (
-    Image,
-    blake3::Hash,
-    Option<(
-        std::sync::mpsc::Receiver<Result<gltf::image::Data>>,
-        DecodeTask<'a>,
-    )>,
-);
 
 /// An image's encoded bytes and the source settings that select its decoder.
 /// glTF's URI reader gives the same percent-decoding, file and data URI
@@ -3642,18 +3605,18 @@ pub(crate) fn gltf_image_source<'a>(
     }
 }
 
-fn prepare_cached<'a>(
+fn prepare_cached(
     image: gltf::Image<'_>,
-    context: &'a std::sync::Arc<ImageSource>,
+    context: &std::sync::Arc<ImageSource>,
     cache: &disk_cache::Store,
-) -> Result<PreparedImage<'a>> {
+) -> Result<(Image, blake3::Hash)> {
     let usd = import::identity::usd_document(&context.document);
     let Some((encoded, settings)) = gltf_image_source(
         &image, &context.buffers, &context.base, &context.base, &context.inputs,
         usd,
     )? else {
         let data = decoded_data(crate::texture_source::magenta_image())?;
-        return Ok((Image::from(data), blake3::hash(b"missing-image-magenta"), None));
+        return Ok((Image::from(data), blake3::hash(b"missing-image-magenta")));
     };
     let mut key = blake3::Hasher::new();
     // The store supplies format identity. Keep source settings and encoded
@@ -3666,19 +3629,9 @@ fn prepare_cached<'a>(
     let path = cache.path("decoded-texture", 3, key);
     let (width, height, format) = image_metadata(&image.source(), &encoded, context.max_side)?;
     let usd_auto_srgb = usd && crate::texture_source::usd_auto_srgb(image_format(&image.source(), &encoded)?, &encoded)?;
-    let task = if path.is_file() {
-        None
-    } else {
-        let (pixels, receiver) = std::sync::mpsc::channel();
-        Some((
-            receiver,
-            DecodeTask {
-                index: image.index(),
-                encoded,
-                path: path.clone(),
-                pixels,
-            },
-        ))
+    let encoded = match encoded {
+        std::borrow::Cow::Owned(bytes) => Some(bytes),
+        std::borrow::Cow::Borrowed(_) => None,
     };
     Ok((
         Image {
@@ -3690,10 +3643,9 @@ fn prepare_cached<'a>(
             data: std::cell::OnceCell::new(),
             rgba: Default::default(),
             source: Some((context.clone(), image.index(), path)),
-            pending: None,
+            encoded: encoded.into(),
         },
         key,
-        task,
     ))
 }
 
@@ -3775,9 +3727,7 @@ fn missing_sampled_images_substitute_but_corrupt_images_and_ies_refuse() -> Resu
     assert!(installer.file_image(root.join("corrupt.png"), true).is_err());
     std::fs::write(root.join("mesh.gltf"), br#"{"asset":{"version":"2.0"},"images":[{"uri":"imported.png"}]}"#)?;
     let cache = disk_cache::Store::for_test(root.join("cache"));
-    let mut decoders = ImageDecoders::default();
-    let (_, _, images) = load_cached(&root.join("mesh.gltf"), &cache, &mut decoders, 1024)?;
-    decoders.finish()?;
+    let (_, _, images) = load_cached(&root.join("mesh.gltf"), &cache, 1024)?;
     assert_eq!(images.get(0)?.0.data()?.pixels, [255, 0, 255, 255]);
     assert_eq!(collector.snapshot().iter().filter(|warning| warning.code == "missing_image").count(), 3);
     std::fs::remove_dir_all(root)?;
@@ -3798,8 +3748,7 @@ fn all_imported_image_errors_are_collected() -> Result<()> {
     let path = root.join("asset.gltf");
     std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"asset":{"version":"2.0"},"images":images}))?)?;
     let cache = disk_cache::Store::for_test(root.join("cache"));
-    let mut decoders = ImageDecoders::default();
-    let error = match load_cached(&path, &cache, &mut decoders, 1024) {
+    let error = match load_cached(&path, &cache, 1024) {
         Ok(_) => anyhow::bail!("corrupt images were admitted"), Err(error) => format!("{error:#}"),
     };
     for index in 0..9 {assert!(error.contains(&format!("image {index}")), "{error}");}
@@ -3950,6 +3899,7 @@ fn cached_image_defers_pixels_and_repairs_corrupt_entries() -> Result<()> {
         gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},"images":[{"uri":"source.png"}]}"#)?
             .document;
     let source = std::sync::Arc::new(ImageSource {
+        asset: root.join("source.gltf"),
         inputs: Default::default(),
         document: std::sync::Arc::new(document),
         buffers: std::sync::Arc::new(vec![]),
@@ -3976,7 +3926,7 @@ fn cached_image_defers_pixels_and_repairs_corrupt_entries() -> Result<()> {
             data: std::cell::OnceCell::new(),
             rgba: Default::default(),
             source: Some((source.clone(), 0, path.clone())),
-            pending: None,
+            encoded: Default::default(),
         })
     };
     let image = make_image()?;
@@ -4489,7 +4439,7 @@ pub(crate) fn install_openpbr(
     }));
     let values = pack_openpbr_values(scene, name, animated, Some(attribute_names), |input, image| {
         let image_def = &scene.images[image];
-        let alpha = if matches!(input, "geometry_normal" | "geometry_coat_normal") { ImageAlpha::Normal } else {
+        let alpha = if normal_input(input) { ImageAlpha::Normal } else {
             covering.filter(|(_, picture)| image_def.file == picture.file && image_def.sampler() == picture.sampler())
                 .map_or(ImageAlpha::Data, |(alpha, _)| alpha)
         };
@@ -4719,7 +4669,7 @@ mod tests;
 
 #[cfg(test)]
 #[test]
-fn background_image_decode_preserves_pixels_cache_and_warm_laziness() -> Result<()> {
+fn only_requested_images_publish_decoded_pixels() -> Result<()> {
     let root = std::env::temp_dir().join(format!("vork-background-images-{}", std::process::id()));
     std::fs::create_dir_all(&root)?;
     let store = disk_cache::Store::for_test(root.join("cache"));
@@ -4756,12 +4706,14 @@ fn background_image_decode_preserves_pixels_cache_and_warm_laziness() -> Result<
             "asset": {"version": "2.0"}, "images": images,
         }))?,
     )?;
-    let mut decoders = ImageDecoders::default();
-    let (_, _, images) = load_cached(&path, &store, &mut decoders, crate::fuzz::MAX_SIDE)?;
+    let (_, _, images) = load_cached(&path, &store, crate::fuzz::MAX_SIDE)?;
     // Request one image; leave the others unused, as an imported material can.
     assert_eq!(images.get(3)?.0.data()?.pixels, expected[3].3);
-    drop(decoders); // Drop must join unused work and finish its cache publication.
     for (index, (_, key)) in images.entries.iter().enumerate() {
+        if index != 3 {
+            assert!(!store.path("decoded-texture", 3, *key).exists());
+            continue;
+        }
         let data = read_decoded(&store.path("decoded-texture", 3, *key))
             .context("unfinished decoded cache")?;
         assert_eq!(
@@ -4771,13 +4723,11 @@ fn background_image_decode_preserves_pixels_cache_and_warm_laziness() -> Result<
         assert_eq!(data.pixels, expected[index].3);
     }
     drop(images);
-    let mut decoders = ImageDecoders::default();
-    let (_, _, images) = load_cached(&path, &store, &mut decoders, crate::fuzz::MAX_SIDE)?;
-    decoders.finish()?;
+    let (_, _, images) = load_cached(&path, &store, crate::fuzz::MAX_SIDE)?;
     assert!(
         images.entries
             .iter()
-            .all(|(image, _)| image.pending.is_none() && image.data.get().is_none())
+            .all(|(image, _)| image.data.get().is_none())
     );
     drop(images);
     std::fs::remove_dir_all(root)?;
@@ -4786,7 +4736,7 @@ fn background_image_decode_preserves_pixels_cache_and_warm_laziness() -> Result<
 
 #[cfg(test)]
 #[test]
-fn background_image_decode_reports_unused_source_errors_at_install_barrier() -> Result<()> {
+fn pixel_errors_name_the_source_on_first_read() -> Result<()> {
     let root =
         std::env::temp_dir().join(format!("vork-background-image-error-{}", std::process::id()));
     std::fs::create_dir_all(&root)?;
@@ -4807,10 +4757,9 @@ fn background_image_decode_reports_unused_source_errors_at_install_barrier() -> 
         &path,
         br#"{"asset":{"version":"2.0"},"images":[{"uri":"broken.png"}]}"#,
     )?;
-    let mut decoders = ImageDecoders::default();
-    let (_, _, images) = load_cached(&path, &store, &mut decoders, crate::fuzz::MAX_SIDE)?;
+    let (_, _, images) = load_cached(&path, &store, crate::fuzz::MAX_SIDE)?;
     assert!(images.get(0)?.0.data.get().is_none()); // No material ever asks for these pixels.
-    let error = decoders.finish().unwrap_err().to_string();
+    let error = images.get(0)?.0.data().unwrap_err().to_string();
     assert!(
         error.contains("unused.gltf") && error.contains("image 0"),
         "{error}"

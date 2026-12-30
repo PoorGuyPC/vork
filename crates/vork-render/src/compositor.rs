@@ -288,6 +288,31 @@ pub(crate) struct SequenceTargets {
 }
 
 impl SequenceTargets {
+    fn snapshot_texture(live: &wgpu::Texture) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("sequence compositor target snapshot"),
+            size: wgpu::Extent3d {
+                width: live.width(),
+                height: live.height(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: live.format(),
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }
+    }
+
+    /// The pool starts empty for each shot. Each pending output holds
+    /// precisely one copy of these live textures and referenced buffer slices.
+    pub(crate) fn snapshot_bytes(&self) -> u64 {
+        self.textures.iter().map(|live| crate::gpu_memory::texture_bytes(&Self::snapshot_texture(live)))
+            .chain(self.buffers.iter().map(|slice| slice.size))
+            .fold(0, u64::saturating_add)
+    }
+
     pub(crate) fn new(
         s: &InstalledScene,
         deps: Dependencies,
@@ -435,20 +460,7 @@ impl SequenceSnapshot {
                 .map(|live| {
                     crate::gpu_memory::texture(
                         &r.device,
-                        &wgpu::TextureDescriptor {
-                            label: Some("sequence compositor target snapshot"),
-                            size: wgpu::Extent3d {
-                                width: live.width(),
-                                height: live.height(),
-                                depth_or_array_layers: 1,
-                            },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: live.format(),
-                            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                            view_formats: &[],
-                        },
+                        &SequenceTargets::snapshot_texture(live),
                     )
                 })
                 .collect();
@@ -895,4 +907,25 @@ fn coverage_intrinsic_accepts_wgsl_whitespace() -> Result<()> {
     })?;
     assert_eq!(slot.collect(&renderer)?.linear_rgba.unwrap(), [[0., 0., 0.5, 1.]]);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sequence_snapshot_counts_live_texture_formats_and_only_copied_slices() {
+    let (device, _) = wgpu::Device::noop(&Default::default());
+    let texture = |format| device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: 96, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format, usage: wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 4096, usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let targets = SequenceTargets {
+        textures: vec![texture(wgpu::TextureFormat::Rg32Float), texture(wgpu::TextureFormat::R32Uint)],
+        capture_ids: Vec::new(),
+        buffers: vec![BufferSlice { buffer, offset: 128, size: 768 }],
+    };
+    assert_eq!(targets.snapshot_bytes(), 96 * 16 * (8 + 4) + 768);
 }

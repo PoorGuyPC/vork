@@ -1697,9 +1697,7 @@
         // Core index 1 used to panic with one loaded image, and bind blue with two.
         for count in [1, 2] {
             std::fs::write(&path, serde_json::to_vec(&asset)?)?;
-            let mut decoders = ImageDecoders::default();
-            let (doc, _, images) = load_cached(&path, &cache, &mut decoders, 1024)?;
-            decoders.finish()?;
+            let (doc, _, images) = load_cached(&path, &cache, 1024)?;
             assert_eq!(images.entries.len(), count);
             let slots = Default::default();
             let mut installer = TextureInstaller::new(&renderer, &slots);
@@ -1760,16 +1758,11 @@
             );
             assert_eq!(count_kind(&reads, "native-decoded-texture"), 1);
         }
-        for entry in std::fs::read_dir(&cache_dir)? {
-            let path = entry?.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains(".native-decoded-texture-v"))
-            {
-                std::fs::remove_file(path)?;
-            }
-        }
+        let published = std::fs::read_dir(&cache_dir)?
+            .map(|entry| entry.map(|file| file.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(count_kind(&published, "native-decoded-texture"), 0,
+            "a block upload must not also persist the decoded source");
         {
             let mut installer = TextureInstaller::new(&renderer, &slots);
             let (result, reads) =
@@ -1786,16 +1779,6 @@
                 0,
                 "authored prepared hit must skip decoded pixel cache: {reads:?}"
             );
-            let decoded_entries = std::fs::read_dir(&cache_dir)?
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.contains(".native-decoded-texture-v"))
-                })
-                .count();
-            assert_eq!(decoded_entries, 0, "authored prepared hit must not decode pixels");
         }
 
         // 2. Non-block-aligned authored 8-bit image and 16-bit authored image:
@@ -1865,9 +1848,7 @@
             }))?,
         )?;
         {
-            let mut decoders = ImageDecoders::default();
-            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, &mut decoders, 1024)?;
-            decoders.finish()?;
+            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, 1024)?;
             let (im, key) = &images.entries[0];
             assert!(im.data.get().is_none(), "glTF image should start lazy");
             let installer = TextureInstaller::new(&renderer, &slots);
@@ -1884,9 +1865,7 @@
             assert!(im.data.get().is_some(), "glTF cold miss must decode pixels");
         }
         {
-            let mut decoders = ImageDecoders::default();
-            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, &mut decoders, 1024)?;
-            decoders.finish()?;
+            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, 1024)?;
             let (im, key) = &images.entries[0];
             assert!(im.data.get().is_none());
             let installer = TextureInstaller::new(&renderer, &slots);

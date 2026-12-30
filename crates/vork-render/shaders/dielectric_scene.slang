@@ -48,9 +48,7 @@ bool next_field_root<G:IHitGeometry>(G g,DielectricHit closest,uint2 fields,floa
             let root=field_intersection<G>(g,descriptor,object,origin,direction,cursor.minimum,maximum);
             bool nearer=root.found;
             if(nearer && closest.t>=0. && !closest.field) {
-                let field_error=surface_position_error(object,origin+direction*root.t);
-                let triangle_error=surface_position_error(closest.object,origin+direction*closest.t);
-                nearer=closest.t-root.t>length(field_error)+length(triangle_error);
+                nearer=field_precedes_triangle(object,root.t,closest.object,closest.t,origin,direction);
             }
             if(nearer) {
                 candidate.field=true;candidate.field_hit=root;candidate.t=root.t;

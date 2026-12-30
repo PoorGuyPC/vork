@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub(crate) struct Request {
     pub path: PathBuf,
     pub srgb: bool,
+    pub normal: bool,
     pub color_space: Option<::vork_scene::v2::ColorSpace>,
 }
 
@@ -50,6 +51,7 @@ impl Reader {
             path,
             srgb,
             color_space,
+            normal,
         } = request;
         let ies = path
             .extension()
@@ -95,7 +97,8 @@ impl Reader {
                     | image::ColorType::Rgba8
             ) {
                 // Authored images always preserve alpha.
-                let plan = self.codec.plan(key, *srgb, ImageAlpha::Data, width, height);
+                let usage = if *normal { ImageAlpha::Normal } else { ImageAlpha::Data };
+                let plan = self.codec.plan(key, *srgb, usage, width, height);
                 block = Some(BlockProbe {
                     width,
                     height,
@@ -115,20 +118,6 @@ impl Reader {
             decoded_bytes,
             ahead: None,
         }))
-    }
-
-    /// Whether installing the file will take its pixels: neither this scene's
-    /// last revision nor the cache of finished textures has it.
-    fn needs_pixels(&self, file: &File) -> bool {
-        let resident = self
-            .resident
-            .as_ref()
-            .is_some_and(|views| views.contains_key(&(file.key, file.srgb, ImageAlpha::Data)));
-        let finished = || {
-            let plan = file.block.as_ref().and_then(|block| block.plan.as_ref());
-            plan.is_some_and(compressed_textures::Plan::is_cached)
-        };
-        !resident && !finished()
     }
 
     fn decode(&self, file: &File) -> Result<Image> {
@@ -171,7 +160,11 @@ impl Reader {
                     )
                 }
             };
-            let _ = write_prepared_decoded(&path, &decoded.0, decoded.1);
+            // A compressed upload persists all its levels. Avoid writing a
+            // second full-resolution copy that competes with those levels.
+            if file.block.as_ref().is_none_or(|block| block.plan.is_none()) {
+                let _ = write_prepared_decoded(&path, &decoded.0, decoded.1);
+            }
             decoded
         };
         Ok(Image {
@@ -228,14 +221,24 @@ impl Shared {
                 let Some(mut file) = self.reader.open(&request)? else {
                     return Ok(None);
                 };
-                // Without dimensions we cannot charge the pixels to the queue.
-                let decode = file.decoded_bytes != 0 && self.reader.needs_pixels(&file);
-                held = file.bytes.len() + if decode { file.decoded_bytes } else { 0 };
+                let resident = self.reader.resident.as_ref().is_some_and(|views| {
+                    views.contains_key(&(file.key, file.srgb, if request.normal { ImageAlpha::Normal } else { ImageAlpha::Data }))
+                });
+                let prepare = file.decoded_bytes != 0 && !resident;
+                let plan = file.block.as_mut().and_then(|block| block.plan.as_mut());
+                let cached = plan.and_then(|plan| plan.cached_size().map(|size| (plan, size)));
+                // Charge the mapping before faulting in any pages. On a stale
+                // or corrupt hit leave the normal installer fallback in charge.
+                held = file.bytes.len() + if prepare {
+                    cached.as_ref().map_or(file.decoded_bytes, |(_, size)| *size)
+                } else { 0 };
                 if !self.reserve(&request, held) {
                     held = 0;
                     return Ok(None);
                 }
-                if decode {
+                if let Some((plan, _)) = cached.filter(|_| prepare) {
+                    plan.read_ahead();
+                } else if prepare {
                     let (image, notices) = crate::warnings::Notices::defer(|| {
                         self.reader.decode(&file).and_then(Image::into_rgba)
                     });
@@ -391,6 +394,7 @@ mod tests {
                 Request {
                     path,
                     srgb: true,
+                    normal: false,
                     color_space: None,
                 }
             })
@@ -462,6 +466,7 @@ mod tests {
             let request = Request {
                 path: dir.path().join(name),
                 srgb: true,
+                normal: false,
                 color_space: None,
             };
             ahead

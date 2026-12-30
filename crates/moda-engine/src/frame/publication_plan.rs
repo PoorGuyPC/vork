@@ -116,9 +116,7 @@ fn coverage_storage(
                 && r.shift_y <= max.saturating_mul(2)
         });
         let (words, viewport, projection) = frame_projection(coverage, None, region, width, height);
-        let scale = (f64::from(words[0]).abs() * f64::from(viewport[2]))
-            .max(f64::from(words[5]).abs() * f64::from(viewport[3]))
-            * 0.5;
+        let scale = mask_pixel_scale(&words, viewport);
         let (white, placements) = coverage_layout(
             &coverage.masks,
             scale,

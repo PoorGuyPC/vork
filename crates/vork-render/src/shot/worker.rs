@@ -2007,8 +2007,7 @@ impl InstalledScene {
                     old
                 } else { &before.materials[name] };
                 if old.program == "std/camera" && material.program == old.program {
-                    if !camera_updates || installed.edit_animated_inputs.contains_key(name) || old.inputs.keys().chain(material.inputs.keys())
-                        .any(|k| old.inputs.get(k) != material.inputs.get(k) && !super::view::IN_PLACE_OPTICS.contains(&k.as_str())) {
+                    if !camera_updates || installed.edit_animated_inputs.contains_key(name) {
                         return Ok(ValueEdit::Reinstall("camera program or evaluation dependencies changed"));
                     }
                     let inputs = material.inputs.iter().map(|(k,v)| Ok((k.clone(),serde_json::to_value(v)?)))
@@ -2140,8 +2139,8 @@ impl InstalledScene {
                 let node = &mut proposed[installed.camera_programs[*id].node];
                 let state = node.camera.as_mut().unwrap();
                 state.words.clone_from(words);
-                for &[w,h] in installed.camera_views.get(&node.node.name).into_iter().flatten() {
-                    state.calibration(w as f32/h as f32)?;
+                if !installed.camera_optics_fit(node, *id)? {
+                    return Ok(ValueEdit::Reinstall("camera raster aperture admission changed"));
                 }
             }
             match installed.camera_view_proofs(&proposed)? {
@@ -2150,6 +2149,27 @@ impl InstalledScene {
             }
         }
         Ok(ValueEdit::Write(Updates { rebind: None, topology: None, motion: None, nodes, bindings, optics, poses, object_poses, camera_exterior, source: None, enclosure }))
+    }
+
+    /// Static stock bindings only. Raster approximation erases aperture from
+    /// the projection certificate, so use the same raw program analysis as
+    /// transport admission before retaining its decision and diagnostics.
+    pub(crate) fn camera_optics_fit(&self, node: &crate::install::EvalNode, id: usize) -> Result<bool> {
+        let camera = node.camera.as_ref().context("installed camera has no state")?;
+        let old = &self.camera_programs[id].words;
+        let raster_change = !self.render.settings.integrator.is_path() && *old != camera.words;
+        for &[w, h] in self.camera_views.get(&node.node.name).into_iter().flatten() {
+            let aspect = w as f32 / h as f32;
+            camera.calibration(aspect)?;
+            if raster_change {
+                let aperture = |words: &[u32]| {
+                    let fixed = camera.program.inputs.varying_words(words, &Default::default());
+                    crate::camera_program::physical_aperture(node, &fixed, aspect)
+                };
+                if aperture(old)? != aperture(&camera.words)? { return Ok(false); }
+            }
+        }
+        Ok(true)
     }
 
     /// Recheck the installation choices that depend on camera placement and optics
@@ -6839,10 +6859,34 @@ mod tests {
         assert_eq!(orbit["install_reused"], true, "first orbit from scene camera must reuse install: {orbit}");
         assert_eq!(camera()?, "~view");
 
+        // Keep the pose fixed. Crossing the sphere with the near plane
+        // must change the picture even though the installation survives.
+        let visible = std::fs::read(dir.path().join("look.png"))?;
+        for (near, far, projection) in [(6., 1e6, "persp"), (0.1, 2., "persp"), (0.1, 2., "ortho")] {
+            shot.view = Some(serde_json::from_value(json!({
+                "translation": [1.0, 0.5, 3.8],
+                "rotation": {"euler": [-0.1, 0.25, 0.0]},
+                "clip_start": near, "clip_end": far, "projection": projection
+            }))?);
+            let (edited, _) = worker.render(shot.clone())?;
+            assert_eq!(edited["install_reused"], true, "{edited}");
+            assert_ne!(std::fs::read(dir.path().join("look.png"))?, visible);
+        }
+
         shot.view = None;
-        let (restored, _) = worker.render(shot)?;
+        let (restored, _) = worker.render(shot.clone())?;
         assert_eq!(restored["install_reused"], true, "returning to scene camera must reuse install: {restored}");
         assert_eq!(camera()?, "cam");
+
+        // The raster approximation hides the physical aperture from the
+        // projected image, but enabling it still requires a new notice.
+        shot.view = Some(serde_json::from_value(json!({
+            "translation": [0., 0., 4.], "rotation": [0., 0., 0., 1.],
+            "use_dof": true, "focus_distance": 4.
+        }))?);
+        let (aperture, _) = worker.render(shot)?;
+        assert!(aperture["warnings"].as_array().unwrap().iter()
+            .any(|w| w["requested"]["feature"] == "physical aperture"), "{aperture}");
         worker.close();
         Ok(())
     }
@@ -6870,7 +6914,8 @@ mod tests {
                 no_write: true,
                 profile: Some(profile.clone()),
                 view: Some(serde_json::from_value(json!({
-                    "translation":[x,0.,4.], "rotation":[0.,0.,0.,1.]
+                    "translation":[x,0.,4.], "rotation":[0.,0.,0.,1.],
+                    "clip_start": 0.1 + x, "clip_end": 100. + x
                 }))?),
                 ..Default::default()
             })?;

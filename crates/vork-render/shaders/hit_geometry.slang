@@ -441,8 +441,19 @@ public Varying hit_varying<let load_attributes:bool=true>(HitTriangle t, float3 
     let tangent=t.c[0].TANGENT.xyz*b.x+t.c[1].TANGENT.xyz*b.y+t.c[2].TANGENT.xyz*b.z;
     let tag=t.c[0].TANGENT.w;
     o.world=hit_point(t,b);
+#ifdef VORK_PRECISE_HIT_POSITION
+    // Like world position, these material inputs cross the callable boundary.
+    // A single changed bit can switch the face of a box projection or the
+    // lattice cell of a high-frequency procedural.
+    precise float3 rest=t.c[0].rest*b.x+t.c[1].rest*b.y+t.c[2].rest*b.z;
+    precise float3 local_normal=t.c[0].NORMAL*b.x+t.c[1].NORMAL*b.y+t.c[2].NORMAL*b.z;
+    precise float3 world_normal=mul(local_normal,t.normal_matrix);
+    o.rest=rest;
+    o.NORMAL=world_normal;
+#else
     o.rest=t.c[0].rest*b.x+t.c[1].rest*b.y+t.c[2].rest*b.z;
     o.NORMAL=mul(t.c[0].NORMAL*b.x+t.c[1].NORMAL*b.y+t.c[2].NORMAL*b.z,t.normal_matrix);
+#endif
     o.NORMAL=winding_normal(o.NORMAL,mul(t.face,t.normal_matrix));
     o.TANGENT=mul(float4(tangent.xyz,0.),model).xyz;
     o.object=t.object;o.position=float4(0.,0.,0.,1.);o.previous_clip=float4(0.,0.,0.,1.);

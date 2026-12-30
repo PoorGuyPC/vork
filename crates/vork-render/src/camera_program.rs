@@ -738,6 +738,15 @@ pub(crate) struct CameraTransport {
     pub reasons: Vec<(&'static str, String)>,
 }
 
+pub(crate) fn physical_aperture(node: &EvalNode, words: &[Option<u32>], aspect: f32) -> Result<bool> {
+    let state = node.camera.as_ref().context("camera program installed")?;
+    let focus = match node.node.kind {
+        NodeKind::Camera { focus_object: Some(_), .. } => None,
+        _ => Some(state.focus),
+    };
+    state.program.aperture_possible(&programs::abi(), words, aspect, focus)
+}
+
 /// Views inherit transport settings. Check every reachable aspect before choosing transport.
 pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_time: impl Into<vork_time::Request>, opened: &crate::footage::Opened, image_order: &[String], suppress_camera_cuts: bool) -> Result<CameraTransport> {
     let mut placements = BTreeMap::new();
@@ -753,14 +762,13 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
     let mut uncalibrated=false;
     let check_aperture = !scene.render.settings.integrator.is_path();
     let mut reasons=Vec::new();
-    install_with_analysis(r,scene,&mut nodes,base,&views,&placements,|node,placement,p,varying,aspect,calibrated,non_rgb_unit_rays| {
+    install_with_analysis(r,scene,&mut nodes,base,&views,&placements,|node,placement,_,varying,aspect,calibrated,non_rgb_unit_rays| {
         let name = placement.label();
         if non_rgb_unit_rays {
             if scene.render.settings.approximate_path_looks && check_aperture {
                 crate::raster_admission::warn_node("camera sensor, spectral or ray-weight programs", placement, "drawn with RGB unit-weight rays");
             } else { reasons.push(("camera sensor, spectral or ray-weight programs", name.clone())); }
         }
-        let state=node.camera.as_ref().unwrap();
         if !calibrated {
             if scene.render.settings.approximate_path_looks && check_aperture {
                 crate::raster_admission::warn_camera_fallback(placement, None);
@@ -768,14 +776,11 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
                 uncalibrated=true;
                 reasons.push(("cameras without a projective calibration", name));
             }
-        } else if check_aperture {
-            let focus=if matches!(node.node.kind,NodeKind::Camera {focus_object:Some(_),..}) {None} else {Some(state.focus)};
-            if p.program.aperture_possible(&programs::abi(),varying,aspect,focus)? {
-                if scene.render.settings.approximate_path_looks {
-                    crate::raster_admission::warn_node("physical aperture", placement, "rendered as a pinhole");
-                } else {
-                    reasons.push(("a physical aperture outside previs", name));
-                }
+        } else if check_aperture && physical_aperture(node, varying, aspect)? {
+            if scene.render.settings.approximate_path_looks {
+                crate::raster_admission::warn_node("physical aperture", placement, "rendered as a pinhole");
+            } else {
+                reasons.push(("a physical aperture outside previs", name));
             }
         }
         Ok(())

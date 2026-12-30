@@ -59,6 +59,22 @@ fn implicit_cell_isolates_multiple_crossings_and_gradients() -> Result<()> {
 import implicit_cell;
 import implicit_grid;
 import implicit_normal;
+import field_crossings;
+// One descriptor starts farther away. Both have a root at one.
+struct OrderedFields : ICrossingSource {{
+    uint count() {{ return 3u; }}
+    bool eligible(uint i) {{ return i!=2u; }}
+    float minimum() {{ return 0.; }}
+    CrossingReply first(uint i,float start) {{
+        if(start>1.) return crossing_miss();
+        let t=i==1u && start==0. ? 0. : 1.;
+        return crossing_reply(i,10u+i,t,float3(1.,2.,3.),float3(0.,0.,1.),float3(0.,1.,0.));
+    }}
+    bool advance(uint i,uint consumed,float t,out float start) {{
+        start=t+.01;
+        return consumed<2u;
+    }}
+}};
 struct Case {{float4 low;float4 high;float4 start;float4 end;}};
 struct Grid : IImplicitGrid {{
     bool accelerated;
@@ -94,6 +110,7 @@ struct SphereGrid : IImplicitGrid {{
 }};
 [[vk::binding(0,0)]] StructuredBuffer<Case> cases;
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> results;
+[[vk::binding(2,0)]] RWStructuredBuffer<float4> cursors;
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
     if(id.x>={count}u) return;
     let input=cases[id.x];
@@ -134,6 +151,16 @@ struct SphereGrid : IImplicitGrid {{
     results[4u*{count}u+id.x]=float4(skipped.gradient,skipped.valid ? (skipped.found ? skipped.distance : -1.) : -2.);
     results[5u*{count}u+id.x]=float4(dense.gradient,dense.valid ? (dense.found ? dense.distance : -1.) : -2.);
     if(id.x==0u) {{
+        OrderedFields fields={{}};
+        var cursor=crossing_miss().key();
+        TransferCursors storage={{cursors,1u,0u}};
+        for(uint j=0u;j<4u;j++) {{
+            let reply=next_crossing(fields,cursor,storage);
+            cursor=reply.key();
+            results[6u*{count}u+5u+j]=reply.found()
+                ? float4(cursor.t,float(reply.geometric.w),asfloat(reply.geometric.z),asfloat(reply.shading.y))
+                : float4(-1.);
+        }}
         FullGrid full;
         let entry=vork_device_call_implicit_grid_hit(full,0.,float3(-2.,0.,0.),float3(2.,0.,0.),0.,4.);
         let exit=vork_device_call_implicit_grid_hit(full,0.,float3(0.),float3(0.,0.,4.),0.,4.);
@@ -159,13 +186,15 @@ struct SphereGrid : IImplicitGrid {{
 }}
 "#, count=cases.len());
     let d = &renderer.device;
-    let entries: Vec<_> = (0..2).map(|binding| pipelines::buffer_entry(binding,
+    let entries: Vec<_> = (0..3).map(|binding| pipelines::buffer_entry(binding,
         wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage {read_only: binding==0})).collect();
     let (pipeline,errors) = medium::test_loop_pipeline(&renderer, &source, &medium::Native::default(), &entries, (64,1,1))?;
     use wgpu::util::DeviceExt;
     let input = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("implicit cell cases"), contents: bytemuck::cast_slice(&cases), usage: wgpu::BufferUsages::STORAGE,
     });
+    let cursors = d.create_buffer(&wgpu::BufferDescriptor {label: None, size: 3*16,
+        usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false});
     let bytes = (cases.len()*144) as u64;
     let output = d.create_buffer(&wgpu::BufferDescriptor {label: None, size: bytes,
         usage: wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false});
@@ -175,7 +204,8 @@ struct SphereGrid : IImplicitGrid {{
         layout: &pipeline.get_bind_group_layout(0), entries: &[
             wgpu::BindGroupEntry {binding: 0, resource: input.as_entire_binding()},
             wgpu::BindGroupEntry {binding: 1, resource: output.as_entire_binding()},
-            crate::entry(2,errors.as_entire_binding()),
+            crate::entry(2,cursors.as_entire_binding()),
+            crate::entry(3,errors.as_entire_binding()),
         ]});
     let mut encoder = d.create_command_encoder(&Default::default());
     {let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -190,6 +220,10 @@ struct SphereGrid : IImplicitGrid {{
     renderer.errors.check()?;
     let mapped = readback.get_mapped_range(..);
     let results: &[[f32;4]] = bytemuck::cast_slice(&mapped);
+    let start = 6 * cases.len() + 5;
+    assert_eq!(&results[start..start + 4], &[
+        [0., 11., 1., 1.], [1., 10., 1., 1.], [1., 11., 1., 1.], [-1.; 4],
+    ], "resuming across fields must preserve zero, ties and both normals");
     for (i,sequence) in sequences.iter().enumerate() {
         let state=results[8*cases.len()+i];
         assert_eq!(state,[sequence.len() as f32,1.,1.,0.],"ordered root cursor {i}: {state:?}");
@@ -531,5 +565,79 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Metal/Vulkan and pinned Slang"]
+fn secondary_field_cursor_reuse() -> Result<()> {
+    let r = Renderer::new()?;
+    let d = &r.device;
+    let storage = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 2*65*16, mapped_at_creation: false,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
+    let entries = [pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE,
+        wgpu::BufferBindingType::Storage {read_only:false})];
+    let source = r#"
+import field_crossings;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> cursors;
+struct Layers : ICrossingSource {
+    uint count() { return 2u; }
+    bool eligible(uint i) { return true; }
+    float minimum() { return 0.; }
+    CrossingReply first(uint i,float start) {
+        if(start>=64.) return crossing_miss();
+        return crossing_reply(i,17u+i,start,float3(start,float(i),-1.),
+            float3(0.,0.,-1.),float3(0.6,0.,-0.8));
+    }
+    bool advance(uint i,uint consumed,float t,out float start) {
+        start=t+1.;
+        return consumed==uint(t);
+    }
+};
+[shader("compute")][numthreads(64,1,1)]
+void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let slot=id.x;
+    if(slot>=65u) return;
+    TransferCursors storage={cursors,65u,slot};
+    for(uint pass=0u;pass<3u;pass++) {
+        Layers layers={};
+        var cursor=crossing_miss().key();
+        for(uint j=0u;j<128u;j++) {
+            let reply=next_crossing(layers,cursor,storage);
+            cursor=reply.key();
+            if(cursor.index!=(j&1u) || cursor.t!=float(j/2u) ||
+               reply.geometric.w!=17u+(j&1u) ||
+               any(asfloat(reply.point.xyz)!=float3(cursor.t,float(j&1u),-1.)) ||
+               any(asfloat(reply.geometric.xyz)!=float3(0.,0.,-1.)) ||
+               any(asfloat(reply.shading.xyz)!=float3(0.6,0.,-0.8))) { return; }
+        }
+        if(next_crossing(layers,cursor,storage).found()) return;
+    }
+    cursors[slot]=float4(1.);
+}"#;
+    let kernel = medium::test_pipeline_defines(&r,source,&medium::Native::default(),&entries,(64,1,1),&[])?;
+    let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label:None, layout:&kernel.get_bind_group_layout(0),
+        entries:&[crate::entry(0,storage.as_entire_binding())]});
+    let read=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:65*16,
+        usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+    let mut encoder=d.create_command_encoder(&Default::default());
+    {
+        let mut pass=encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&kernel);
+        pass.set_bind_group(0,&bind,&[]);
+        pass.dispatch_workgroups(2,1,1);
+    }
+    encoder.copy_buffer_to_buffer(&storage,0,&read,0,65*16);
+    let submission=r.queue.submit([encoder.finish()]);
+    let (tx,rx)=std::sync::mpsc::channel();
+    read.slice(..).map_async(wgpu::MapMode::Read,move |v| {let _=tx.send(v);});
+    r.device.poll(wgpu::PollType::Wait {submission_index:Some(submission),timeout:None})?;
+    rx.recv()??;
+    let mapped=read.slice(..).get_mapped_range();
+    assert!(bytemuck::cast_slice::<_,f32>(&mapped).iter().all(|&v|v==1.));
+    r.errors.check()?;
     Ok(())
 }

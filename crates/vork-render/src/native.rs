@@ -1298,6 +1298,18 @@ import bsdf;
 
         let refl_base = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
         let refl_shade_defs = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_HIT_PREPARED", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
+        let mut field_defs = refl_base;
+        field_defs[0] = "-DVORK_FIELD_OUTLINE";
+        check_compute("gi_wf_fields_test", r#"
+            import vork_constants; import variant; import gi_ray; import hit_eval_wavefront; import surface; import frame;
+            [shader("compute")][numthreads(64,1,1)]
+            void gi_wf_fields_test(uint3 gid : SV_DispatchThreadID) { gi_fields_worker<Unspecialized, NoPrograms>(gid); }
+        "#, "gi_wf_fields_test", "gi_ray", &field_defs, gi_groups)?;
+        check_compute("refl_wf_fields_test", r#"
+            import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import surface; import frame;
+            [shader("compute")][numthreads(64,1,1)]
+            void refl_wf_fields_test(uint3 gid : SV_DispatchThreadID) { reflections_fields<Unspecialized, NoPrograms>(gid); }
+        "#, "refl_wf_fields_test", "reflections_hits", &field_defs, refl_groups)?;
         check_compute("refl_wf_trace_test", r#"
             import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import surface; import frame;
             [shader("compute")][numthreads(64,1,1)]

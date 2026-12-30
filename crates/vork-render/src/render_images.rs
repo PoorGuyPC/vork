@@ -111,9 +111,19 @@ pub(crate) struct InstalledImageRender {
     pub level_zero: wgpu::TextureView,
     mips: materials::MipChain,
     time_dependent: bool,
+    pub(crate) varying: bool,
+    pub(crate) shutter_stream: Option<u32>,
 }
 
 impl InstalledImageRender {
+    fn sampling(&self, open: bool) -> (u32, u32) {
+        if open && self.shutter_stream.is_some() {
+            (1, 1)
+        } else {
+            (self.exposure_samples, self.visibility_samples)
+        }
+    }
+
     pub(crate) fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
@@ -148,6 +158,33 @@ impl InstalledImageRender {
     }
 }
 
+/// Evaluated storage is needed even for constant aims and focus points.
+/// Follow the pose solver's dependency order so an unrelated track doesn't
+/// turn those constraints into motion. Imported clips and clock gates can
+/// animate nodes without a named transform track.
+fn pose_dependencies(s: &InstalledScene) -> Vec<bool> {
+    if s.animation.has_clocks() || !s.assets.is_empty() {
+        return s.nodes.iter().map(|node| node.dynamic).collect();
+    }
+    let tracked: std::collections::HashSet<_> = s.animation.targets().filter_map(|target| {
+        if let v2::TrackTarget::Node { node, .. } = target { Some(node.as_str()) } else { None }
+    }).collect();
+    let mut moving = vec![false; s.nodes.len()];
+    // Without aims or rigs the solver uses the original parent-first order.
+    for index in 0..s.nodes.len() {
+        let i = s.targets.order.get(index).copied().unwrap_or(index);
+        let node = &s.nodes[i];
+        moving[i] = tracked.contains(node.node.name.as_str())
+            || node.parent.is_some_and(|parent| moving[parent])
+            || s.targets.aims[i].and_then(|aim| aim.node()).is_some_and(|target| moving[target])
+            || !s.targets.rig_dependencies[i].is_empty();
+    }
+    for &(camera, target) in &s.targets.focus {
+        moving[camera] |= moving[target];
+    }
+    moving
+}
+
 pub(crate) fn plan(
     input: &v2::Scene,
     s: &InstalledScene,
@@ -157,6 +194,7 @@ pub(crate) fn plan(
     if order.is_empty() {
         return Ok(Vec::new());
     }
+    let motion = pose_dependencies(s);
     let pipeline = publication_pipeline(r);
     let (mip_pipelines,mip_sampler)=materials::mip_resources(r);
     order
@@ -218,6 +256,15 @@ pub(crate) fn plan(
             Ok(InstalledImageRender {
                 name: name.clone(),
                 time_dependent,
+                varying: time_dependent || s.compute.is_some() || s.environment.animated()
+                    || s.animation.has_material_bindings() || s.plan.deform
+                    || s.footage.values().any(|source| source.per_sample)
+                    // Environment lights are sampled separately from LightPlan.
+                    || s.environment.node.is_some_and(|i| motion[i])
+                    || motion[camera]
+                    || s.dynamic_objects.iter().any(|&i| objects[i] || ray_surfaces || shadows)
+                    || s.light_plan.nodes.iter().zip(&lights).any(|(&i, &included)| included && motion[i]),
+                shutter_stream: None,
                 camera,
                 settings, exposure_samples, visibility_samples,
                 draws,
@@ -295,7 +342,10 @@ pub(crate) fn subset(s: &InstalledScene, root: Option<&str>) -> Result<Subset> {
 }
 
 pub(crate) struct CaptureView {
+    #[cfg(test)]
+    pub(crate) publications: usize,
     separate_controls: bool,
+    instantaneous: bool,
     pub(crate) view: crate::view::ViewState,
     uniforms: wgpu::Buffer,
     sampled_uniforms: Vec<Uniform>,
@@ -308,6 +358,7 @@ impl CaptureView {
         shared: &mut FrameSlot,
         desc: &crate::views::ViewDesc,
         image: &InstalledImageRender,
+        open: bool,
     ) -> Result<Self> {
         let subset = Subset {
             draws: image.draws.clone(),
@@ -334,11 +385,13 @@ impl CaptureView {
                 output: Some(&shared.output),
             },
             Some(&subset),
+            image.sampling(open),
         )?;
         // Use the same nominal camera sample as the main view, independent
         // of scene materials, light throughput and volume scattering.
         let separate_controls = image.settings.settings.integrator.is_path() && desc.outputs.controls();
-        let uniform_count = view.sample_count + usize::from(separate_controls);
+        let instantaneous = open && image.shutter_stream.is_some();
+        let uniform_count = view.sample_count + usize::from(separate_controls || instantaneous);
         let uniforms = crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some("capture sample uniforms"),
             size: uniform_count as u64 * std::mem::size_of::<Uniform>() as u64,
@@ -347,7 +400,10 @@ impl CaptureView {
         });
         let camera_selections = view.camera_cull.sample_values(&r.device, view.sample_count as u32);
         Ok(Self {
+            #[cfg(test)]
+            publications: 0,
             separate_controls,
+            instantaneous,
             sampled_uniforms: Vec::with_capacity(uniform_count),
             view,
             uniforms,
@@ -435,6 +491,13 @@ impl CaptureView {
                     &mut frame.changes, values, sample as u32);
             }
         }
+        if self.instantaneous {
+            // Lighting and coverage use the global stratum. Resolve publishes
+            // one instantaneous result for the parent to weight exactly once.
+            let mut publication = self.sampled_uniforms[0];
+            publication.temporal[..3].copy_from_slice(&[0., 1., 1.]);
+            self.sampled_uniforms.push(publication);
+        }
         if self.separate_controls {
             let mut controls = self.sampled_uniforms[0];
             controls.integrator[0] = 1;
@@ -520,9 +583,18 @@ impl CaptureView {
             };
             let view = &*frame;
             let mut noisy_saved = false;
+            let mut resolving = false;
             for step in &view.steps {
                 if nominal && step.pass != crate::graph::Pass::Path { continue; }
                 if bits.runs(step.run) {
+                    if self.instantaneous && !resolving && matches!(step.pass,
+                        crate::graph::Pass::PostSource | crate::graph::Pass::Resolve | crate::graph::Pass::AovResolve)
+                    {
+                        let at = std::mem::offset_of!(Uniform, temporal) as u64;
+                        encoder.copy_buffer_to_buffer(&self.uniforms, std::mem::size_of::<Uniform>() as u64 + at,
+                            &frame.uniform, at, 16);
+                        resolving = true;
+                    }
                     if step.pass == crate::graph::Pass::Denoise {
                         if let Some(raw) = &view.post.noisy_accumulation {
                             encoder.copy_buffer_to_buffer(&view.post.accumulation, 0, raw, 0, raw.size());
@@ -530,7 +602,7 @@ impl CaptureView {
                         }
                         if let Some(stage) = &view.post.reconstruction { stage.encode(encoder,None); }
                         if let Some(stage) = &view.post.denoiser {
-                            stage.run(renderer, encoder, view.sample_count, 1., denoise_timing, segments)?;
+                            stage.run(renderer, encoder, view.sample_count, 1., denoise_timing, segments, None)?;
                         }
                     } else {
                         if step.pass == crate::graph::Pass::Resolve && noisy_saved
@@ -543,6 +615,8 @@ impl CaptureView {
                 }
             }
         }
+        #[cfg(test)]
+        { self.publications += 1; }
         image.publish(encoder,frame.publication.as_ref().expect("image publication installed"),
             [frame.width,frame.height],last.then_some((queries,timing::query("images")+1)));
         Ok(())

@@ -183,3 +183,23 @@ fn every_size_is_compressed() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn read_ahead_keeps_verified_mips_across_eviction() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let codec = Codec {
+        cache: disk_cache::Store::for_test(dir.path().to_owned()),
+        largest: u64::MAX,
+    };
+    let mut plan = codec.plan(blake3::hash(b"test"), false, ImageAlpha::Data, 8, 8).unwrap();
+    disk_cache::write(&plan.path, b"short")?;
+    plan.read_ahead();
+    assert!(plan.ahead.is_none());
+    let bytes = vec![42; plan.expected];
+    disk_cache::write(&plan.path, &bytes)?;
+    assert_eq!(plan.cached_size(), Some(bytes.len()));
+    plan.read_ahead();
+    std::fs::remove_file(&plan.path)?;
+    assert_eq!(plan.ahead.as_deref(), Some(bytes.as_slice()));
+    Ok(())
+}

@@ -4265,7 +4265,6 @@ fn view_renders_match_camera_nodes_and_move_without_installing() {
         assert_eq!(session.open(1, &base, root.path())["ok"], true);
         let plain = session.send(render(2));
         let authored = read_rgba8(&mut session, &plain);
-        let mut replies = Vec::new();
         for (i, camera) in cameras.iter().enumerate() {
             let mut request = render(3 + i as u32);
             request["view"] = camera.clone();
@@ -4276,16 +4275,12 @@ fn view_renders_match_camera_nodes_and_move_without_installing() {
                 reply["reuse"], reply["installs"], reply["timing"]["install_ms"], reply["timing"]["wall_ms"]);
             assert!(mean < 0.05 && max <= 2, "{profile} view {i}: mean {mean} max {max} against the camera node");
             assert_ne!(pixels, authored, "{profile} view {i} drew the authored camera");
-            replies.push(reply);
+            // The plain render installed a dormant view. Its first use, the move
+            // and zoom, and the switch to ortho all fit this installation.
+            assert_eq!(reply["reuse"], "updated", "{profile} view {i}: {reply}");
+            assert_eq!(reply["install_reused"], true, "{profile} view {i}: {reply}");
+            assert_eq!(reply["installs"], plain["installs"], "{profile} view {i}: {reply}");
         }
-        // The first view installs once; moving and zooming it is an in-place edit; a
-        // projection change installs again, as the same edit to a camera node would.
-        assert_eq!(replies[0]["reuse"], "reinstalled", "{profile}: {}", replies[0]);
-        assert_eq!(replies[0]["installs"], plain["installs"].as_u64().unwrap() + 1, "{profile}");
-        assert_eq!(replies[1]["reuse"], "updated", "{profile}: {}", replies[1]);
-        assert_eq!(replies[1]["install_reused"], true, "{profile}: {}", replies[1]);
-        assert_eq!(replies[1]["installs"], replies[0]["installs"], "{profile}: {}", replies[1]);
-        assert_eq!(replies[2]["reuse"], "reinstalled", "{profile}: {}", replies[2]);
         // The open document never contained the view: drawing it again needs no open.
         let again = session.send(render(7));
         assert_repeat_render_matches(profile, &read_rgba8(&mut session, &again), &authored);

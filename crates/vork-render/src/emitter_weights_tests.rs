@@ -336,7 +336,11 @@ struct Geometry : IHitGeometry {
         let sample=emitter_mesh_sample<Geometry>(Geometry(support),0u,float3(1.,.25,.75),i,distribution);
         let pdf=emitter_mesh_probability<Geometry>(Geometry(support),0u,sample.instance,sample.primitive,distribution);
         let triangle=float(sample.primitive+(sample.instance==0u ? 0u : 1u));
-        result[1024u+i]=float4(triangle,sample.probability,pdf,0.);
+        // Exercise the area-to-solid-angle conversion on a live emitter.
+        // A coincident hit has no direction. A nearby hit still has a PDF.
+        let delta=float3(0.,0.,float(i)/65536.);
+        let density=emitter_mesh_pdf<Geometry>(Geometry(support),0u,0u,0.5,float3(0.),delta,float3(0.,0.,1.));
+        result[1024u+i]=float4(triangle,sample.probability,pdf,density);
     }
     result[i]=float4(p_left,p_right,p_zero,p_mix);
 }
@@ -373,7 +377,9 @@ struct Geometry : IHitGeometry {
             assert!(v[3].is_finite() && (0.0..=1.0).contains(&v[3]) && (1.0 - v[3]) >= 0.0,
                 "emitter_mesh_left_probability(x, y) escaped [0, 1] at index {i}: {v:?}");
         }
-        for v in values[1024*4..1032*4].chunks_exact(4) {
+        for (i,v) in values[1024*4..1032*4].chunks_exact(4).enumerate() {
+            let expected=2.*(i as f32/65536.).powi(2);
+            assert!((v[3]-expected).abs()<=expected*1e-5,"mesh density at offset {i}/65536: {v:?}");
             let tri=v[0] as usize;
             assert!(tri<2 && areas[tri]>0.,"choice=1.0 descended into zero/padded leaf for {areas:?}: {v:?}");
             let expected_pdf=(0.5*f64::from(areas[tri])/total+0.5/3.) as f32;

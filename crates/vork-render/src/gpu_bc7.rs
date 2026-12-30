@@ -140,7 +140,8 @@ pub(crate) fn texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING
+                | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             view_formats: &[],
         },
     )
@@ -207,6 +208,7 @@ impl Scratch {
         let workspace = u64::from(crate::constants::TEXTURE_BC7_PIECE_BLOCKS.max(w.div_ceil(EDGE)))
             .next_multiple_of(u64::from(blocks_per_group))
             * u64::from(BLOCK);
+        let workspace = workspace.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
         if self
             .workspace
             .as_ref()
@@ -223,7 +225,10 @@ impl Scratch {
                     },
                 )
             };
-            let candidate = buffer("BC7 candidate", wgpu::BufferUsages::STORAGE);
+            let candidate = buffer(
+                "BC7 candidate",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            );
             let encoded = buffer(
                 "BC7 encoded blocks",
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -395,17 +400,30 @@ impl Scratch {
                 let length = u64::from(row_bytes) * u64::from(piece);
                 commands.copy_buffer_to_buffer(encoded, 0, &readback, offset, length);
                 offset += length;
-                // Small mip rows need individual copies: packed cache bytes have no
-                // artificial 256-byte row padding.
-                let aligned = row_bytes % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0;
-                let copy_rows = if aligned { piece } else { 1 };
-                for row in (0..piece).step_by(copy_rows as usize) {
+                // Metal can lose individual block rows of a compressed mip when
+                // the blit has no stride. Reuse the finished search workspace for
+                // padded rows, leaving the cache readback tightly packed.
+                let pitch = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+                let batch = (candidate.size() / u64::from(pitch)) as u32;
+                for row in (0..piece).step_by(batch as usize) {
+                    let copy_rows = batch.min(piece - row);
+                    let (buffer, start) = if pitch == row_bytes {
+                        (encoded, u64::from(row * row_bytes))
+                    } else {
+                        for i in 0..copy_rows {
+                            commands.copy_buffer_to_buffer(
+                                encoded, u64::from((row + i) * row_bytes),
+                                candidate, u64::from(i * pitch), u64::from(row_bytes),
+                            );
+                        }
+                        (candidate, 0)
+                    };
                     commands.copy_buffer_to_texture(
                         wgpu::TexelCopyBufferInfo {
-                            buffer: encoded,
+                            buffer,
                             layout: wgpu::TexelCopyBufferLayout {
-                                offset: u64::from(row * row_bytes),
-                                bytes_per_row: aligned.then_some(row_bytes),
+                                offset: start,
+                                bytes_per_row: Some(pitch),
                                 rows_per_image: None,
                             },
                         },
@@ -591,6 +609,49 @@ fn encode(
 mod tests {
     use super::*;
 
+    // Compare every physical block, including the partial right and bottom edges.
+    fn check_blocks(r: &Renderer, tex: &wgpu::Texture, expected: &[u8]) -> Result<()> {
+        let mut start = 0;
+        for mip in 0..tex.mip_level_count() {
+            let cols = (tex.width() >> mip).max(1).div_ceil(EDGE);
+            let rows = (tex.height() >> mip).max(1).div_ceil(EDGE);
+            let width = cols * BLOCK;
+            let pitch = width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("BC7 mip parity"),
+                size: u64::from(rows * pitch),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut cmd = r.device.create_command_encoder(&Default::default());
+            cmd.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { mip_level: mip, ..tex.as_image_copy() },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0, bytes_per_row: Some(pitch), rows_per_image: None,
+                    },
+                },
+                extent(cols * EDGE, rows * EDGE),
+            );
+            let submission = crate::command_finish::Segments::submit(&r.queue, cmd);
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                let _ = tx.send(result);
+            });
+            r.wait(Some(submission))?;
+            rx.recv()??;
+            let mapped = buffer.get_mapped_range(..);
+            for (row, bytes) in mapped.chunks_exact(pitch as usize).enumerate() {
+                let end = start + width as usize;
+                assert_eq!(&bytes[..width as usize], &expected[start..end], "mip {mip} row {row}");
+                start = end;
+            }
+        }
+        assert_eq!(start, expected.len());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn deferred_textures_match_serial_payloads() -> Result<()> {
@@ -709,9 +770,11 @@ mod tests {
         {
             return Ok(());
         }
-        for (w, h) in [(4u32, 4u32), (12, 28)] {
+        // Keep the partial-edge cases with alpha refinement. Also exercise
+        // opaque chains where no CPU refinement can replace a faulty GPU blit.
+        for (w, h, alpha) in [(4u32, 4u32, true), (12, 28, true), (8, 8, false), (64, 64, false)] {
             let pixels: Vec<u8> = (0..w * h)
-                .flat_map(|i| [(i * 17) as u8, (i * 7) as u8, 127, (i * 19) as u8])
+                .flat_map(|i| [(i * 17) as u8, (i * 7) as u8, 127, if alpha { (i * 19) as u8 } else { 255 }])
                 .collect();
             let levels = 32 - w.max(h).leading_zeros();
             let bytes = (0..levels)
@@ -723,7 +786,11 @@ mod tests {
                 } else {
                     wgpu::TextureFormat::Bc7RgbaUnorm
                 };
-                let (_, data) = encode(&r, &pixels, w, h, format, bytes, true)?;
+                let (fresh, data) = encode(&r, &pixels, w, h, format, bytes, alpha)?;
+                check_blocks(&r, fresh.texture(), &data)?;
+                let cached = texture(&r.device, w, h, levels, format);
+                crate::compressed_textures::upload_mips(&r.uploads, &cached, &data, w, h, levels);
+                check_blocks(&r, &cached, &data)?;
                 assert_eq!(data.len(), bytes);
                 assert!(
                     data.chunks_exact(16).all(|block| block[0] != 0),

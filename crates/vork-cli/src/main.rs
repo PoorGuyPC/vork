@@ -872,8 +872,12 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Skills(args) = &command {
         return args.run();
     }
-    if matches!(command, Command::Render { .. }) && !supervise::worker() {
-        return supervise::render();
+    if !supervise::worker() {
+        match &command {
+            Command::Render { .. } => return supervise::foreground(supervise::Operation::Render),
+            Command::Check { .. } => return supervise::foreground(supervise::Operation::Check),
+            _ => {}
+        }
     }
     if matches!(command, Command::Render { diagnostics: true, .. }) {
         vork_slang::progress::line(format!(

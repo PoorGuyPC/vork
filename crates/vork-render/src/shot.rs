@@ -1897,6 +1897,9 @@ impl Shot {
             Some(history) => FrameSlot::resume_ray_history(&installed, &renderer, precision, Some(*history)),
             None => installed.create_frame_slot(&renderer, precision),
         }.map_err(device)? };
+        let writer_credits = if sequence_denoise && !no_write && !gpu_only && !still_pass && !directory_paths.is_empty() {
+            ring_depth.min(frames)
+        } else { 0 };
         let in_flight = match budget_before.zip(crate::residency::gpu_usage_headroom(&renderer.device)) {
             Some(((before,_),(after,free))) if after.saturating_sub(before)
                 .saturating_mul((in_flight - 1) as u64) > free => 1,
@@ -1946,6 +1949,53 @@ impl Shot {
         }
         for slot in &mut slots {
             slot.advance_ring();
+        }
+        let share_geometry = outputs.has(Output::ObjectIndex) || readback.float.depth || readback.float.motion;
+        if sequence_denoise {
+            // Shared sources count once per credit, conversion and encoded
+            // bytes once per destination. Geometry stays in history unless
+            // a writer actually needs a plane from it.
+            let source = 4 * u64::from(readback.color) + 8 * u64::from(readback.color16)
+                + 16 * u64::from(readback.float.color) + 14 * u64::from(share_geometry);
+            let delivery = directory_paths.iter().fold(source, |bytes, path| {
+                bytes.saturating_add(outputs.encoding_bytes(Destination::of(path), png_depth,
+                    &slots[0].view.aovs, installed.cryptomatte.levels))
+            });
+            let mut passes = slots[0].ring.sequence_pass_bytes(readback);
+            // Unpack also synthesizes an identity catcher when no GPU plane
+            // exists for it. A declared catcher already counts in the ring.
+            if readback.aovs && !installed.has_catchers
+                && !slots[0].view.aovs.iter().any(|a| a.name == "shadow_catcher")
+            {
+                passes = passes.saturating_add(u64::from(w) * u64::from(h) * 16);
+            }
+            let snapshot = slots[0].view.sequence_compositor.as_ref().map_or(0, |targets| targets.snapshot_bytes());
+            let workspace = slots[0].view.post.denoiser.as_ref().map_or(0, |stage| stage.sequence_workspace(&renderer));
+            let plan = crate::denoise::sequence::memory_plan([w, h], frames, passes,
+                writer_credits, delivery, snapshot, workspace);
+            if let Some(memory) = vork_slang::host_memory::Monitor::new().and_then(|m| m.sample()) {
+                anyhow::ensure!(plan.minimum <= memory.available,
+                    "sequence denoising at {w}x{h} needs at least {} MiB of host memory for temporal frames, {} MiB available. Reduce resolution or use single-frame denoising",
+                    plan.minimum.div_ceil(1 << 20), memory.available >> 20);
+                if plan.peak > memory.available {
+                    crate::warnings::diagnostic(&format!(
+                        "sequence denoising at {w}x{h} may peak at {} MiB with defocus, pending passes and concurrent output, {} MiB available. Reduce resolution or request fewer passes if memory is tight",
+                        plan.peak.div_ceil(1 << 20), memory.available >> 20));
+                }
+            }
+            // Device headroom already accounts for the shot slots and ring.
+            // Actual OIDN bounds depend on visibility, so a full-frame shortfall
+            // is advisory until the occupied region is known.
+            if let Some((_, free)) = crate::residency::gpu_usage_headroom(&renderer.device) {
+                anyhow::ensure!(plan.snapshots <= free,
+                    "sequence denoising at {w}x{h} needs {} MiB of device memory for pending compositor snapshots, {} MiB available. Reduce resolution, remove compositor inputs or use single-frame denoising",
+                    plan.snapshots.div_ceil(1 << 20), free >> 20);
+                if plan.device_peak > free {
+                    crate::warnings::diagnostic(&format!(
+                        "sequence denoising at {w}x{h} may need {} MiB for pending compositor snapshots and full-frame OIDN planes, {} MiB available. A smaller occupied region may fit. Reduce resolution or disable denoising if allocation fails",
+                        plan.device_peak.div_ceil(1 << 20), free >> 20));
+                }
+            }
         }
         let png_outputs: Vec<_> = if no_write || gpu_only {
             Vec::new()
@@ -2126,16 +2176,19 @@ impl Shot {
             camera: crate::CameraRecord,
             timing: crate::frame::FrameTiming,
             output: crate::FrameOutput,
+            geometry: Arc<crate::denoise::sequence::Geometry>,
             invalid_count: u64,
             cpu_thread_ms: Option<f64>,
             collect_wall_ms: f64,
             output_release_wall_ms: f64,
             encode_pipe_wait_wall_ms: f64,
         }
+        // Sequence delivery owns CPU pixels, independent of the GPU readback ring.
+        // Bound them through ordered publication, including every destination.
+        let sequence_credits: Vec<Arc<crate::ring::Credit>> = (0..writer_credits)
+            .map(|_| Arc::default()).collect();
         let seq_radius = crate::denoise::sequence::DEFAULT_WINDOW_RADIUS;
         let mut seq_window = crate::denoise::sequence::SequenceWindow::new(seq_radius);
-        let mut seq_pending: std::collections::VecDeque<PendingSequenceFrame> = std::collections::VecDeque::new();
-        let mut seq_window_first: usize = 0;
         let seq_shutter = installed.render().motion_blur.as_ref().map_or(0., |m| m.shutter);
         let seq_capture_outputs = crate::ReadbackOutputs {
             color: false,
@@ -2165,10 +2218,8 @@ impl Shot {
                 ..Default::default()
             }
         };
-        let deliver_sequence_one = |
-            seq_window: &mut crate::denoise::sequence::SequenceWindow,
-            seq_pending: &mut std::collections::VecDeque<PendingSequenceFrame>,
-            seq_window_first: &mut usize,
+        let deliver_sequence_ready = |
+            (mut pending, accumulated, seq_stats, sample_count): (PendingSequenceFrame, Vec<[f32; 4]>, crate::denoise::sequence::AccumulateStats, usize),
             installed: &InstalledScene,
             slots: &mut [FrameSlot],
             encoders: &mut [Encoder],
@@ -2182,11 +2233,6 @@ impl Shot {
             first_frame_ms: &mut f64,
             warned_camera: &mut bool,
         | -> Result<()> {
-            let mut pending = seq_pending.pop_front().expect("pending sequence frame");
-            let center = pending.frame_idx - *seq_window_first;
-            let (accumulated, seq_stats) = seq_window.accumulate(center, seq_shutter);
-            let sample_count = seq_window.frame(center).sample_count;
-
             let slot = &mut slots[0];
             let release_start = Instant::now();
             if slot.ring.frame.is_some() {
@@ -2320,18 +2366,28 @@ impl Shot {
             pending.output.exposure = delivered.exposure;
             pending.output.timing = pending.timing;
             if !still_pass && !png_outputs.is_empty() {
+                let credit = &sequence_credits[pending.frame_idx % sequence_credits.len()];
+                let lease = Arc::new(credit.acquire());
                 let ready = Arc::new(pending.output);
                 for writer in &png_outputs {
-                    writer.push_output(pending.output_index as usize, ready.clone())?;
+                    writer.push_sequence(pending.output_index as usize, ready.clone(),
+                        share_geometry.then(|| pending.geometry.clone()), lease.clone())?;
                 }
-            }
-
-            if center >= seq_window.radius() && seq_window.len() > 1 {
-                seq_window.pop_front();
-                *seq_window_first += 1;
             }
             Ok(())
         };
+        macro_rules! deliver_sequence {
+            ($drain:expr) => {
+                while let Some(output) = seq_window.next_output($drain, seq_shutter) {
+                    deliver_sequence_ready(
+                        output, &installed, &mut slots, &mut encoders, &mut metadata_frames,
+                        &mut frame_light_groups, &mut frame_exposures, &mut camera_frames,
+                        &mut samples, &mut seq_denoise_busy_ms, &mut seq_denoise_wait_ms,
+                        &mut first_frame_ms, &mut seq_warned_camera,
+                    )?;
+                }
+            };
+        }
         while frame < frames {
             let stopping = stop.as_ref().is_some_and(|stop| stop.requested());
             if stopping && frame == next_submit && (frame > 0 || cancellable_still) { interrupted = true; break; }
@@ -2415,6 +2471,7 @@ impl Shot {
                     if !video && (!poisoned || !has_successor || can_restore)
                         && refused.skip(output_index(frame), &error)
                     {
+                        if sequence_denoise { deliver_sequence!(true); }
                         if poisoned && has_successor {
                             renderer.errors.check()?;
                             // A fresh compute cursor advances the required simulation and
@@ -2509,27 +2566,27 @@ impl Shot {
                 let pipe_wait = slot.ring.encoder_surfaces.iter().map(|s| s.pipe_wait_ms()).sum::<f64>();
                 let camera = p.camera;
                 let timing = p.timing.clone();
-                let unpacked = p.unpack()?;
-                let depth = unpacked.depth_f32.clone().context("sequence denoise depth missing")?;
-                let motion = unpacked.motion_f32.clone().context("sequence denoise motion missing")?;
-                let ids = unpacked.ids.clone();
-                seq_window.push(crate::denoise::sequence::SequenceFrame {
+                let mut unpacked = p.unpack()?;
+                let depth = unpacked.depth_f32.take().context("sequence denoise depth missing")?;
+                let motion = unpacked.motion_f32.take().context("sequence denoise motion missing")?;
+                let geometry = Arc::new(crate::denoise::sequence::Geometry {
+                    depth, motion, ids: std::mem::take(&mut unpacked.ids),
+                });
+                if !readback.depth_ids { unpacked.depth_u16 = Vec::new(); }
+                seq_window.capture(crate::denoise::sequence::SequenceFrame {
                     size: [w, h],
                     color: denoised.color,
                     albedo: denoised.albedo,
                     normal: denoised.normal,
                     surface: denoised.surface,
-                    depth,
-                    motion,
-                    ids,
+                    geometry: geometry.clone(),
                     camera,
                     lens_aperture_radius: captured_uniform.lens[0],
                     lens_focus_distance: captured_uniform.lens[1],
                     lens_aperture_ratio: captured_uniform.aperture[2],
                     sample_count: denoised.sample_count,
                     display_exposure_gain,
-                });
-                seq_pending.push_back(PendingSequenceFrame {
+                }, PendingSequenceFrame {
                     frame_idx: frame,
                     output_index: output_index(frame),
                     request: frame_request(frame),
@@ -2539,31 +2596,14 @@ impl Shot {
                     camera,
                     timing,
                     output: unpacked,
+                    geometry,
                     invalid_count,
                     cpu_thread_ms,
                     collect_wall_ms,
                     output_release_wall_ms: output_release_ms[i],
                     encode_pipe_wait_wall_ms: pipe_wait,
                 });
-                if frame >= seq_radius {
-                    deliver_sequence_one(
-                        &mut seq_window,
-                        &mut seq_pending,
-                        &mut seq_window_first,
-                        &installed,
-                        &mut slots,
-                        &mut encoders,
-                        &mut metadata_frames,
-                        &mut frame_light_groups,
-                        &mut frame_exposures,
-                        &mut camera_frames,
-                        &mut samples,
-                        &mut seq_denoise_busy_ms,
-                        &mut seq_denoise_wait_ms,
-                        &mut first_frame_ms,
-                        &mut seq_warned_camera,
-                    )?;
-                }
+                deliver_sequence!(false);
                 frame += 1;
                 vork_slang::progress::completed(frame);
                 continue;
@@ -2624,25 +2664,7 @@ impl Shot {
             vork_slang::progress::completed(frame);
         }
         if sequence_denoise {
-            while !seq_pending.is_empty() {
-                deliver_sequence_one(
-                    &mut seq_window,
-                    &mut seq_pending,
-                    &mut seq_window_first,
-                    &installed,
-                    &mut slots,
-                    &mut encoders,
-                    &mut metadata_frames,
-                    &mut frame_light_groups,
-                    &mut frame_exposures,
-                    &mut camera_frames,
-                    &mut samples,
-                    &mut seq_denoise_busy_ms,
-                    &mut seq_denoise_wait_ms,
-                    &mut first_frame_ms,
-                    &mut seq_warned_camera,
-                )?;
-            }
+            deliver_sequence!(true);
             slots[0].clear_sequence_snapshots();
         }
         vork_slang::progress::output_phase(vork_slang::progress::Phase::Render("Render: finishing encoders and writing files"));

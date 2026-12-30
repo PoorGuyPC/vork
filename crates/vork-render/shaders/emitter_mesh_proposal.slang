@@ -91,6 +91,9 @@ public float emitter_mesh_left_probability(float left,float right) {
 public float emitter_mesh_pdf<G:IHitGeometry>(G g,uint base, uint instance, float area, float3 from, float3 point, float3 face) {
     if (g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu) {return 0.;}
     let delta=point-from;let squared=dot(delta,delta);
+    // A reconstructed hit can round back to the receiver. There is then
+    // no direction for a competing source connection, even on a live face.
+    if (squared==0.) return 0.;
     let cosine=abs(dot(face,normalize(delta)));
     return area>0. && cosine>0. ? squared/(area*cosine) : 0.;
 }

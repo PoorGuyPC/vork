@@ -1172,11 +1172,45 @@ fn huge_triangle_reports_its_range_without_blaming_the_implicit_grid() -> Result
             scene.render.settings.samples = 1;
             let installed = renderer.install(scene, Path::new("."))?;
             let mut frame = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
-            let error = frame.submit(&installed, &renderer, 0.).unwrap_err();
+            let error = frame.submit(&installed, &renderer, 0.).and_then(|_| frame.collect(&renderer).map(|_| ())).unwrap_err();
             let message = format!("{error:#}");
             ensure!(message.contains("huge") && message.contains("triangle") && !message.contains("implicit grid"),
                 "{strategy}, transformed={transformed}: {message}");
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ray queries and pinned Slang"]
+fn implicit_emitter_visible_only_in_mirror() -> Result<()> {
+    use serde_json::json;
+    let renderer = crate::test_renderer()?;
+    let mut doc = sphere_document();
+    // The camera looks down -Z. Only the mirror can see the red sphere
+    // behind it. Corner rays overlap its grid but miss the zero set.
+    doc["nodes"][0]["translation"] = json!([0,0,5]);
+    doc["nodes"][1]["material"]["inputs"] = json!({"projection":"ortho","ortho_scale":2});
+    doc["buffers"]["p"] = json!({"type":"vec3","data":[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]]});
+    doc["buffers"]["n"] = json!({"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]]});
+    doc["buffers"]["i"] = json!({"type":"u32","data":[0,1,2,0,2,3]});
+    doc["geometry"]["quad"] = json!({"attributes":{"POSITION":"p","NORMAL":"n"},"indices":"i"});
+    doc["materials"]["mirror"] = json!({"inputs":{"base_color":[1,1,1],"base_metalness":1,"specular_roughness":0}});
+    doc["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh","geometry":"quad","materials":["mirror"]}));
+    let mut scene: Scene = vork_scene::v2::from_test_value(doc)?;
+    let settings = vork_scene::Profile::load("std/final")?.resolve(&Default::default())?;
+    let overrides = json!({"samples":4,"fast_gi":null,"reflections":"ray","denoiser":null});
+    scene.render.settings = vork_scene::test_settings(&settings, overrides.as_object().unwrap())?;
+    let mut installed = renderer.install(scene, Path::new("."))?;
+    assert!(installed.reflections_wavefront.as_ref().is_some_and(|wf| wf.fields.is_some()));
+    let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+    let frame = installed.render_frame(&renderer, &mut slot, 0.)?;
+    let pixels = frame.linear_rgba.context("float reflection readback")?;
+    let center = pixels[16*32+16];
+    assert!(center[0] > 0.8 && center[1] < 0.01, "reflected emitter {center:?}");
+    // A miss reflects the neutral world. Only the sphere emits red.
+    let corner = pixels[0];
+    assert!((corner[0] - corner[1]).abs() < 0.01 && corner[0] < center[0],
+        "field box produced a false hit {corner:?}");
     Ok(())
 }

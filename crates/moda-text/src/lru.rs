@@ -68,6 +68,14 @@ impl<K: Eq + Hash + Clone, V: Clone> ByteLruCache<K, V> {
         hit
     }
 
+    /// A computed result already in the caller's hands need not displace
+    /// the working set when it is too large to retain.
+    pub(crate) fn insert_if_fits(&mut self, key: K, value: V, byte_size: u64) {
+        if byte_size <= self.byte_cap {
+            self.insert(key, value, byte_size);
+        }
+    }
+
     /// Insert (or replace) a key with its decoded byte size, then evict the
     /// least-recently-used entries until at/under BOTH the byte cap and the
     /// entry-count cap. The just-inserted entry is the most-recently-used, so it

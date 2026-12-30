@@ -55,6 +55,7 @@ import probes;
 #endif
 #ifdef VORK_HIT_WAVEFRONT
 import hit_eval_wavefront;
+import secondary_field_wavefront;
 static uint hit_eval_sorted_pos;
 #endif
 // rt::gi_entries: the scene globals (frame.slang) occupy bindings 0-9.
@@ -381,24 +382,34 @@ bool gi_mesh_emitter_hit<P:IProgram>(float3 from,float3 normal,float3 geometric,
 }
 
 // The domain cone proposes a direction; only the exact field root emits.
-bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,inout GiEmitterWalk walk,out GiEmitterHit pending) {
-    pending={};
+bool gi_field_proposal(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,out uint address,out GiEmitterHit pending) {
+    pending={};address=0u;
     let table=gi_fields();if(table.w==0u) return false;
     let uv=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_EMITTER);
     let extra=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
-    let selected=field_emitter<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),table,min(uint(extra.x*float(table.w)),table.w-1u));
+    let g=GiGeometry(ray_alpha,ray_hit_buffers);
+    let source=min(uint(extra.x*float(table.w)),table.w-1u);
+    let selected=field_emitter<GiGeometry>(g,table,source);
+    address=table.x+3u*g.word(table.z+source);
     if((objects[selected.object].metadata.y&REG_RAY_DIFFUSE)==0u || collapsed_endpoint(objects[selected.object].model)) return false;
     float density;let direction=field_emitter_direction<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected,from,uv,density);
     let cosine=max(dot(normal,direction),0.);let pdf=density/float(table.w);
     if(pdf<=0. || cosine<=0. || dot(geometric,direction)<0.) return false;
-    let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,selected.object,from,direction,walk.minimum,REG_FP32_MAX);
-    if(!walk.visit_root(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,root.found)) return false;
-    pending.hit.field=true;
-    pending.hit.field_hit=root;
-    pending.hit.object=selected.object;
     pending.direction=direction;
     pending.cosine=cosine;
     pending.pdf=pdf;
+    pending.hit.object=selected.object;
+    return true;
+}
+
+bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,inout GiEmitterWalk walk,out GiEmitterHit pending) {
+    uint address;
+    if(!gi_field_proposal(from,normal,geometric,pixel,index,count,address,pending)) return false;
+    let descriptor=GiGeometry(ray_alpha,ray_hit_buffers).word(address+2u);
+    let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),descriptor,pending.hit.object,from,pending.direction,walk.minimum,REG_FP32_MAX);
+    if(!walk.visit_root(GiGeometry(ray_alpha,ray_hit_buffers),descriptor,root.found)) return false;
+    pending.hit.field=true;
+    pending.hit.field_hit=root;
     return true;
 }
 
@@ -808,6 +819,60 @@ void gi_publish_pilot(uint2 pixel, float4 pilot_stats, float4 learned, float4 bu
     gi_guide[winner + 1u] = gi_guide_record(budget);
 }
 
+void gi_fields_worker<V:IVariant,C:IProgram>(uint3 gid) {
+    let slot=secondary_field_slot(gid.x);
+    if(slot==~0u) return;
+    let at=slot*GI_PEND_WORDS;
+    var p0=asuint(hit_eval_pending[at]);
+    let light=(p0.z&GI_PEND_FLAG_LIGHT_PILOT)!=0u;
+    uint original;float2 footprint;float3 direction,point;
+    let connection=(p0.z&GI_PEND_FLAG_CONNECTION)!=0u;
+    let fields=connection ? uint2(asuint(hit_eval_requests[4u*slot].y),1u) : ray_fields(ray_alpha);
+    let closest=secondary_field_result<C,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),
+        fields,slot,light ? REG_RAY_SHADOW : REG_RAY_DIFFUSE,!light && !connection,
+        original,footprint,direction,point);
+    if(closest.t<0.) {
+        let miss=hit_eval_transfer[slot];
+        hit_eval_pending[at+1u]=float4(miss.xyz,0.);
+        // The last connection can carry an independent, already resolved
+        // hemisphere observation. Only a deferred continuation owns its weight.
+        if((p0.z&GI_PEND_FLAG_DEFERRED)!=0u) hit_eval_pending[at+2u].w=miss.w;
+        secondary_field_skip(slot);
+        return;
+    }
+    if(connection) {
+        let tag=material_records[material_record(closest.object)].tag.x;
+        hit_wf_store(slot,closest.instance,closest.primitive,closest.object,tag,false,closest.barycentrics,
+            footprint,direction,0.,point,original,true,closest.field_hit);
+        return;
+    }
+    p0.z |= GI_PEND_FLAG_HAS_HIT;
+    hit_eval_pending[at]=asfloat(p0);
+    let weight=hit_eval_pending[at+1u].x;
+    hit_eval_pending[at+2u].w=weight;
+    bool curve=false;
+#ifdef VORK_NATIVE_CURVES
+    curve=closest.barycentrics.x==-2.;
+#endif
+    if(!closest.field && !curve && ray_alpha[closest.instance*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {
+        hit_eval_pending[at+1u]=float4(0.);
+        hit_eval_requests[slot*4u+3u].xyz=point;
+        secondary_field_skip(slot);
+        return;
+    }
+    let pixel=uint2(p0.x&0xffffu,p0.x>>16u);
+    let prepared=gi_accumulation[(pixel.y-gi_source_data.batch.y)*image_size(output).x+pixel.x];
+    let incoming=gi_receiver_direction(light,direction,point,prepared.position_world.xyz);
+    hit_eval_pending[at+1u].y=gi_continuation_pdf(prepared.normal_view.xyz,incoming,weight);
+    let tag=material_records[material_record(closest.object)].tag.x;
+    let pick=tag!=0u && !closest.field && !curve && V.has_lobes;
+    let key=(p0.z&GI_PEND_FLAG_PILOT)!=0u ? gi_pixel_key(pixel)^uint2(0x91e10da5u,0x6c8e9cf5u) : gi_pixel_key(pixel);
+    let index=uint(frame.temporal.x)*uint(prepared.error.w)+p0.y;
+    let u=pick ? float(screen_ray_hash(key,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE : 0.;
+    hit_wf_store(slot,closest.instance,closest.primitive,closest.object,tag,pick,closest.barycentrics,
+        footprint,incoming,u,point,original,true,closest.field_hit);
+}
+
 void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
     if (any(gid.xy >= gi_source_data.tile.zw)) return;
     let local_pixel = gid.y * gi_source_data.tile.z + gid.x;
@@ -932,7 +997,7 @@ void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
                 let cosine_pdf = emitter.cosine / REG_PI;
                 let balance = mis_power(emitter.pdf, gi_direction_pdf(guide, n, emitter.direction, environment_weight));
                 let conn_scale = (cosine_pdf / emitter.pdf) * balance * frame.radiance.w;
-                let slot = hit_wf_enqueue(emitter.hit.instance, emitter.hit.primitive, emitter.hit.object, tag, false, emitter.hit.barycentrics, float2(0.), emitter.direction, 0., emitter.point, 0u, false);
+                let slot = hit_wf_enqueue(emitter.hit.instance, emitter.hit.primitive, emitter.hit.object, tag, false, emitter.hit.barycentrics, float2(0.), emitter.direction, 0., emitter.point, 0u, false, emitter.hit.field_hit);
                 if (slot != 0xffffffffu) {
                     if (list_head == 0xffffffffu) { list_head = slot; }
                     else {
@@ -948,6 +1013,32 @@ void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
                 }
             }
         }
+#ifndef VORK_NO_IMPLICIT
+        // A sampled field light owns one slot, regardless of rejected roots.
+        if(!pilot) {
+            GiEmitterHit source;
+            uint address;
+            if(gi_field_proposal(position,n,ng,sample_pixel,first+k,count,address,source)) {
+                RayDesc ray;
+                ray.Origin=position;ray.Direction=source.direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+                DielectricHit miss={};
+                miss.t=-1.;
+                miss.primitive=address;
+                let slot=queue_secondary_field(ray,miss,float2(0.),float4(0.),~0u);
+                if(slot!=~0u) {
+                    let balance=mis_power(source.pdf,gi_direction_pdf(guide,n,source.direction,environment_weight));
+                    let scale=(source.cosine/REG_PI/source.pdf)*balance*frame.radiance.w;
+                    if(list_head==~0u) list_head=slot;
+                    else hit_eval_pending[list_tail*GI_PEND_WORDS].w=asfloat(slot);
+                    list_tail=slot;
+                    hit_eval_pending[slot*GI_PEND_WORDS]=asfloat(uint4(pixel_packed,k,GI_PEND_FLAG_CONNECTION,~0u));
+                    hit_eval_pending[slot*GI_PEND_WORDS+1u]=float4(scale,0.,0.,0.);
+                    hit_eval_pending[slot*GI_PEND_WORDS+2u]=float4(0.);
+                    conn_slot=slot;
+                }
+            }
+        }
+#endif
         // Phase 2: hemisphere / guide / light-pilot continuation ray.
         {
             let footprint = float2(2.) / float2(image_size(receivers));
@@ -1033,33 +1124,43 @@ void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
                     light_pilot ? REG_RAY_SHADOW : REG_RAY_GI_OCCLUDER,
                     light_pilot ? REG_RAY_SHADOW : REG_RAY_DIFFUSE,
                     !light_pilot, footprint, REG_LOOP_SITE_GI_CANDIDATES, exhausted);
+                let queued=!exhausted && secondary_field_overlap(GiGeometry(ray_alpha,ray_hit_buffers),
+                    ray_fields(ray_alpha),ray,closest,light_pilot ? REG_RAY_SHADOW : REG_RAY_DIFFUSE,!light_pilot);
+                float4 miss=float4(0.);
                 if (closest.t < 0.) {
                     if (world_proposal) {
                         let uv = environment_uv(direction, frame.environment_rotation);
                         let rgb = environment_radiance(gi_environment_source, uv, uint(frame.environment_color.w));
-                        incident += rgb * frame.environment.x * frame.environment_color.rgb * frame.radiance.w * direction_weight;
+                        miss.xyz = rgb * frame.environment.x * frame.environment_color.rgb * frame.radiance.w * direction_weight;
                     }
 #if defined(VORK_PROBES)
-                    hits += direction_weight;
-                    let radiance = world_radiance(direction);
-                    incident += radiance * frame.radiance.w * direction_weight;
+                    miss.w = direction_weight;
+                    miss.xyz += world_radiance(direction) * frame.radiance.w * direction_weight;
 #endif
-                } else {
-                    hits += direction_weight;
+                    if(!queued) { incident+=miss.xyz; hits+=miss.w; }
+                }
+                if (queued || closest.t >= 0.) {
+                    if(!queued) hits += direction_weight;
                     hit_world = origin + direction * closest.t;
-                    has_hit = true;
+                    has_hit = !queued;
                     bool curve = false;
 #ifdef VORK_NATIVE_CURVES
                     curve = closest.barycentrics.x == -2.;
 #endif
-                    if (curve || ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] != REG_RAY_NO_ALPHA) {
-                        let shading_direction = gi_receiver_direction(light_pilot, direction, hit_world, position);
+                    if (queued || curve || ray_alpha[closest.instance * REG_RAY_SLOT_WORDS + 2u] != REG_RAY_NO_ALPHA) {
                         let weight = direction_weight;
-                        let continuation_pdf = gi_continuation_pdf(n, shading_direction, weight);
-                        let tag = material_records[material_record(closest.object)].tag.x;
-                        let use_pick = tag != 0u && !curve && V.has_lobes;
-                        let lobe_u = use_pick ? float(screen_ray_hash(sample_pixel, first + k, REG_SAMPLING_STREAM_RAY_GI_LOBE)) * REG_RADICAL_INVERSE_SCALE : 0.;
-                        let slot = hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, shading_direction, lobe_u, hit_world, 0u, false);
+                        float continuation_pdf=0.;
+                        uint slot;
+                        if(queued) {
+                            slot=queue_secondary_field(ray,closest,footprint,miss,~0u);
+                        } else {
+                            let shading_direction = gi_receiver_direction(light_pilot, direction, hit_world, position);
+                            continuation_pdf = gi_continuation_pdf(n, shading_direction, weight);
+                            let tag = material_records[material_record(closest.object)].tag.x;
+                            let use_pick = tag != 0u && !curve && V.has_lobes;
+                            let lobe_u = use_pick ? float(screen_ray_hash(sample_pixel, first + k, REG_SAMPLING_STREAM_RAY_GI_LOBE)) * REG_RADICAL_INVERSE_SCALE : 0.;
+                            slot = hit_wf_enqueue(closest.instance, closest.primitive, closest.object, tag, use_pick, closest.barycentrics, footprint, shading_direction, lobe_u, hit_world, 0u, false, closest.field_hit);
+                        }
                         if (slot != 0xffffffffu) {
                             if (list_head == 0xffffffffu) { list_head = slot; }
                             else {
@@ -1068,7 +1169,7 @@ void gi_trace<V:IVariant, C:IProgram=NoPrograms>(uint3 gid) {
                                 hit_eval_pending[list_tail * GI_PEND_WORDS + 0u] = asfloat(prev);
                             }
                             list_tail = slot;
-                            let flags = (pilot ? GI_PEND_FLAG_PILOT : 0u) | (light_pilot ? GI_PEND_FLAG_LIGHT_PILOT : 0u) | (has_hit ? GI_PEND_FLAG_HAS_HIT : 0u);
+                            let flags = (queued ? GI_PEND_FLAG_DEFERRED : 0u) | (pilot ? GI_PEND_FLAG_PILOT : 0u) | (light_pilot ? GI_PEND_FLAG_LIGHT_PILOT : 0u) | (has_hit ? GI_PEND_FLAG_HAS_HIT : 0u);
                             hit_eval_pending[slot * GI_PEND_WORDS + 0u] = asfloat(uint4(pixel_packed, k, flags, 0xffffffffu));
                             hit_eval_pending[slot * GI_PEND_WORDS + 1u] = float4(weight, continuation_pdf, 0., 0.);
                             hit_eval_pending[slot * GI_PEND_WORDS + 2u] = float4(incident - before, hits - before_hits);
@@ -1116,6 +1217,7 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
     let slot = hit_eval_bins[hit_wf_sorted_at(pos)];
     hit_eval_sorted_pos = pos;
     let ids = asuint(hit_eval_requests[slot * 4u + 0u]);
+    if((ids.w & HIT_REQ_FLAG_MISS)!=0u) return;
     let bary_foot = hit_eval_requests[slot * 4u + 1u];
     let dir_lobe = hit_eval_requests[slot * 4u + 2u];
     let world_orig = hit_eval_requests[slot * 4u + 3u];
@@ -1126,7 +1228,9 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
     let tag = ids.w & HIT_REQ_TAG_MASK;
     let world_to_object = (float3x4)object_normal(ids.z);
     DielectricHit closest = {};
-    closest.t = 1.;
+    closest.field_hit = hit_wf_field(slot, ids.w);
+    closest.field = closest.field_hit.found;
+    closest.t = closest.field ? closest.field_hit.t : 1.;
     closest.instance = ids.x;
     closest.primitive = ids.y;
     closest.object = ids.z;
@@ -1147,7 +1251,16 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
         ? float3(0.)
         : (tag == 0u ? emitter_mesh_radiance<V, NoPrograms>(h) : prepared_gi_emitted<V>(h, pos));
     if (connection) {
-        let rgb = (!h.s.discarded && any(emitted != float3(0.))) ? emitted * p1.x : float3(0.);
+        var rgb = (!h.s.discarded && any(emitted != float3(0.))) ? emitted * p1.x : float3(0.);
+#ifndef VORK_NO_IMPLICIT
+        if(closest.field) {
+            let receiver=gi_accumulation[((p0.x>>16u)-gi_source_data.batch.y)*image_size(output).x+(p0.x&0xffffu)];
+            rgb*=h.s.closure.geometry_opacity;
+            if(!material_covers_side<V>(h.v,h.entering) || !any(rgb>float3(0.)) ||
+               !gi_visible_endpoint<C>(receiver.position_world.xyz,receiver.geometric_active.xyz,receiver.error.xyz,
+                                       dir_lobe.xyz,h.v.world,closest.object,h.face)) rgb=float3(0.);
+        }
+#endif
         hit_eval_pending[slot * GI_PEND_WORDS + 1u] = float4(rgb, 0.);
         return;
     }
@@ -1179,7 +1292,12 @@ void gi_shade<V:IVariant, P:IProgram, C:IProgram=NoPrograms, S:IProgram=C>(uint3
 #ifdef VORK_NATIVE_CURVES
     curve = closest.barycentrics.x == -2.;
 #endif
-    if (V.has_mesh_emitters && !curve && any(emitted != float3(0.))) {
+#ifndef VORK_NO_IMPLICIT
+    if (closest.field && any(emitted != float3(0.))) {
+        source_pdf = field_emitter_pdf<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),gi_fields(),closest.instance,position);
+    } else
+#endif
+    if (V.has_mesh_emitters && !closest.field && !curve && any(emitted != float3(0.))) {
         let triangle = RayIntersection(closest.instance, closest.object, closest.primitive, closest.barycentrics);
         source_pdf = gi_emitter_pdf(triangle, world_to_object, position);
     }

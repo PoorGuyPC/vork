@@ -3688,10 +3688,10 @@ impl crate::InstalledScene {
     pub(crate) fn variants_ready(&self) -> bool {
         self.decoupled.as_ref().is_none_or(|d|d.variants_ready())
             && self.gi.as_ref().is_none_or(Drawn::ready)
-            && self.gi_wavefront.as_ref().is_none_or(|wf| wf.trace.ready() && wf.shade.ready())
+            && self.gi_wavefront.as_ref().is_none_or(|wf| wf.trace.ready() && wf.shade.ready() && wf.fields.as_ref().is_none_or(Drawn::ready))
             && self.reflections.as_ref().is_none_or(Drawn::ready)
             && self.reflections_wavefront.as_ref().is_none_or(|wf| {
-                wf.trace.ready() && wf.shade.ready() && wf.continue_trace.as_ref().is_none_or(Drawn::ready)
+                wf.trace.ready() && wf.shade.ready() && wf.fields.as_ref().is_none_or(Drawn::ready) && wf.continue_trace.as_ref().is_none_or(Drawn::ready)
             })
             && self.hit_eval_units.iter().all(Drawn::ready)
             && self.geometry_pipelines.values().all(Drawn::ready)
@@ -3701,11 +3701,12 @@ impl crate::InstalledScene {
     pub(crate) fn deferred_variants(&self) -> usize {
         self.decoupled.as_ref().map_or(0,|d|d.deferred_variants())
             + usize::from(self.gi.as_ref().is_some_and(Drawn::deferred))
-            + self.gi_wavefront.as_ref().map_or(0, |wf| usize::from(wf.trace.deferred()) + usize::from(wf.shade.deferred()))
+            + self.gi_wavefront.as_ref().map_or(0, |wf| usize::from(wf.trace.deferred()) + usize::from(wf.shade.deferred()) + usize::from(wf.fields.as_ref().is_some_and(Drawn::deferred)))
             + usize::from(self.reflections.as_ref().is_some_and(Drawn::deferred))
             + self.reflections_wavefront.as_ref().map_or(0, |wf| {
                 usize::from(wf.trace.deferred())
                     + usize::from(wf.shade.deferred())
+                    + usize::from(wf.fields.as_ref().is_some_and(Drawn::deferred))
                     + usize::from(wf.continue_trace.as_ref().is_some_and(Drawn::deferred))
             })
             + self.hit_eval_units.iter().filter(|u| u.deferred()).count()
@@ -3718,10 +3719,12 @@ impl crate::InstalledScene {
 pub(crate) enum GiStage {
     Trace,
     Shade,
+    Fields,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ReflectionsStage {
+    Fields,
     Trace,
     Shade,
     Continue,
@@ -5749,6 +5752,7 @@ pub(crate) fn warm_common_stages(r: &Renderer) -> Result<()> {
     materials::mip_resources(r);
     materials::warm_high_precision_mips(r);
     crate::instance_poses::pipeline(r);
+    crate::triangle_range::pipeline(r);
     if crate::gpu_bc7::largest(r) > 0 {
         crate::gpu_bc7::Context::new(r)?;
     }

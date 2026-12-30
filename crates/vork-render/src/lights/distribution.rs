@@ -48,6 +48,14 @@ fn nodes(lights: &[Light], splits: Splits) -> anyhow::Result<Vec<Node>> {
     for source in &mut sources {
         source.run = runs[source.identity as usize];
     }
+    // Surface receivers scan a flat CDF for small active sets. Keep the
+    // remaining segment and clamp walks balanced instead of optimizing
+    // their depth for a surface choice that never uses the tree.
+    let splits = if sources.len() <= crate::passes::path::FLAT_LAMP_CAPACITY as usize {
+        Splits::Halves
+    } else {
+        splits
+    };
     let mut tree = Tree::build(&sources, splits)?;
     // Selection scans active lamps in installed order. Map its selected rank
     // directly to the spatial leaf used for the original MIS probability.
@@ -524,6 +532,29 @@ mod tests {
         let singleton = nodes(&lights, Splits::Cheapest)?;
         assert_eq!(singleton[0].links[3], 1);
         assert_eq!(singleton[0].source[1], 9);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_active_lamps_bound_the_segment_walk_even_with_dark_slots() -> anyhow::Result<()> {
+        let capacity = crate::passes::path::FLAT_LAMP_CAPACITY as usize;
+        let mut lamps = vec![Light::zeroed(); capacity + 1];
+        // An isolated source tempts a spatial cost split to put nearly all
+        // lamps on one side. A flat surface list needs no such partition.
+        for (i, lamp) in lamps[..capacity].iter_mut().enumerate() {
+            lamp.position = [if i == 0 { -1000. } else { i as f32 }, 0., 0., 1.];
+            lamp.radiance = [1.; 4];
+        }
+        let tree = nodes(&lamps, Splits::Cheapest)?;
+        for leaf in tree.iter().filter(|n| n.links[0] == u32::MAX) {
+            let mut depth = 0;
+            let mut parent = leaf.links[2];
+            while parent != u32::MAX {
+                depth += 1;
+                assert!(depth <= capacity.next_power_of_two().ilog2());
+                parent = tree[parent as usize].links[2];
+            }
+        }
         Ok(())
     }
 

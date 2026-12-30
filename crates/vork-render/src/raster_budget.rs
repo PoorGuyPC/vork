@@ -1357,8 +1357,7 @@ impl Work {
                 }
                 let split = dispatches.len() > 1;
                 let refs: Vec<_> = dispatches.iter().map(|(d, weight)| (d, *weight)).collect();
-                self.encode_unpaced(r, encoder, segments, label, specialized, &refs, split, unit_ms, pass_ms, Some(chunk_groups));
-                Ok(())
+                self.encode_unpaced(r, encoder, segments, label, specialized, &refs, split, unit_ms, pass_ms, Some(chunk_groups))
             }
             WorkSource::Levels { levels, build } => {
                 let (max_groups, submission_groups) = self.group_limits(segments);
@@ -1385,8 +1384,7 @@ impl Work {
                     return self.encode_levels_paced(r, encoder, segments, label, specialized, effective, max_groups, submission_groups, levels, build.as_ref(), full, units.len());
                 }
                 let dispatches: Vec<_> = units.iter().flatten().map(|d| (d, 1)).collect();
-                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms, submission_groups);
-                Ok(())
+                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms, submission_groups)
             }
         }
     }
@@ -1395,7 +1393,7 @@ impl Work {
         &self, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         segments: &mut crate::command_finish::Segments, label: &'static str, specialized: bool,
         dispatches: &[(&crate::graph::Dispatch, u32)], split: bool, unit_ms: f64, pass_ms: f64, submission_groups: Option<u32>,
-    ) {
+    ) -> anyhow::Result<()> {
         let dispatch_label = |index: usize, dispatch: &crate::graph::Dispatch| -> String {
             if let Some(dlabel) = &dispatch.label {
                 format!("{dlabel} [{}/{total}]", index + 1, total = dispatches.len())
@@ -1409,6 +1407,7 @@ impl Work {
         }
         let mut measurements = Measurements::new(label);
         if !split && !self.separate && pass_ms <= TARGET_MS
+            && !dispatches.iter().any(|(d, _)| d.needs_drain())
             && let Some(total_groups) = dispatches.iter().try_fold(0u32, |n, d| n.checked_add(d.0.workgroups().checked_mul(d.1)?))
             && submission_groups.is_none_or(|limit| total_groups <= limit)
         {
@@ -1437,13 +1436,11 @@ impl Work {
                 segments.admit_labeled(r, encoder, ms, Some(&dlabel));
                 open_groups = open_groups.saturating_add(groups);
                 let writes = measurements.writes(r, &self.budget, groups);
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&dlabel), timestamp_writes: writes,
-                });
-                dispatch.encode_raster(&mut pass, specialized);
+                dispatch.encode_raster_work(r, encoder, segments, specialized, &dlabel, writes)?;
             }
         }
         measurements.finish(r, encoder, segments);
+        Ok(())
     }
 
     fn adaptive_policy(&self, effective_rate: Option<f64>) -> PacerPolicy {
@@ -1516,13 +1513,7 @@ impl Work {
             if !is_first && self.separate && !is_metal {
                 encoder.submission_boundary();
             }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&dlabel),
-                    timestamp_writes: None,
-                });
-                chunk.dispatch.encode_raster(&mut pass, specialized);
-            }
+            chunk.dispatch.encode_raster_work(r, encoder, segments, specialized, &dlabel, None)?;
             open_groups += dispatch_groups;
             open_est_ms += dispatch_est_ms;
 
@@ -1574,15 +1565,11 @@ impl Work {
         // The dispatches of each submitted step, to repeat it.
         let mut steps: Vec<Vec<&crate::graph::Dispatch>> = Vec::new();
         let mut open: Vec<&crate::graph::Dispatch> = Vec::new();
-        let encode_dispatch = |encoder: &mut wgpu::CommandEncoder, dispatch: &crate::graph::Dispatch, label: &str, is_first: bool| {
+        let encode_dispatch = |encoder: &mut wgpu::CommandEncoder, segments: &mut crate::command_finish::Segments, dispatch: &crate::graph::Dispatch, label: &str, is_first: bool| {
             if !is_first && self.separate && !is_metal {
                 encoder.submission_boundary();
             }
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-            dispatch.encode_raster(&mut pass, specialized);
+            dispatch.encode_raster_work(r, encoder, segments, specialized, label, None)
         };
 
         let level_for = |chunk_groups: u32| -> (usize, u32) {
@@ -1631,7 +1618,7 @@ impl Work {
                     || (!pacer.policy.measured_budget && dispatch_index == 0)
                     || (open_est_ms + dispatch_est_ms >= DISPATCH_TARGET_MS);
 
-                encode_dispatch(encoder, dispatch, &dlabel, is_first);
+                encode_dispatch(encoder, segments, dispatch, &dlabel, is_first)?;
                 if self.confirm_peak { open.push(dispatch); }
                 open_groups += dispatch_groups;
                 open_est_ms += dispatch_est_ms;
@@ -1663,7 +1650,7 @@ impl Work {
                 let repeat_label = format!("{label} [repeat]");
                 let peak = confirmed_peak(candidates, |step: usize| {
                     let (groups, ms) = pacer.steps[step];
-                    for (i, dispatch) in steps[step].iter().enumerate() { encode_dispatch(encoder, dispatch, &repeat_label, i == 0); }
+                    for (i, dispatch) in steps[step].iter().enumerate() { encode_dispatch(encoder, segments, dispatch, &repeat_label, i == 0)?; }
                     pacer.submit_batch(r, encoder, segments, groups, ms, &after_label);
                     pacer.drain(r)?;
                     let (groups, ms) = *pacer.steps.last().unwrap();

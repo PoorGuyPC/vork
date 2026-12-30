@@ -2,6 +2,76 @@
 //! parameters, packed into one upload per sample.
 use super::*;
 
+/// The identity is published only after all sample-dependent evaluations succeed.
+pub(crate) struct FrameSample {
+    key: Option<([u32; 2], Vec<u8>)>,
+    values: animation::Samples,
+}
+
+impl std::ops::Deref for FrameSample {
+    type Target = animation::Samples;
+    fn deref(&self) -> &Self::Target { &self.values }
+}
+
+impl FrameSample {
+    pub(crate) fn new(plan: &animation::Plan) -> Self {
+        Self { key: None, values: plan.samples() }
+    }
+
+    pub(crate) fn invalidate(&mut self) { self.key = None; }
+
+    fn refresh(&mut self, key: [u32; 2], pose: &[u8], evaluate: impl FnOnce(&mut animation::Samples) -> Result<()>) -> Result<bool> {
+        if self.key.as_ref().is_some_and(|(old, bytes)| *old == key && bytes == pose) {
+            return Ok(false);
+        }
+        let mut bytes = self.key.take().map(|(_, bytes)| bytes).unwrap_or_default();
+        evaluate(&mut self.values)?;
+        bytes.clear();
+        bytes.extend_from_slice(pose);
+        self.key = Some((key, bytes));
+        Ok(true)
+    }
+}
+
+/// Only shutter animation affects the exposure plan. Keep its scratch separate
+/// from the retained pose, and allocate none for a fixed shutter.
+pub(crate) struct ExposureSettings(Option<animation::Samples>);
+
+impl ExposureSettings {
+    pub(crate) fn new(plan: &animation::Plan) -> Self {
+        Self(plan.has_shutter_animation().then(|| plan.samples()))
+    }
+
+    pub(crate) fn resolve<'a>(&'a mut self, plan: &animation::Plan, time: f32, base: &'a vork_scene::Render) -> &'a vork_scene::Render {
+        let Some(scratch) = &mut self.0 else { return base };
+        plan.sample_shutter(time, scratch, base);
+        scratch.render.as_ref().unwrap()
+    }
+}
+
+#[test]
+fn nominal_planning_preserves_a_repeated_shutter_sample() -> Result<()> {
+    let scene = vork_scene::v2::Scene::from_json(br#"{"version":2,"render":{"motion_blur":{}},
+        "nodes":[{"type":"camera","name":"camera"}],
+        "animation":[{"tracks":[{"path":["render","motion_blur","shutter"],"keys":[[0,0],[1,1]]}]}]}"#)?;
+    let plan = animation::Plan::compile(&scene, std::path::Path::new("."))?;
+    let mut sample = FrameSample::new(&plan);
+    let mut settings = ExposureSettings::new(&plan);
+    for t in [0.25f32, 0.75] {
+        for _ in 0..2 {
+            let nominal = settings.resolve(&plan, 0.5, &scene.render);
+            assert_eq!(nominal.motion_blur.as_ref().unwrap().shutter, 0.5);
+            sample.refresh([t.to_bits(), 0], &[], |values| {
+                plan.sample_into(t, values);
+                plan.apply_render(values, &scene.render);
+                Ok(())
+            })?;
+            assert_eq!(sample.render.as_ref().unwrap().motion_blur.as_ref().unwrap().shutter, t);
+        }
+    }
+    Ok(())
+}
+
 /// (destination, destination offset, source offset in the packed bytes, size)
 pub(crate) type Upload = (wgpu::Buffer, u64, u64, u64);
 /// Byte history makes overlapping dirty writes exact without scanning other uploads.
@@ -701,69 +771,6 @@ fn turned(s: &InstalledScene, root: &crate::install::MeshRoot, poses: &std::coll
     })
 }
 
-// camera_ray.slang computes length(cross(e1,e2)) in FP32. For coordinates
-// bounded by L, edge components are at most 2L and cross components at most
-// 8L². The squared length is at most 192L⁴, or 0.75 × 2^128 at L = 2^30.
-// Check object coordinates and the conservative host placement envelope.
-fn triangle_range(bounds: (Vec3, Vec3), model: Mat4) -> bool {
-    const LIMIT: f32 = (1u64 << 30) as f32;
-    if !bounds.0.is_finite() || !bounds.1.is_finite() || !model.is_finite() { return false; }
-    let extent = bounds.0.abs().max(bounds.1.abs());
-    if !extent.cmple(Vec3::splat(LIMIT)).all() { return false; }
-    let world = model.x_axis.abs() * extent.x + model.y_axis.abs() * extent.y
-        + model.z_axis.abs() * extent.z + model.w_axis.abs();
-    world.truncate().cmple(Vec3::splat(LIMIT)).all()
-}
-
-#[test]
-fn triangle_range_reserves_room_for_squared_normals() {
-    let limit = (1u32 << 30) as f32;
-    let extent = Vec3::splat(limit);
-    assert!(triangle_range((-extent, extent), Mat4::IDENTITY));
-    let outside = Vec3::splat(f32::from_bits(limit.to_bits() + 1));
-    assert!(!triangle_range((-outside, outside), Mat4::IDENTITY));
-    assert!(!triangle_range((-extent, extent), Mat4::from_scale(Vec3::splat(2.))));
-    let edge = 2. * limit;
-    assert!(Vec3::splat(2. * edge * edge).length_squared().is_finite());
-}
-
-// The final GPU stage publishes ordered-float bounds, possibly shared by
-// several draws. Read changed sources together before ray traversal. Retain
-// object bounds across transform edits, never a world-space verdict.
-fn read_triangle_bounds(
-    r: &Renderer,
-    sources: std::collections::HashMap<&wgpu::Buffer, u64>,
-    cache: &mut std::collections::HashMap<wgpu::Buffer, (u64, (Vec3, Vec3))>,
-) -> Result<()> {
-    if sources.is_empty() { return Ok(()); }
-    let read = gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
-        label: Some("triangle range"), size: sources.len() as u64 * 28,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = r.device.create_command_encoder(&Default::default());
-    for (i, source) in sources.keys().enumerate() {
-        encoder.copy_buffer_to_buffer(source, 0, &read, i as u64 * 28, 28);
-    }
-    let submission = crate::command_finish::Segments::submit(&r.queue, encoder);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
-    r.wait(Some(submission))?;
-    rx.recv()??;
-    let bytes = read.get_mapped_range(..);
-    let decode = |v: u32| f32::from_bits(if v & 0x80000000 != 0 { v ^ 0x80000000 } else { !v });
-    for ((source, revision), words) in sources.iter().zip(bytemuck::cast_slice::<_, u32>(&bytes).chunks_exact(7)) {
-        // Empty live prefixes have no triangles. Producer diagnostics still
-        // report invalid vertices independently of the spatial reduction.
-        let bounds = if words[6] != 0 || words[0] == u32::MAX { (Vec3::ZERO, Vec3::ZERO) } else {
-            let point = |i: usize| Vec3::new(decode(words[i]), decode(words[i+1]), decode(words[i+2]));
-            (point(0), point(3))
-        };
-        cache.insert((*source).clone(), (*revision, bounds));
-    }
-    Ok(())
-}
-
 impl FrameSlot {
     /// Evaluates this sample's time-varying values. Returns the packed upload bytes,
     /// their destinations, the camera view matrix and the frame uniform.
@@ -803,7 +810,7 @@ impl FrameSlot {
             }
         }
         let camera_index = s.animation.camera_at_request(&self.sample_request,s.camera)?;
-        let sample_key=[time.to_bits(),camera_index as u32,0,0];
+        let sample_key = [time.to_bits(), camera_index as u32];
         let mut animation_key=Vec::new();
         s.animation.append_pose_key(&self.sample_request,time,&mut animation_key)?;
         if !animation_key.is_empty() {
@@ -811,22 +818,13 @@ impl FrameSlot {
                 s.animation.append_pose_offset_key(&self.sample_request,time,offset,&mut animation_key)?;
             }
         }
-        let animation_changed=!animation_key.is_empty() && changes.changed(ChangeKey::AnimationTime(0),&animation_key);
-        let time_changed = changes.changed(ChangeKey::SampleTime(0), bytemuck::cast_slice(&sample_key)) | animation_changed;
-        // The exposure holds the submission lock for retained lighting and simulation.
+        let time_changed = self.animation_values.refresh(sample_key, &animation_key, |values| {
+            sample_frame(s, &self.sample_request, values, &mut self.sampled_nodes, &mut self.worlds)?;
+            s.animation.apply_render(values, &s.render);
+            Ok(())
+        })?;
         // Nominal controls may use another view.
         self.reuse_values = !time_changed && self.view.sample_index > 0 && !self.view.nominal_sample;
-        if time_changed {
-            sample_frame(
-                s,
-                &self.sample_request,
-                &mut self.animation_values,
-                &mut self.sampled_nodes,
-                &mut self.worlds,
-            )?;
-            s.animation
-                .apply_render(&mut self.animation_values, &s.render);
-        }
         // Rule 1: an absent camera has no view to render through.
         ensure!(!s.animation.absent(&self.animation_values, camera_index),
             "render.camera: camera {:?} is absent (active); render through a camera that exists at sample time {time}", s.nodes[camera_index].node.name);
@@ -1227,7 +1225,7 @@ impl FrameSlot {
                     if pose == 1 {
                         (&self.previous_animation_values, self.previous_nodes.as_slice(), self.previous_worlds.as_slice())
                     } else {
-                        (&self.animation_values, self.sampled_nodes.as_slice(), self.worlds.as_slice())
+                        (&*self.animation_values, self.sampled_nodes.as_slice(), self.worlds.as_slice())
                     }
                 } else {
                     (
@@ -1380,42 +1378,11 @@ impl FrameSlot {
         if published_objects {
             changes.publish(ChangeKey::Buffer(self.objects.clone()));
         }
-        let ray_triangle = |index: usize| {
-            let draw = &s.draws[index];
-            s.rays.is_some() && draw.implicit.is_none() && draw.curves.is_none()
-                && draw.procedural_points.is_none() && draw.count != 0
-        };
-        if s.rays.is_some() && (s.displacement.is_some() || s.compute.is_some()) {
-            let mut sources = std::collections::HashMap::new();
-            for (index, geometry) in self.deforms.iter().enumerate() {
-                let Some(source) = geometry.as_ref().and_then(|g| g.gpu_bounds.as_ref()) else { continue };
-                if !ray_triangle(index) { continue; }
-                let revision = changes.buffer_revision(source);
-                if changes.buffer_dirty(source) || self.triangle_bounds.get(source).map(|b| b.0) != Some(revision) {
-                    sources.insert(source, revision);
-                }
-            }
-            read_triangle_bounds(r, sources, &mut self.triangle_bounds)?;
-        }
         let mut shadow_local_bounds=s.rays.as_ref().filter(|r|r.dynamic_shadow_bounds()).map(|_|Vec::with_capacity(s.draws.len()));
         for (index, draw) in s.draws.iter().enumerate() {
             let displaced=displacement_bounds.get(index).copied().flatten();
             let gpu_bounds=self.deforms[index].as_ref().is_some_and(|g|g.gpu_bounds.is_some());
             let evaluated=if gpu_bounds {None} else {displaced.or_else(||draw.deform.as_ref().and_then(|deform|local_bounds[deform.job]))};
-            if ray_triangle(index) {
-                let bounds = match self.deforms[index].as_ref().and_then(|g| g.gpu_bounds.as_ref()) {
-                    Some(source) => self.triangle_bounds[source].1,
-                    None => evaluated.unwrap_or(draw.bounds),
-                };
-                for object in draw.instances.clone() {
-                    let id = object as usize;
-                    if !triangle_range(bounds, self.object_values[id].model) {
-                        return Err(crate::failure::scene(anyhow::anyhow!(
-                            "Mesh {:?} exceeds the triangle ray intersection range (2^30 per coordinate). Rescale the geometry and its transform.",
-                            s.nodes[s.roots[id].node].node.name)));
-                    }
-                }
-            }
             self.geometry_bounds[index]=displaced;
             if let Some(bounds)=&mut shadow_local_bounds {
                 bounds.push(evaluated.unwrap_or_else(||if draw.evaluated() {(Vec3::splat(f32::NEG_INFINITY),Vec3::splat(f32::INFINITY))} else {draw.bounds}));
@@ -1806,27 +1773,36 @@ pub(crate) fn capture_uniform(
     let sampled_lens = samples_lens(render, false);
     let lens = physical_camera(node, aspect);
     let effective_lens = lens.as_ref().filter(|_| sampled_lens);
-    let camera_sample_count = if render.settings.integrator.is_path() { 1 } else { samples as usize };
+    // Publication resolves one instantaneous view. The camera samples the
+    // full shutter sequence independently of the parent and sibling cameras.
+    let (camera_index, camera_sample_count) = match image.shutter_stream {
+        Some(stream) if !frame.view.nominal_sample && frame.view.sample_budget() > 1 => {
+            let count = frame.view.sample_budget();
+            (sampling::camera_permutation(frame.view.sample_index, count, stream), count)
+        }
+        _ if render.settings.integrator.is_path() => (0, 1),
+        _ => (sample as usize, samples as usize),
+    };
     let projection = sampling::projection(
         camera_projection(node, aspect),
         render.resolution,
-        sample as usize,
+        camera_index,
         camera_sample_count,
     );
     let (projection, view) = sampling::lens(
         projection,
         node_view(image.camera, &nodes, &frame.worlds)?,
         effective_lens,
-        sample as usize,
+        camera_index,
         camera_sample_count,
     );
     u.preview_film = [0.; 4];
     u.camera_program = crate::camera_program::selection(s, image.camera,node,aspect);
-    u.camera_sample = camera_sample(render.resolution, effective_lens, sample as usize, camera_sample_count);
+    u.camera_sample = camera_sample(render.resolution, effective_lens, camera_index, camera_sample_count);
     let previous_projection = sampling::projection(
         camera_projection(previous_node, aspect),
         render.resolution,
-        sample as usize,
+        camera_index,
         camera_sample_count,
     );
     let previous_lens = physical_camera(previous_node, aspect);
@@ -1834,7 +1810,7 @@ pub(crate) fn capture_uniform(
         previous_projection,
         node_view(image.camera, &previous_nodes, &frame.previous_worlds)?,
         previous_lens.as_ref().filter(|_| sampled_lens),
-        sample as usize,
+        camera_index,
         camera_sample_count,
     );
     let (near, far, ortho) = camera_clip(node, aspect);
@@ -1875,6 +1851,11 @@ pub(crate) fn capture_uniform(
     u.integrator[3] = integrator_flags(render, s.has_subsurface);
     u.temporal = [sample as f32, samples as f32, samples as f32, denoise_guide_word(&render.settings.integrator)];
 
+    if image.shutter_stream.is_some() && camera_sample_count > 1 {
+        u.temporal[..3].copy_from_slice(&[camera_index as f32, camera_sample_count as f32, camera_sample_count as f32]);
+        u.integrator[2] = camera_sample_count as u32 * visibility_samples;
+        u.sampling[0] = s.sampling.uniform(u.integrator[2] as usize, visibility_samples as usize)[0];
+    }
     let camera_world = u.environment_links[0] & constants::RAY_CAMERA != 0;
     // The key, fill, and surface uniforms already carry the inherited profile.
     let studio = render.settings.studio_clay;

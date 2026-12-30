@@ -595,11 +595,9 @@ registry! {
     REFLECTION_DISPATCH_PIXELS: u32 => u32, "REG_REFLECTION_DISPATCH_PIXELS" = 16384;
     /// One u32 visibility mask word per pixel invocation.
     REFLECTION_BATCH_SAMPLES: u32 => u32, "REG_REFLECTION_BATCH_SAMPLES" = 32;
-    /// Maximum straight-transmitting null-connection continuation rounds for
-    /// secondary-hit reflection wavefronts (handles up to 8 straight-transmitting
-    /// crossings followed by a 9th surface or sky; further crossings record
-    /// `REFLECTION_CONTINUATION_OBJECT_WORD` and emit `reflection_continuation_limit`).
-    REFLECTION_WAVEFRONT_CONTINUE_ROUNDS: u32 => u32, "REG_REFLECTION_WAVEFRONT_CONTINUE_ROUNDS" = 8;
+    /// The initial ray consumes the first crossing of the same allowance
+    /// used by inline traversal. Scheduling batches do not limit transport.
+    REFLECTION_WAVEFRONT_CONTINUE_ROUNDS: u32 => u32, "REG_REFLECTION_WAVEFRONT_CONTINUE_ROUNDS" = RAY_QUERY_CROSSING_ALLOWANCE - 1;
     /// Diffuse GI retains all samples across bounded invocations, with or without media.
     GI_RAY_BATCH: u32 => u32, "REG_GI_RAY_BATCH" = 16;
     /// Bound the reconstruction footprint as a fraction of the view extent.
@@ -1296,8 +1294,6 @@ mod diagnostic_tests {
             assert!(!(0..4).contains(&site_word) && !(16..20).contains(&site_word));
             assert!(site_word < SHADER_DIAGNOSTICS_WORDS);
         }
-        assert!(REFLECTION_WAVEFRONT_CONTINUE_ROUNDS <= u8::MAX as u32,
-            "reflection wavefront crossing counter is packed into 8 bits");
         assert_ne!(LOOP_SITE_WORD, RAY_QUERY_BUDGET_SITE_WORD);
         assert_ne!(LOOP_SITE_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);
         assert_ne!(RAY_QUERY_BUDGET_SITE_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);

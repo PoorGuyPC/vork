@@ -1,6 +1,7 @@
 // Internal dense-grid traversal. Consumers must retain the published snapshot
 // for the whole exposure and reject nonfinite fields before shading it.
 import implicit_cell;
+import implicit_bounds;
 import vork_constants;
 
 #include "implicit_unroll.slang"
@@ -154,19 +155,9 @@ ImplicitGridHit vork_device_call_implicit_grid_hit<G:IImplicitGrid>(G grid,float
     if(strictly_positive && threshold==0.) return hit;
     // Cell-centred data extends constantly through each outer half-cell.
     // Close negative regions at the physical domain faces, without moving nodes.
-    float box_near=-REG_FP32_MAX,box_far=REG_FP32_MAX;
-    float3 entry_normal=0.,exit_normal=0.;
-    [unroll] for(uint axis=0u;axis<3u;axis++) {
-        if(direction[axis]==0.) {
-            if(origin[axis]<-1. || origin[axis]>1.) return hit;
-        } else {
-            float a=(-1.-origin[axis])/direction[axis];
-            float b=(1.-origin[axis])/direction[axis];
-            float first=min(a,b),last=max(a,b);
-            if(first>box_near) {box_near=first;entry_normal=0.;entry_normal[axis]=direction[axis]>0. ? -1. : 1.;}
-            if(last<box_far) {box_far=last;exit_normal=0.;exit_normal[axis]=direction[axis]>0. ? 1. : -1.;}
-        }
-    }
+    float box_near,box_far;
+    float3 entry_normal,exit_normal;
+    if(!implicit_bounds(origin,direction,box_near,box_far,entry_normal,exit_normal)) return hit;
     float near=max(minimum,box_near),far=min(maximum,box_far);
     if(near>far) return hit;
     if(near==box_near && implicit_boundary_value(grid,threshold,origin+near*direction)<0.) {

@@ -31,6 +31,24 @@
 [[vk::binding(4,4)]] RWStructuredBuffer<float4> hit_eval_pending;
 #endif
 
+import implicit_scene;
+
+// Keep the four common words at their original offsets for scatter and
+// resolve. Only field scenes have the three extra planes after the tile.
+static const uint HIT_REQ_FLAG_FIELD = 1u << 25u;
+FieldHit hit_wf_field(uint slot,uint flags) {
+    FieldHit root={};
+#ifndef VORK_NO_IMPLICIT
+    if((flags & HIT_REQ_FLAG_FIELD)!=0u) {
+        let at=4u*hit_eval_config.y+slot;
+        let local_t=hit_eval_requests[at];
+        root=FieldHit(true,local_t.w,local_t.xyz,hit_eval_requests[at+hit_eval_config.y].xyz,
+            hit_eval_requests[at+2u*hit_eval_config.y].xyz);
+    }
+#endif
+    return root;
+}
+
 static const uint HIT_REQ_FLAG_LOBE_PICK = 1u << 24u;
 static const uint HIT_REQ_TAG_MASK = 0x00ffffffu;
 
@@ -44,6 +62,7 @@ static const uint GI_PEND_FLAG_CONNECTION = 1u;
 static const uint GI_PEND_FLAG_LIGHT_PILOT = 2u;
 static const uint GI_PEND_FLAG_PILOT = 4u;
 static const uint GI_PEND_FLAG_HAS_HIT = 8u;
+static const uint GI_PEND_FLAG_DEFERRED = 16u;
 
 static const uint REFL_PEND_WORDS = 7u;
 static const uint REFL_PEND_FLAG_CONNECTION = 1u;
@@ -55,6 +74,42 @@ uint hit_wf_bin_offset_at(uint b) { return 3u + hit_eval_config.z + b; }
 uint hit_wf_sorted_at(uint pos) { return 3u + 3u * hit_eval_config.z + pos; }
 uint hit_wf_pixel_head_at(uint local_pixel) { return 3u + 3u * hit_eval_config.z + hit_eval_config.y + local_pixel; }
 uint hit_wf_continue_at(uint index) { return 3u + 3u * hit_eval_config.z + hit_eval_config.y + hit_eval_config.w + index; }
+
+static const uint HIT_REQ_FLAG_MISS = 1u << 26u;
+
+void hit_wf_store(uint slot,
+    uint instance,
+    uint primitive,
+    uint object,
+    uint tag,
+    bool use_lobe_pick,
+    float2 barycentrics,
+    float2 footprint,
+    float3 direction,
+    float lobe_u,
+    float3 hit_world,
+    uint orig_hit_id_override,
+    bool use_override,
+    FieldHit root
+) {
+    uint dummy;
+    InterlockedAdd(hit_eval_bins[hit_wf_bin_count_at(tag)], 1u, dummy);
+    var tag_word = (tag & HIT_REQ_TAG_MASK) | (use_lobe_pick ? HIT_REQ_FLAG_LOBE_PICK : 0u);
+#ifndef VORK_NO_IMPLICIT
+    if(root.found) {
+        tag_word |= HIT_REQ_FLAG_FIELD;
+        let at=4u*hit_eval_config.y+slot;
+        hit_eval_requests[at]=float4(root.local,root.t);
+        hit_eval_requests[at+hit_eval_config.y]=float4(root.normal,0.);
+        hit_eval_requests[at+2u*hit_eval_config.y]=float4(root.shading_normal,0.);
+    }
+#endif
+    hit_eval_requests[slot * 4u + 0u] = asfloat(uint4(instance, primitive, object, tag_word));
+    hit_eval_requests[slot * 4u + 1u] = float4(barycentrics, footprint);
+    hit_eval_requests[slot * 4u + 2u] = float4(direction, lobe_u);
+    let orig = use_override ? orig_hit_id_override : slot;
+    hit_eval_requests[slot * 4u + 3u] = float4(hit_world, asfloat(orig));
+}
 
 // Append one secondary hit request (bin 0 = built-in, 1..=B = authored).
 // Returns the allocated request slot, or 0xffffffffu if capacity is reached.
@@ -70,18 +125,13 @@ uint hit_wf_enqueue(
     float lobe_u,
     float3 hit_world,
     uint orig_hit_id_override,
-    bool use_override
+    bool use_override,
+    FieldHit root
 ) {
     uint slot;
     InterlockedAdd(hit_eval_bins[0u], 1u, slot);
     if (slot >= hit_eval_config.y) { return 0xffffffffu; }
-    uint dummy;
-    InterlockedAdd(hit_eval_bins[hit_wf_bin_count_at(tag)], 1u, dummy);
-    let tag_word = (tag & HIT_REQ_TAG_MASK) | (use_lobe_pick ? HIT_REQ_FLAG_LOBE_PICK : 0u);
-    hit_eval_requests[slot * 4u + 0u] = asfloat(uint4(instance, primitive, object, tag_word));
-    hit_eval_requests[slot * 4u + 1u] = float4(barycentrics, footprint);
-    hit_eval_requests[slot * 4u + 2u] = float4(direction, lobe_u);
-    let orig = use_override ? orig_hit_id_override : slot;
-    hit_eval_requests[slot * 4u + 3u] = float4(hit_world, asfloat(orig));
+    hit_wf_store(slot,instance,primitive,object,tag,use_lobe_pick,barycentrics,footprint,
+        direction,lobe_u,hit_world,orig_hit_id_override,use_override,root);
     return slot;
 }

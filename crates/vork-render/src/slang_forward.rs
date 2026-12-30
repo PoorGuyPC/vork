@@ -634,10 +634,10 @@ impl SlangScene {
                 modules.push((main, text));
             }
             let attributes = self.attributes;
-            let mut defines = vec![
-                "-DVORK_AOV_COUNT=0".to_owned(),
-                "-DVORK_NO_IMPLICIT".to_owned(),
-            ];
+            let mut defines = vec!["-DVORK_AOV_COUNT=0".to_owned()];
+            if !self.path_fields {
+                defines.push("-DVORK_NO_IMPLICIT".to_owned());
+            }
             if self.native_curves {
                 defines.push("-DVORK_NATIVE_CURVES".to_owned());
                 if metal {
@@ -1157,17 +1157,17 @@ impl SlangScene {
             vec!["-DVORK_MATERIAL_WORDS_REGISTER=t3","-DVORK_FRAME_LIGHTS_REGISTER=t30","-DVORK_FRAME_CLUSTERS_REGISTER=b29","-DVORK_POINT_WORDS_REGISTER=t2"]
         }else{Vec::new()};
         let kernel_module = match main {
-            "gi_programs" | "gi_wavefront_trace" | "gi_wavefront_shade" => "gi_ray",
-            "reflections_programs" | "reflections_wavefront_trace" | "reflections_wavefront_shade" | "reflections_wavefront_continue" => "reflections_hits",
+            "gi_programs" | "gi_wavefront_fields" | "gi_wavefront_trace" | "gi_wavefront_shade" => "gi_ray",
+            "reflections_programs" | "reflections_wavefront_trace" | "reflections_wavefront_shade" | "reflections_wavefront_fields" | "reflections_wavefront_continue" => "reflections_hits",
             "probe_programs" => "probe_update",
             _ => "",
         };
         let mut native_registers = if metal {
             crate::forward_variant::hit_kernel_registers(kernel_module,
                 main == "probe_programs" || (self.probes && matches!(main,
-                    "gi_programs" | "gi_wavefront_trace" | "gi_wavefront_shade"
+                    "gi_programs" | "gi_wavefront_fields" | "gi_wavefront_trace" | "gi_wavefront_shade"
                     | "reflections_programs" | "reflections_wavefront_trace" | "reflections_wavefront_shade"
-                    | "reflections_wavefront_continue")))
+                    | "reflections_wavefront_fields" | "reflections_wavefront_continue")))
         } else {Vec::new()};
         if metal && matches!(main, "path_raygen"|"path_coverage"|"path_material"|"path_camera_unit"|"path_environment_unit"|"path_propagation_unit") {
             native_registers=crate::forward_variant::hit_kernel_registers("path",false);
@@ -2498,6 +2498,7 @@ impl SlangForward {
         }
         if let ProgramKernel::GiWavefront { stage, features, emitter_profiles } = kernel {
             let (entry_name, threads, call, needs_prepared, needs_shadow) = match stage {
+                GiStage::Fields => ("gi_wavefront_fields", (64, 1, 1), "gi_fields_worker<Key,", false, false),
                 GiStage::Trace => ("gi_wavefront_trace", native::GI_RAY_COMPUTE.threads, "gi_trace<Key,", false, false),
                 GiStage::Shade => ("gi_wavefront_shade", (64, 1, 1), "gi_shade<Key,PreparedHitPrograms,", true, true),
             };
@@ -2553,6 +2554,7 @@ impl SlangForward {
         if let ProgramKernel::ReflectionsWavefront { stage, features, emitter_profiles } = kernel {
             let threads = native::REFLECTIONS_HITS_COMPUTE.threads;
             let (entry_name, call, needs_prepared, needs_shadow) = match stage {
+                ReflectionsStage::Fields => ("reflections_wavefront_fields", "reflections_fields<Key,", false, false),
                 ReflectionsStage::Trace => ("reflections_wavefront_trace", "reflections_trace<Key,", false, false),
                 ReflectionsStage::Shade => ("reflections_wavefront_shade", "reflections_shade<Key,PreparedHitPrograms,", true, true),
                 ReflectionsStage::Continue => ("reflections_wavefront_continue", "reflections_continue<Key,", false, false),
@@ -2800,8 +2802,10 @@ mod tests {
         for kernel in [
             ProgramKernel::Gi { features: 0, emitter_profiles: false },
             ProgramKernel::Reflections { features: 0, emitter_profiles: false },
+            ProgramKernel::GiWavefront { stage: GiStage::Fields, features: 0, emitter_profiles: false },
             ProgramKernel::GiWavefront { stage: GiStage::Trace, features: 0, emitter_profiles: false },
             ProgramKernel::GiWavefront { stage: GiStage::Shade, features: 0, emitter_profiles: false },
+            ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Fields, features: 0, emitter_profiles: false },
             ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Trace, features: 0, emitter_profiles: false },
             ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Shade, features: 0, emitter_profiles: false },
             ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Continue, features: 0, emitter_profiles: false },

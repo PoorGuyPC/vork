@@ -285,13 +285,13 @@ impl Resources {
                     eval_hits: bufs.eval_hits,
                     eval_units: s.hit_eval_units.clone(),
                     shade: refl_wf.shade.clone(),
+                    fields: refl_wf.fields.clone(),
                     continue_trace: refl_wf.continue_trace.clone(),
                     resolve: s.pipelines.hit_eval_refl_resolve_pipeline.get().context("secondary hit wavefront reflections resolve pipeline")?.clone(),
                     prefix_bind: bufs.prefix_bind,
                     wf_bind: bufs.wf_bind,
                     args: bufs.args,
                     config_stride: bufs.config_stride,
-                    max_continue_rounds: if has_continue { vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS } else { 0 },
                 }),
                 refl_wf.trace.clone(),
                 resolve_bind,
@@ -1467,12 +1467,12 @@ import vork_control_sample;
 
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn wavefront_reflection_continuation_depth_below_at_and_beyond_limit() -> Result<()> {
+    fn wavefront_reflection_drains_stacked_panes_across_batches() -> Result<()> {
         let r = crate::test_renderer()?;
         if !r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY | crate::rt::HIT_BUFFER_FEATURES) {
             return Ok(());
         }
-        let limit = vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS;
+        let deepest = 25;
         let build_scene = |panes: u32, sky_backdrop: bool, authored_mirror: bool| -> serde_json::Value {
             let mut materials = serde_json::json!({
                 "pane": {
@@ -1590,9 +1590,9 @@ import vork_control_sample;
             }
             scene.render.settings = vork_scene::test_settings(&settings, overrides.as_object().unwrap())?;
             if let Some(path) = scene.render.settings.integrator.path_mut() {
-                path.quality.bounces.total = limit + 8;
-                path.quality.bounces.transmission = limit + 8;
-                path.quality.bounces.transparent = limit + 8;
+                path.quality.bounces.total = deepest + 8;
+                path.quality.bounces.transmission = deepest + 8;
+                path.quality.bounces.transparent = deepest + 8;
             }
             let mut installed = r.install(scene, Path::new("."))?;
             if expect_wavefront {
@@ -1606,8 +1606,7 @@ import vork_control_sample;
             Ok((mean, collector.snapshot()))
         };
 
-        // Below (4), at (8, both opaque backdrop and sky), and beyond (9) the continuation limit.
-        for (panes, sky_backdrop) in [(4, false), (limit, false), (limit, true), (limit + 1, false)] {
+        for (panes, sky_backdrop) in [(4, false), (8, true), (9, false), (deepest, false)] {
             let (wf_mean, wf_warnings) = render_mean(build_scene(panes, sky_backdrop, true), "std/final", true)?;
             let (ref_final, ref_final_warnings) = render_mean(build_scene(panes, sky_backdrop, false), "std/final", false)?;
             let (ref_path, _) = render_mean(build_scene(panes, sky_backdrop, false), "std/path", false)?;
@@ -1617,14 +1616,18 @@ import vork_control_sample;
             assert!((ref_path / analytic - 1.0).abs() < 0.04, "path reference drifted: {ref_path} vs {analytic}");
             let limit_warnings: Vec<_> = wf_warnings.iter().filter(|w| w.code == "reflection_continuation_limit").collect();
             assert!(ref_final_warnings.iter().all(|w| w.code != "reflection_continuation_limit"));
-            if panes <= limit {
-                assert!((wf_mean / ref_path - 1.0).abs() < 0.04, "panes={panes} sky={sky_backdrop}: wavefront {wf_mean} disagreed with path {ref_path}");
-                assert!(limit_warnings.is_empty(), "unexpected continuation warning at panes={panes}: {limit_warnings:?}");
-            } else {
-                assert!(wf_mean < 0.05 * ref_path, "panes={panes}: expected omitted backdrop beyond limit, got {wf_mean} vs {ref_path}");
-                assert_eq!(limit_warnings.len(), 1, "expected reflection_continuation_limit warning beyond limit, got {wf_warnings:?}");
-                assert_eq!(limit_warnings[0].requested["node"], format!("pane_{limit}"), "warning should name the exhausted pane: {:?}", limit_warnings[0]);
-                assert!(limit_warnings[0].dropped.contains(&format!("{limit}-round")), "{}", limit_warnings[0].dropped);
+            assert!((wf_mean / ref_path - 1.0).abs() < 0.04, "panes={panes} sky={sky_backdrop}: wavefront {wf_mean} disagreed with path {ref_path}");
+            assert!(limit_warnings.is_empty(), "unexpected continuation warning at panes={panes}: {limit_warnings:?}");
+            if panes > 8 {
+                let mut doc = build_scene(panes, sky_backdrop, false);
+                doc["buffers"]["phi"] = serde_json::json!({"type":"f32", "dims":[2,2,2], "data":[-1.,1.,1.,1.,1.,1.,1.,1.]});
+                doc["geometry"]["field"] = serde_json::json!({"topology":"implicit","attributes":{"phi":"phi"}});
+                doc["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type":"mesh", "geometry":"field", "materials":["backdrop"], "translation":[10.,0.,0.]
+                }));
+                let (mean, warnings) = render_mean(doc, "std/final", true)?;
+                assert!((mean / analytic - 1.).abs() < 0.04, "panes={panes}: field scene {mean} vs {analytic}");
+                assert!(warnings.iter().all(|w| w.code != "reflection_continuation_limit"));
             }
         }
         Ok(())

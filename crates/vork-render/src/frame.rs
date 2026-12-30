@@ -673,6 +673,7 @@ pub struct FrameSlot {
     /// The other spatial/temporal recording for an animated shutter. Both share
     /// the output texture; only the selected recording supplies this exposure.
     shutter_view: Option<ViewState>,
+    alternate_captures: Vec<Option<(crate::render_images::CaptureView, Option<crate::render_images::CaptureView>)>>,
     capture_images: bool,
     seed_views: Vec<crate::render_images::CaptureView>,
     seed_queries: Option<wgpu::QuerySet>,
@@ -697,7 +698,7 @@ pub struct FrameSlot {
     pub(crate) main_lighting: crate::values::ViewLightUniform,
     pub(crate) deforms: Vec<Option<EvaluatedGeometry>>,
     pub(crate) geometry_chain: crate::geometry_chain::Frame,
-    pub(crate) triangle_bounds: std::collections::HashMap<wgpu::Buffer, (u64, (Vec3, Vec3))>,
+    triangle_range: Option<crate::triangle_range::Check>,
     pub(crate) geometry_bounds: Vec<Option<(Vec3,Vec3)>>,
     /// Frame-private TLAS and deformed BLAS of scenes with a ray technique.
     pub(crate) rays: Option<crate::rt::FrameRays>,
@@ -705,7 +706,8 @@ pub struct FrameSlot {
     pub(crate) objects: wgpu::Buffer,
     pub(crate) worlds: Vec<Mat4>,
     pub(crate) previous_worlds: Vec<Mat4>,
-    pub(crate) animation_values: animation::Samples,
+    exposure_settings: values::ExposureSettings,
+    pub(crate) animation_values: values::FrameSample,
     pub(crate) previous_animation_values: animation::Samples,
     pub(crate) offset_values: values::OffsetValues,
     pub(crate) sampled_nodes: Vec<Option<install::EvalNode>>,
@@ -1739,6 +1741,8 @@ impl FrameSlot {
         .then(|| s.material_table.frame_with_images(r, &image_targets, s.spill_reservation(r),
             s.uses_device_path_pool(), s.dense.as_ref().filter(|_| volume_endpoints),
             s.reservations.sparse_volume_bytes, authored_normal_bytes)).transpose()?;
+        let triangle_range = crate::triangle_range::Check::new(r, s, &objects,
+            frame_materials.as_ref().map_or_else(|| s.material_table.records(), |m| &m.records));
         let computed_bounds=computed_geometry::BoundsPublication::new(r,s,&deforms,frame_materials.as_ref());
         let compute_commands = s
             .compute
@@ -1771,6 +1775,7 @@ impl FrameSlot {
                 output: None,
             },
             s.main_subset.as_ref(),
+            crate::plan::sampling_counts(&s.render, true),
         )?;
         let photon_bounds = crate::photon_bounds::Frame::new(
             r,
@@ -1905,6 +1910,7 @@ impl FrameSlot {
             geometry,
             controls: None,
             shutter_view: None,
+            alternate_captures: Vec::new(),
             capture_images: false,
             seed_views: Vec::new(),
             seed_queries: s.plan.effects.image_feedback.then(|| d.create_query_set(&wgpu::QuerySetDescriptor {label: Some("seed capture timestamps"), ty: wgpu::QueryType::Timestamp, count: timing::count()})),
@@ -1938,14 +1944,15 @@ impl FrameSlot {
             spill_page_snapshots: None,
             deforms,
             geometry_chain,
-            triangle_bounds: Default::default(),
+            triangle_range,
             geometry_bounds: vec![None;s.draws.len()],
             rays,
             camera_data: CameraRecord::default(),
             objects,
             worlds: s.nodes.iter().map(|n| n.world).collect(),
             previous_worlds: s.nodes.iter().map(|n| n.world).collect(),
-            animation_values: s.animation.samples(),
+            exposure_settings: values::ExposureSettings::new(&s.animation),
+            animation_values: values::FrameSample::new(&s.animation),
             previous_animation_values: s.animation.samples(),
             offset_values,
             instance_poses,
@@ -2001,12 +2008,14 @@ impl FrameSlot {
             sample_segments: Default::default(),
             display_exposure_gain: 1.,
         };
+        let open = crate::plan::effective_shutter(&s.render).is_some_and(|m| m.shutter > 0.);
         for (index, image) in s.graph.views.image_renders().enumerate() {
+            slot.alternate_captures.push(None);
             let desc = &s.graph.views.entries[s.graph.views.images.start + index];
-            let view = crate::render_images::CaptureView::new(s, r, &mut slot, desc, image)?;
+            let view = crate::render_images::CaptureView::new(s, r, &mut slot, desc, image, open)?;
             slot.image_views.push(view);
             if s.plan.effects.image_feedback {
-                let seed = crate::render_images::CaptureView::new(s, r, &mut slot, desc, image)?;
+                let seed = crate::render_images::CaptureView::new(s, r, &mut slot, desc, image, open)?;
                 slot.seed_views.push(seed);
             }
         }
@@ -2184,6 +2193,7 @@ impl FrameSlot {
                 rays: self.rays.as_ref(),
             },
             s.main_subset.as_ref(),
+            crate::plan::sampling_counts(render, true),
         )
     }
     fn can_batch_samples(&self, s: &InstalledScene) -> bool {
@@ -2216,9 +2226,7 @@ impl FrameSlot {
         ensure!(time.is_finite() && time >= 0., "time must be nonnegative and finite");
         // Resolve once at the nominal exposure time, before selecting recorded
         // spatial work. Sample-time render evaluation must not change this plan.
-        s.animation.sample_into(time, &mut self.animation_values);
-        s.animation.apply_render(&mut self.animation_values, &s.render);
-        let exposure_render = self.animation_values.render.as_ref().unwrap().clone();
+        let exposure_render = self.exposure_settings.resolve(&s.animation, time, &s.render).clone();
         ensure!(exposure_render.motion_blur.as_ref().is_none_or(|m| m.shutter.is_finite() && m.shutter >= 0.),
             "animated shutter must be nonnegative and finite");
         let shutter = crate::plan::effective_shutter(&exposure_render).cloned();
@@ -2240,6 +2248,24 @@ impl FrameSlot {
             std::mem::swap(&mut other.write_color, &mut self.view.write_color);
             std::mem::swap(&mut self.view, other);
             ensure!(self.view.visibility_samples == visibility_samples, "shutter recording has wrong visibility budget");
+            // A shutter crossing changes the visibility layout of every
+            // time-varying producer. Retain both recordings as for the camera.
+            for (i, image) in s.graph.views.image_renders().enumerate() {
+                if image.shutter_stream.is_none() { continue; }
+                if self.alternate_captures[i].is_none() {
+                    let desc = &s.graph.views.entries[s.graph.views.images.start + i];
+                    let open = self.exposure_shutter.as_ref().is_some_and(|m| m.shutter > 0.);
+                    let capture = crate::render_images::CaptureView::new(s, r, self, desc, image, open)?;
+                    let seed = s.plan.effects.image_feedback.then(||
+                        crate::render_images::CaptureView::new(s, r, self, desc, image, open)).transpose()?;
+                    self.alternate_captures[i] = Some((capture, seed));
+                }
+                let (capture, seed) = self.alternate_captures[i].as_mut().unwrap();
+                std::mem::swap(&mut self.image_views[i], capture);
+                if let Some(seed) = seed {
+                    std::mem::swap(&mut self.seed_views[i], seed);
+                }
+            }
             // These secondary producers bind the selected view's lighting globals.
             if let (Some(volume), Some(rays)) = (&s.probes, self.rays.as_ref()) {
                 self.probes = Some(volume.slot(s, &r.device, &self.view, &self.objects, rays,
@@ -2702,6 +2728,9 @@ impl FrameSlot {
                     let (height, band_rows) = self.shading_band_share();
                     buffers.push((crate::graph::PublicationDiagnostic::Shader { height, band_rows }, buffer.clone()));
                 }
+                if let Some(check) = &self.triangle_range {
+                    buffers.push((crate::graph::PublicationDiagnostic::TriangleRange(check.names.clone()), check.readback.clone()));
+                }
                 if let Some(env)=&self.environment_diagnostics {buffers.push((crate::graph::PublicationDiagnostic::Environment,env.readback.clone()));}
                 if let Some(compute)=&self.compute {buffers.push((crate::graph::PublicationDiagnostic::Placement,compute.error_readback.clone()));}
                 buffers.push((crate::graph::PublicationDiagnostic::Timestamps {
@@ -2751,6 +2780,7 @@ impl FrameSlot {
         image_changes: &mut values::ChangeTracker,
     ) {
         self.changes.invalidate_all();
+        self.animation_values.invalidate();
         self.offset_values.mark_all_objects_dirty();
         if let Some(rays) = &mut self.rays {
             rays.invalidate_aborted();
@@ -2920,6 +2950,9 @@ impl FrameSlot {
         // Zero-shutter Vector controls select the nominal sample's surface.
         // Its capture textures already exist from the ordinary sample above.
         let mut capture = self.vector_endpoint_flags == 0 && self.capture_images && !self.image_views.is_empty();
+        if s.graph.views.invariant_captures && self.view.sample_index > 0 {
+            capture = false;
+        }
         let seed = capture && s.plan.effects.image_feedback;
         if seed { probes = s.probes.is_some(); }
         let mut seed_views = std::mem::take(&mut self.seed_views);
@@ -2942,6 +2975,14 @@ impl FrameSlot {
                     let id = s.graph.views.images.start + index;
                     let dependency_changed = s.graph.views.entries[id].reads.iter()
                         .any(|read| image_dirty[read.0 - s.graph.views.images.start]);
+                    // A feedback seed overwrites the entire capture set.
+                    // Otherwise a fixed producer survives the whole exposure.
+                    if self.view.sample_index > 0 && !seed && !image.varying
+                        && !dependency_changed && !s.plan.effects.path
+                        && s.probes.is_none() && s.fibre.is_none()
+                    {
+                        return Ok(());
+                    }
                     image_dirty[index] = view.prepare(s, self, image, uniform,
                         image_changes, id, dependency_changed || seed, lighting_revisions)?;
                     Ok(())
@@ -3244,6 +3285,9 @@ impl FrameSlot {
         };
         self.point_publication.encode(r, &mut encoder, lod_view);
         self.computed_bounds.encode(&mut encoder);
+        if let Some(check) = &self.triangle_range {
+            if sample == 0 || !self.reuse_values { check.encode(&mut encoder, sample == 0); }
+        }
         if let Some(photon_bounds) = &mut self.photon_bounds {
             if !self.reuse_values || !photon_bounds.populated || capture {
                 let extra_lights: Vec<_> = image_views.iter().chain(&seed_views)
@@ -3477,7 +3521,7 @@ impl FrameSlot {
                     if self.sequence_capture && filter != Some(false)
                         && let Some(stage) = &self.view.post.denoiser
                     {
-                        stage.run(r, &mut encoder, self.view.sample_count, self.display_exposure_gain, &mut self.denoise_ms, &mut self.sample_segments)?;
+                        stage.run(r, &mut encoder, self.view.sample_count, self.display_exposure_gain, &mut self.denoise_ms, &mut self.sample_segments, Some(&s.secondary_tiles))?;
                         self.captured_denoised = stage.capture_denoised(
                             r,
                             &mut encoder,
@@ -3489,7 +3533,7 @@ impl FrameSlot {
                         if self.sample_window.is_some_and(|w| w.end < w.budget) {
                             saved_sum = Some(stage.save_sum(r, &mut encoder));
                         }
-                        stage.run(r, &mut encoder, self.view.sample_count, self.display_exposure_gain, &mut self.denoise_ms, &mut self.sample_segments)?;
+                        stage.run(r, &mut encoder, self.view.sample_count, self.display_exposure_gain, &mut self.denoise_ms, &mut self.sample_segments, Some(&s.secondary_tiles))?;
                     } else if let Some(stage) = self.view.post.reconstruction.as_ref().or_else(|| {
                         self.view.post.denoiser.as_ref()
                             .filter(|_| s.render.compositor.is_empty() && !s.has_catchers)
@@ -3678,6 +3722,7 @@ impl FrameSlot {
         // sample; nominal controls do not write transport diagnostics. Copying
         // after every accumulation sample would add needless storage barriers.
         if bits.final_sample {
+            if let Some(check) = &self.triangle_range { check.finish(&mut encoder); }
             if let Some(compute)=&self.compute {encoder.copy_buffer_to_buffer(&compute.errors,0,&compute.error_readback,0,8);}
             if let Some(destination) = &self.slot_overflow {
                 for (index, view) in self.views().enumerate() {
@@ -3968,6 +4013,7 @@ impl FrameSlot {
                 _ if code == 0 => {}
                 Diagnostic::Environment => { failure.get_or_insert_with(environment_refusal); }
                 Diagnostic::SolverStatus(message) => { failure.get_or_insert_with(|| crate::failure::scene(invalidated(format!("{message} (reported value: {code})")))); }
+                Diagnostic::TriangleRange(names) => { failure = Some(crate::triangle_range::refusal(&names, code)); }
                 Diagnostic::Placement => { failure.get_or_insert_with(|| placement_refusal(code)); }
                 Diagnostic::ComputedGeometry => { failure.get_or_insert_with(|| invalidated(computed_geometry::Bounds::validation_message(code).to_owned())); }
                 Diagnostic::TriangleDisplacement(draw) => {
@@ -4158,6 +4204,7 @@ impl FrameSlot {
             self.shader_error_readback.as_ref(),
             self.environment_diagnostics.as_ref().map(|v|&v.readback),
             self.exposure_report.pending(),
+            self.triangle_range.as_ref().map(|c| &c.readback),
             self.compute.as_ref().map(|c|&c.error_readback),
             self.probe_feedback.as_ref().map(|(_,buffer)|buffer),
             self.view.crypto.as_ref().map(|c| &c.stats_readback),
@@ -4249,6 +4296,10 @@ impl FrameSlot {
             Err(error) => (None, Err(error)),
         };
         let environment_invalid=self.environment_diagnostics.as_ref().is_some_and(|v|read(&v.readback)[0][0]!=0);
+        let triangle_error = self.triangle_range.as_ref().and_then(|check| {
+            let code = read(&check.readback)[0][0];
+            (code != 0).then(|| crate::triangle_range::refusal(&check.names, code))
+        });
         let placement_errors=self.compute.as_ref().map(|c|read(&c.error_readback)).and_then(|p|p.first().copied()).map_or(0,|p|p[0]);
         let probe_pages=if let Some((source,status))=&self.probe_feedback {
             debug_assert_eq!(status.size(),4,"accepted exposures transfer only probe status");
@@ -4358,6 +4409,12 @@ impl FrameSlot {
             slot.pending = false;
             if let Some(checkpoint)=slot.simulation_checkpoint.take() {for buffer in checkpoint.buffers {buffer.unmap();}}
         };
+        // Invalid geometry can also trigger downstream shading diagnostics.
+        // Report the offending mesh before considering any of those.
+        if let Some(error) = triangle_error {
+            fail(self);
+            return Err(self.authored(r, completion, error));
+        }
         // A bounded kernel loop that reached its limit names itself in its own word,
         // whichever code won the shared one; it outranks capacity retries.
         let verdict = self.shader_diagnostic(r, shader_diagnostics.as_deref().unwrap_or_default().as_flattened());
@@ -5909,6 +5966,65 @@ mod profiling_tests {
         for image in input["images"].as_object_mut().unwrap().values_mut() {
             image["render"]["resolution"] = serde_json::json!([16,16]);
         }
+        let mut still = input.clone();
+        still["animation"] = serde_json::json!([]);
+        still["render"]["motion_blur"]["shutter"] = 0.5.into();
+        let mut scene = crate::test_scene(still.clone(), Path::new("."))?;
+        scene.render.settings = vork_scene::Settings::for_test_profile("std/final", Default::default());
+        scene.render.settings.samples = 8;
+        scene.render.settings.disable_denoiser();
+        let static_views = r.install(scene, Path::new("."))?;
+        assert!(static_views.graph.views.invariant_captures, "fixed aim and focus do not animate a capture");
+        let mut still_slot = static_views.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        still_slot.submit(&static_views, &r, 1.)?;
+        still_slot.collect(&r)?;
+        for capture in &still_slot.image_views {
+            assert_eq!((capture.publications, capture.view.visibility_samples), (1, 8));
+        }
+        drop(still_slot);
+        drop(static_views);
+
+        // Only the relay camera moves. A constant upstream texture must
+        // survive all four shutter instants, including the nominal controls.
+        still["animation"] = serde_json::json!([{"tracks":[{
+            "path":["nodes","relay_camera","translation"],
+            "keys":[[0,[-10,0,6]],[2,[-9,0,6]]]
+        }]}]);
+        // Isolate the direct image DAG from scene-wide ray feedback.
+        for node in still["nodes"].as_array_mut().unwrap() {
+            if let Some(children) = node.get_mut("children").and_then(serde_json::Value::as_array_mut) {
+                for child in children {
+                    if child["type"] == "light" {
+                        child["shadowed_by"] = serde_json::json!([]);
+                    }
+                }
+            }
+        }
+        let mixed = r.install(crate::test_scene(still.clone(), Path::new("."))?, Path::new("."))?;
+        let mut mixed_slot = mixed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        mixed_slot.submit(&mixed, &r, 1.)?;
+        mixed_slot.collect(&r)?;
+        assert_eq!(mixed_slot.image_views[0].publications, 1);
+        assert_eq!(mixed_slot.image_views[0].view.visibility_samples, 4);
+        assert_eq!(mixed_slot.image_views[1].view.visibility_samples, 1);
+        assert!(mixed_slot.image_views[1].publications >= 4);
+        drop(mixed_slot);
+        drop(mixed);
+
+        // Environment energy is a node track outside the local light list.
+        still["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+            "type":"light","name":"sky","shape":"environment","energy":1
+        }));
+        still["animation"] = serde_json::json!([{"tracks":[{
+            "path":["nodes","sky","energy"], "keys":[[0,0],[2,2]]
+        }]}]);
+        let sky = r.install(crate::test_scene(still, Path::new("."))?, Path::new("."))?;
+        let mut sky_slot = sky.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        sky_slot.submit(&sky, &r, 1.)?;
+        sky_slot.collect(&r)?;
+        assert!(sky_slot.image_views.iter().all(|capture| capture.publications >= 4));
+        drop(sky_slot);
+        drop(sky);
         let track = serde_json::json!({"tracks":[{"path":["render","motion_blur","shutter"],
             "keys":[[0,0],[1,1],[2,0]]}]});
         input["animation"].as_array_mut().unwrap().push(track);
@@ -5920,6 +6036,10 @@ mod profiling_tests {
             let actual = slot.collect(&r)?;
             assert_eq!(slot.view.sample_count,if width>0. {4} else {1});
             assert_eq!(slot.view.visibility_samples,if width>0. {1} else {4});
+            // The authored relay shader needs a resolved input. Its own
+            // output feeds native emission and can share the camera budget.
+            assert_eq!(slot.image_views[0].view.visibility_samples, 4);
+            assert_eq!(slot.view.sample_count * slot.image_views[1].view.visibility_samples as usize, 4);
             let mut fixed = input.clone();
             fixed["animation"].as_array_mut().unwrap().pop();
             fixed["render"]["motion_blur"] = if width>0. {serde_json::json!({"shutter":width})} else {serde_json::Value::Null};

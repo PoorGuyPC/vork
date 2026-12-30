@@ -5,8 +5,8 @@
 /// The native raster film consumers, shared by shipped and installed shaders.
 const RASTER_FILM_STAGES: &[(&[&str], &[&str])] = &[
     // Source module names also apply when validating a module without an entry.
-    (&["gi_ray"], &["gi_programs", "gi_wavefront_trace", "gi_wavefront_shade"]),
-    (&["reflections_hits"], &["reflections_programs", "reflections_wavefront_trace", "reflections_wavefront_shade", "reflections_wavefront_continue"]),
+    (&["gi_ray"], &["gi_programs", "gi_wavefront_fields", "gi_wavefront_trace", "gi_wavefront_shade"]),
+    (&["reflections_hits"], &["reflections_programs", "reflections_wavefront_trace", "reflections_wavefront_fields", "reflections_wavefront_shade", "reflections_wavefront_continue"]),
     (&["probe_update"], &["probe_programs"]),
     (&[], &["surface_main"]),
     (&[], &[

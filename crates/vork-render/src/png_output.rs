@@ -1,3 +1,4 @@
+use crate::denoise::sequence::Geometry;
 use crate::{FrameOutput, FrameReadback, ReadbackOutputs};
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
@@ -344,6 +345,37 @@ impl Outputs {
         types.dedup();
         types
     }
+    /// Per-destination storage in bytes per pixel, excluding shared inputs.
+    /// Allow up to two raw file lengths for the encoded Vec's growth. Only
+    /// multichannel EXR splits the frame into separate float channels.
+    pub(crate) fn encoding_bytes(&self, destination: crate::output_run::Destination,
+        depth: PngDepth, aovs: &[vork_scene::v2::Aov], crypto_levels: u32) -> u64 {
+        use crate::output_run::Destination;
+        use Output::*;
+        if destination == Destination::Jpeg { return 2 * 4; }
+        let exr = destination == Destination::Exr;
+        let direct = matches!(self.0.as_slice(), [Color]) && crypto_levels == 0;
+        self.0.iter().map(|output| {
+            let components = match output {
+                Camera => return 0,
+                Color | NoisyImage | Vector => 4,
+                Depth | ObjectIndex | MaterialIndex | SampleCount | Mist | Roughness
+                    | SpecularHitDistance | BounceCount | MaskCaustic | MaskVolume | MaskHair => 1,
+                Motion if exr => 2,
+                CryptoObject | CryptoMaterial | CryptoAsset => u64::from(crypto_levels / 2) * 4,
+                Aov(name) if aovs.iter().any(|a| a.name == *name && a.kind == vork_scene::v2::AovType::Value) => 1,
+                _ => 3,
+            };
+            if exr {
+                components * 4 * if direct { 2 } else { 3 }
+            } else if matches!(output, ViewNormal) || (matches!(output, Color) && depth == PngDepth::Eight) {
+                components * 2 // existing bytes feed the PNG encoder directly
+            } else {
+                components * 2 * 3 // big-endian words plus encoded bytes
+            }
+        }).sum()
+    }
+
     pub fn readback(&self, packed: bool, float: bool, png_depth: PngDepth) -> ReadbackOutputs {
         let color = packed && self.has(Output::Color);
         let has_light_groups = self.0.iter().any(|o| matches!(o, Output::LightGroup(_)));
@@ -448,6 +480,8 @@ enum Input {
     Ready {
         frame: usize,
         pixels: Arc<FrameOutput>,
+        geometry: Option<Arc<Geometry>>,
+        lease: Arc<crate::ring::Lease>,
     },
     /// A refused frame: its output orders complete with no files.
     Skip {
@@ -474,6 +508,7 @@ enum Job {
         outputs: Outputs,
         exr: bool,
         pixels: Arc<FrameOutput>,
+        geometry: Option<Arc<Geometry>>,
         lease: Option<Arc<crate::ring::Lease>>,
     },
 }
@@ -509,7 +544,12 @@ fn cicp(display: vork_scene::v2::OutputDisplay) -> Option<[u8; 4]> {
         Rec2100Hlg => Some([9, 18, 0, 1]),
     }
 }
+#[cfg(test)]
 fn encode(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDepth, display: vork_scene::v2::OutputDisplay) -> Result<Files> {
+    encode_planes(w, h, p, outputs, png_depth, display, None)
+}
+
+fn encode_planes(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDepth, display: vork_scene::v2::OutputDisplay, geometry: Option<&Geometry>) -> Result<Files> {
     use png::{
         BitDepth::{Eight, Sixteen},
         ColorType::{Grayscale, Rgb, Rgba},
@@ -550,7 +590,7 @@ fn encode(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, png_depth: PngDept
         png(&Output::Depth, Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
     }
     if outputs.has(Output::ObjectIndex) {
-        let words: Vec<_> = p.ids.iter().map(|v| v.to_be()).collect();
+        let words: Vec<_> = geometry.map_or(&p.ids, |g| &g.ids).iter().map(|v| v.to_be()).collect();
         png(&Output::ObjectIndex, Grayscale, Sixteen, bytemuck::cast_slice(&words))?;
     }
     if outputs.has(Output::ViewNormal) {
@@ -575,8 +615,13 @@ fn float_channels<'a, const N: usize>(
     names: [&'a str; N],
     values: &Option<Vec<[f32; N]>>,
 ) -> Result<Vec<(&'a str, Vec<f32>)>> {
+    split_channels(names, values.as_ref())
+}
+
+fn split_channels<'a, const N: usize>(
+    names: [&'a str; N], values: Option<&Vec<[f32; N]>>,
+) -> Result<Vec<(&'a str, Vec<f32>)>> {
     let values = values
-        .as_ref()
         .ok_or_else(|| anyhow!("EXR channels require float readback"))?;
     Ok(names
         .into_iter()
@@ -768,7 +813,12 @@ fn encode_exr_beauty(w: u32, h: u32, rgba: &[[f32; 4]], codec: crate::ExrCodec,
 }
 /// `color`: the storage space of the file's colour (beauty and colour AOVs), which the file names in its
 /// chromaticities and `vork:color_space`. Alpha, depth, indices, normals, motion, Cryptomatte and value AOVs are not colour.
+#[cfg(test)]
 fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: crate::ExrCodec, fps: Option<(i32,u32)>, color: crate::output_device::RawColor, block_batch: usize, exr_extra_attrs: &[(String, String)]) -> Result<Files> {
+    encode_exr_clock_planes(w, h, p, outputs, codec, fps, color, block_batch, exr_extra_attrs, None)
+}
+
+fn encode_exr_clock_planes(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: crate::ExrCodec, fps: Option<(i32,u32)>, color: crate::output_device::RawColor, block_batch: usize, exr_extra_attrs: &[(String, String)], geometry: Option<&Geometry>) -> Result<Files> {
     use exr::prelude::*;
     if matches!(outputs.0.as_slice(), [Output::Color]) && exr_extra_attrs.is_empty() {
         let pixels = p.linear_rgba.as_ref().ok_or_else(|| anyhow!("EXR channels require float readback"))?;
@@ -792,13 +842,12 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
                 "".into(),
                 vec![(
                     "Z",
-                    p.depth_f32
-                        .as_ref()
+                    geometry.map(|g| &g.depth).or(p.depth_f32.as_ref())
                         .ok_or_else(|| anyhow!("EXR depth requires float readback"))?
                         .clone(),
                 )],
             ),
-            Output::ObjectIndex => ("object_index".into(), vec![("X", p.ids.iter().map(|v| *v as f32).collect())]),
+            Output::ObjectIndex => ("object_index".into(), vec![("X", geometry.map_or(&p.ids, |g| &g.ids).iter().map(|v| *v as f32).collect())]),
             Output::ViewNormal => ("view_normal".into(), float_channels(["X", "Y", "Z"], &p.normals_f32)?),
             Output::DiffuseColor | Output::GlossyColor | Output::TransmissionColor => {
                 let factors = p.lobe_colors.as_ref().context("missing light pass colour factors")?;
@@ -814,7 +863,7 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
             Output::Ao => ("AO".into(), float_channels(["R", "G", "B"], &p.ao)?),
             Output::Uv => ("UV".into(), float_channels(["U", "V", "A"], &p.uv)?),
             Output::Vector => ("Vector".into(), float_channels(["X", "Y", "Z", "W"], &p.vector)?),
-            Output::Motion => ("motion".into(), float_channels(["X", "Y"], &p.motion_f32)?),
+            Output::Motion => ("motion".into(), split_channels(["X", "Y"], geometry.map(|g| &g.motion).or(p.motion_f32.as_ref()))?),
             Output::Camera => continue,
             Output::Aov(name) => {
                 let aov=p.aovs.get(name).ok_or_else(||anyhow!("missing AOV {name}"))?;
@@ -1219,17 +1268,18 @@ impl FrameOutputWriter {
                         outputs,
                         exr,
                         pixels,
+                        geometry,
                         lease,
                     } => {
                         let started = std::time::Instant::now();
                         let files =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if exr {
-                                    encode_exr_clock(w, h, &pixels, &outputs, exr_codec,Some(fps),raw,block_batch,&exr_extra_attrs)
+                                    encode_exr_clock_planes(w, h, &pixels, &outputs, exr_codec,Some(fps),raw,block_batch,&exr_extra_attrs,geometry.as_deref())
                                 } else if jpeg {
                                     jpeg_files(&pixels.rgba)
                                 } else {
-                                    encode(w, h, &pixels, &outputs, png_depth, display)
+                                    encode_planes(w, h, &pixels, &outputs, png_depth, display, geometry.as_deref())
                                 }
                             }))
                             .unwrap_or_else(|_| {
@@ -1288,7 +1338,7 @@ impl FrameOutputWriter {
                                     for (i, outputs) in groups.into_iter().enumerate() {
                                         queue(Job::Plane {
                                             order: (frame - first_frame) * plane_count + i,
-                                            frame, outputs, exr, pixels: pixels.clone(), lease: lease.clone(),
+                                            frame, outputs, exr, pixels: pixels.clone(), geometry: None, lease: lease.clone(),
                                         });
                                     }
                                 }
@@ -1303,7 +1353,7 @@ impl FrameOutputWriter {
                                 }
                             }
                         }
-                        Input::Ready { frame, pixels } => {
+                        Input::Ready { frame, pixels, geometry, lease } => {
                             let groups = if exr {
                                 vec![outputs.clone()]
                             } else {
@@ -1317,7 +1367,8 @@ impl FrameOutputWriter {
                                     outputs,
                                     exr,
                                     pixels: pixels.clone(),
-                                    lease: None,
+                                    geometry: geometry.clone(),
+                                    lease: Some(lease.clone()),
                                 });
                             }
                         }
@@ -1386,9 +1437,9 @@ impl FrameOutputWriter {
             .send(Input::Frame { frame, pixels })
             .map_err(|_| anyhow!("frame output workers stopped"))
     }
-    pub fn push_output(&self, frame: usize, pixels: Arc<FrameOutput>) -> Result<()> {
+    pub(crate) fn push_sequence(&self, frame: usize, pixels: Arc<FrameOutput>, geometry: Option<Arc<Geometry>>, lease: Arc<crate::ring::Lease>) -> Result<()> {
         self.jobs
-            .send(Input::Ready { frame, pixels })
+            .send(Input::Ready { frame, pixels, geometry, lease })
             .map_err(|_| anyhow!("frame output workers stopped"))
     }
     /// Write nothing for a refused frame, keeping later frames in order.
@@ -1420,3 +1471,15 @@ mod exr_tests;
 #[cfg(test)]
 #[path = "png_output_canvas_writer_tests.rs"]
 mod canvas_writer_tests;
+
+#[cfg(test)]
+#[test]
+fn sequence_encoding_storage_tracks_format_and_selected_passes() {
+    use crate::output_run::Destination::{Png, Exr};
+    let beauty = Outputs::new(vec![Output::Color]);
+    let layered = Outputs::new(vec![Output::Color, Output::Depth, Output::Motion]);
+    assert_eq!(beauty.encoding_bytes(Png, PngDepth::Eight, &[], 0), 8);
+    assert_eq!(beauty.encoding_bytes(Png, PngDepth::Sixteen, &[], 0), 24);
+    assert_eq!(beauty.encoding_bytes(Exr, PngDepth::Eight, &[], 0), 32);
+    assert_eq!(layered.encoding_bytes(Exr, PngDepth::Eight, &[], 0), (4 + 1 + 2) * 12);
+}

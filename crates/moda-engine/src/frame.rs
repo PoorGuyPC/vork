@@ -94,6 +94,13 @@ fn frame_projection(plan: &CoveragePlan, camera: Option<&CameraPresentOverride>,
     (uniforms, viewport, pixels)
 }
 
+// Cropping, memory planning and drawing must use the same scale. Even one
+// rounding bit above a power of two doubles the coverage grid.
+fn mask_pixel_scale(words: &[f32; 20], viewport: [f32; 4]) -> f64 {
+    (f64::from(words[0].abs()) * f64::from(viewport[2]))
+        .max(f64::from(words[5].abs()) * f64::from(viewport[3])) * 0.5
+}
+
 // Lavapipe clips triangles in f32 before rasterizing. When an off-screen
 // vertex is millions of pixels away, the computed intersection can round
 // back into the picture. Move the clip planes outward by several ULPs of
@@ -10231,8 +10238,8 @@ impl Engine {
         if !plan.masks.is_empty() {
             let pixels = camera.map_or([plan.width_px,plan.height_px], |c| [c.width_px,c.height_px]);
             let region_viewport = self.region_viewport(plan, camera);
-            let (_, _, projection) = frame_projection(plan, camera, region_viewport, pixels[0], pixels[1]);
-            let scale = projection[0].max(projection[1]);
+            let (words, viewport, projection) = frame_projection(plan, camera, region_viewport, pixels[0], pixels[1]);
+            let scale = mask_pixel_scale(&words, viewport);
             if let Some(masks) = crate::effects::mask::visible_masks(&plan.masks,
                 window, scale, projection, limits.max_texture_dimension_2d)? {
                 physical.get_or_insert_with(|| plan.clone()).masks = masks.into();
@@ -10316,8 +10323,7 @@ impl Engine {
         let region_viewport = self.region_viewport(plan, cam_override);
         let (mut uniforms, mut viewport, coverage_projection) = frame_projection(plan, cam_override, region_viewport, cam_override.map_or(plan.width_px, |c| c.width_px), cam_override.map_or(plan.height_px, |c| c.height_px));
         // Size the coverage raster from the picture viewport before adding the guard.
-        let mask_px_scale = (f64::from(uniforms[0].abs()) * f64::from(viewport[2]))
-            .max(f64::from(uniforms[5].abs()) * f64::from(viewport[3])) * 0.5;
+        let mask_px_scale = mask_pixel_scale(&uniforms, viewport);
         let guarded = layer.is_none() && self.uses_lavapipe()
             && lavapipe_clip_guard(plan, &mut uniforms, &mut viewport, self.gpu.device.limits().max_texture_dimension_2d);
         let packet_plan = if guarded {
@@ -19937,6 +19943,36 @@ mod deferred_mask_tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a GPU or software Vulkan"]
+    fn projected_mask_fits_after_physical_planning() -> Result<()> {
+        use crate::effects::mask::coverage_layout;
+        use moda_scene::value::json;
+        let gpu = crate::GpuContext::new(crate::BackendChoice::Auto)?;
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        // At a 1920-wide viewport, the rounded clip matrix promotes coverage
+        // to 2x. This mask fits the device at 1x but needs cropping at 2x.
+        let scene = Scene::load(&json!({
+            "nodes":[{"id":"g","type":"group","children":["m","c"],"clipMaskNodeId":"m"},
+                {"id":"m","type":"ellipse","width":max * 3 / 4,"height":64,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#ffffff"}}]},
+                {"id":"c","type":"rectangle","width":1920,"height":64,
+                 "fills":[{"id":"f","paint":{"type":"solid","color":"#ff0000"}}]}],
+            "pages":[{"id":"p","width":1920,"height":1080,"nodeIds":["g"]}]
+        }))?;
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &RenderOptions::default())?;
+        warnings.ensure_drawn()?;
+        let engine = Engine::new(gpu)?;
+        let physical = engine.physical_plan(&plan, None)?;
+        let plan = physical.as_ref().unwrap_or(&plan);
+        let (words, viewport, projection) = frame_projection(plan, None, None, plan.width_px, plan.height_px);
+        let (_, grids) = coverage_layout(&plan.masks, mask_pixel_scale(&words, viewport),
+            words[16..20].try_into().unwrap(), projection, max)?;
+        assert!(!grids.is_empty());
+        assert!(grids.iter().all(|grid| grid.tex[0] <= max));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a multiview GPU"]
     fn mandatory_mask_targets_take_priority_over_layered_coverage() -> Result<()> {
         use moda_scene::value::json;
@@ -19969,8 +20005,7 @@ mod deferred_mask_tests {
                 // Leave exactly enough for the scalar schedule at this device's native prices.
                 use crate::effects::mask::{coverage_layout, device_coverage_budget, CoverageRequest};
                 let (words, viewport, projection) = frame_projection(&plan, None, None, plan.width_px, plan.height_px);
-                let scale = (f64::from(words[0].abs()) * f64::from(viewport[2]))
-                    .max(f64::from(words[5].abs()) * f64::from(viewport[3])) * 0.5;
+                let scale = mask_pixel_scale(&words, viewport);
                 let (_, placements) = coverage_layout(&plan.masks, scale, words[16..20].try_into().unwrap(), projection,
                     gpu.device.limits().max_texture_dimension_2d)?;
                 let requests: Vec<_> = placements.into_iter().zip(plan.masks.iter())

@@ -813,8 +813,14 @@ impl PathFeedback {
     fn queue_empty(&self, offset: u64, encoder: &mut wgpu::CommandEncoder,
                    r: &crate::Renderer, segments: &mut crate::command_finish::Segments) -> Result<bool> {
         let readback = self.readback.lock().unwrap();
-        encoder.copy_buffer_to_buffer(self.state(), offset, &readback, 0, 4);
-        let (submission, _) = segments.interop(r, encoder, "check next path queue");
+        Self::counter_empty(self.state(), offset, &readback, encoder, r, segments)
+    }
+
+    fn counter_empty(state: &wgpu::Buffer, offset: u64, readback: &wgpu::Buffer,
+                     encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
+                     segments: &mut crate::command_finish::Segments) -> Result<bool> {
+        encoder.copy_buffer_to_buffer(state, offset, readback, 0, 4);
+        let (submission, _) = segments.interop(r, encoder, "check next ray queue");
         let (tx, rx) = std::sync::mpsc::channel();
         readback.map_async(wgpu::MapMode::Read, ..8, move |status| { let _ = tx.send(status); });
         r.wait(submission)?;
@@ -932,13 +938,13 @@ pub(crate) struct SecondaryWavefront {
     pub(crate) eval_hits: wgpu::BindGroup,
     pub(crate) eval_units: Vec<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) shade: crate::pipelines::Drawn<wgpu::ComputePipeline>,
+    pub(crate) fields: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) continue_trace: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
     pub(crate) resolve: wgpu::ComputePipeline,
     pub(crate) prefix_bind: wgpu::BindGroup,
     pub(crate) wf_bind: wgpu::BindGroup,
     pub(crate) args: wgpu::Buffer,
     pub(crate) config_stride: u32,
-    pub(crate) max_continue_rounds: u32,
 }
 
 #[derive(Clone)]
@@ -1060,7 +1066,53 @@ impl Dispatch {
         self.groups.into_iter().product()
     }
 
+    pub(crate) fn needs_drain(&self) -> bool {
+        self.wavefront.as_ref().is_some_and(|wf| wf.continue_trace.is_some())
+    }
+
+    pub(crate) fn encode_raster_work(&self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder,
+        segments: &mut crate::command_finish::Segments, specialized: bool, label: &str,
+        writes: Option<wgpu::ComputePassTimestampWrites<'_>>) -> Result<()> {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label), timestamp_writes: writes,
+        });
+        if !self.needs_drain() {
+            self.encode_raster(&mut pass, specialized);
+            return Ok(());
+        }
+        let wf = self.wavefront.as_ref().unwrap();
+        let readback = PathFeedback::timing_readback(&r.device, 8);
+        let mut remaining = vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS;
+        let mut batch = 8u32;
+        let mut first = true;
+        loop {
+            let rounds = batch.min(remaining);
+            self.encode_secondary_batch(&mut pass, specialized, first, rounds);
+            drop(pass);
+            // prepare_continue publishes the exact next count in args[7].
+            // The tile, list heads and pending ray state stay live across submissions.
+            let empty = PathFeedback::counter_empty(&wf.args, 28, &readback, encoder, r, segments)?;
+            pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label), timestamp_writes: None,
+            });
+            if empty { break; }
+            remaining -= rounds;
+            anyhow::ensure!(remaining != 0, "reflection queue remained live beyond the crossing allowance");
+            batch = (batch * 2).min(256);
+            first = false;
+        }
+        self.resolve_secondary(&mut pass, wf);
+        Ok(())
+    }
+
     pub(crate) fn encode_raster(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
+        assert!(!self.needs_drain(), "reflection continuation requires a submission boundary");
+        self.encode_secondary_batch(pass, specialized, true, 0);
+        if let Some(wf) = &self.wavefront { self.resolve_secondary(pass, wf); }
+    }
+
+    fn encode_secondary_batch(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool,
+                              first: bool, rounds: u32) {
         let [x, y, z] = self.groups;
         let Some(wf) = &self.wavefront else {
             self.bind_compute(pass, specialized);
@@ -1068,6 +1120,15 @@ impl Dispatch {
             return;
         };
         let run_eval_and_shade = |pass: &mut wgpu::ComputePass<'_>| {
+            if let Some(fields) = &wf.fields {
+                pass.set_pipeline(&wf.prefix);
+                pass.set_bind_group(0, &wf.prefix_bind, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(fields.current(specialized));
+                self.bind_groups(pass);
+                pass.set_bind_group(4, &wf.wf_bind, &[0]);
+                pass.dispatch_workgroups_indirect(&wf.args, 32 + 16 * (wf.eval_units.len() as u64 + 1));
+            }
             pass.set_pipeline(&wf.prefix);
             pass.set_bind_group(0, &wf.prefix_bind, &[]);
             pass.dispatch_workgroups(1, 1, 1);
@@ -1092,33 +1153,33 @@ impl Dispatch {
             pass.dispatch_workgroups_indirect(&wf.args, 0);
         };
 
-        pass.set_pipeline(&wf.reset);
-        pass.set_bind_group(0, &wf.prefix_bind, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-
-        self.bind_compute(pass, specialized);
-        pass.set_bind_group(4, &wf.wf_bind, &[0]);
-        pass.dispatch_workgroups(x, y, z);
-
-        run_eval_and_shade(pass);
-
-        if wf.max_continue_rounds > 0
-            && let (Some(prep), Some(cont)) = (&wf.prepare_continue, &wf.continue_trace)
-        {
-            for _ in 0..wf.max_continue_rounds {
-                pass.set_pipeline(prep);
-                pass.set_bind_group(0, &wf.prefix_bind, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-
-                pass.set_pipeline(cont.current(specialized));
-                self.bind_groups(pass);
-                pass.set_bind_group(4, &wf.wf_bind, &[0]);
-                pass.dispatch_workgroups_indirect(&wf.args, 16);
-
-                run_eval_and_shade(pass);
-            }
+        let prepare = |pass: &mut wgpu::ComputePass<'_>| {
+            pass.set_pipeline(wf.prepare_continue.as_ref().unwrap());
+            pass.set_bind_group(0, &wf.prefix_bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        };
+        if first {
+            pass.set_pipeline(&wf.reset);
+            pass.set_bind_group(0, &wf.prefix_bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+            self.bind_compute(pass, specialized);
+            pass.set_bind_group(4, &wf.wf_bind, &[0]);
+            pass.dispatch_workgroups(x, y, z);
+            run_eval_and_shade(pass);
+            if rounds != 0 { prepare(pass); }
         }
+        for _ in 0..rounds {
+            pass.set_pipeline(wf.continue_trace.as_ref().unwrap().current(specialized));
+            self.bind_groups(pass);
+            pass.set_bind_group(4, &wf.wf_bind, &[0]);
+            pass.dispatch_workgroups_indirect(&wf.args, 16);
+            run_eval_and_shade(pass);
+            prepare(pass);
+        }
+    }
 
+    fn resolve_secondary(&self, pass: &mut wgpu::ComputePass<'_>, wf: &SecondaryWavefront) {
+        let [x, y, z] = self.groups;
         pass.set_pipeline(&wf.resolve);
         let (res_bind, res_off) = self.resolve_bind.as_ref().expect("wavefront resolve bind group");
         pass.set_bind_group(0, res_bind, &[*res_off]);
@@ -1959,6 +2020,7 @@ pub(crate) enum PublicationDiagnostic {
     ProbeStatus,
     Environment,
     Placement,
+    TriangleRange(crate::triangle_range::Names),
     Timestamps { first: usize, group_ends: Vec<bool> },
     Exposure(u64),
     ComputedGeometry,

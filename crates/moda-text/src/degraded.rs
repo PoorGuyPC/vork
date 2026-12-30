@@ -26,6 +26,7 @@
 //! resolve to the same faces as the vector lane.
 
 use std::collections::HashMap;
+use crate::lru::ByteLruCache;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -178,12 +179,14 @@ pub struct DegradedEngine {
 struct EngineInner {
     font_system: FontSystem,
     swash: SwashCache,
+    // Swash's own image map retains every raster size and subpixel position.
+    glyphs: ByteLruCache<cosmic_text::CacheKey, Option<std::sync::Arc<cosmic_text::SwashImage>>>,
     /// (font-string key, text) → width at font-size 1 (advances are linear
     /// in font size on the unhinted path).
-    width_cache: HashMap<(String, String), f64>,
+    width_cache: ByteLruCache<(String, String), f64>,
     /// font-string key → (ascent, descent) at font-size 1.
     /// The font box per em, `None` when the font had none (the 0.82 / 0.18 fallback).
-    metrics_cache: HashMap<String, Option<(f64, f64)>>,
+    metrics_cache: ByteLruCache<String, Option<(f64, f64)>>,
     /// Lowercased catalog family → the face's actual name-table family, for
     /// catalog TTFs whose internal name differs from the catalog family
     /// (opsz-bracketed releases: the "Inter" catalog entries ship
@@ -836,8 +839,9 @@ impl DegradedEngine {
             inner: Mutex::new(EngineInner {
                 font_system,
                 swash: SwashCache::new(),
-                width_cache: HashMap::new(),
-                metrics_cache: HashMap::new(),
+                glyphs: ByteLruCache::new(16 << 20, 4096),
+                width_cache: ByteLruCache::new(1 << 20, 2048),
+                metrics_cache: ByteLruCache::new(128 << 10, 512),
                 family_aliases,
                 recording: None,
             }),
@@ -894,7 +898,7 @@ impl DegradedEngine {
 
     /// Heap bytes of the catalog TTFs this engine holds — what a cache that keeps
     /// engines must add to its budget. Excludes the shared system-font db and the
-    /// swash/metrics caches, which grow with use; the entry-count cap bounds those.
+    /// measurement and glyph caches, which have their own byte and entry limits.
     pub fn catalog_bytes(&self) -> u64 {
         self.catalog_bytes
     }
@@ -1068,7 +1072,8 @@ impl DegradedEngine {
         raster_scale: RasterScale,
         working: Option<moda_shaders::working_color::Conversion>,
     ) -> Result<Option<DegradedRaster>, String> {
-        let mut paragraphs = self.font_paragraphs(&spec.html)?;
+        let mut colours = HashMap::new();
+        let mut paragraphs = self.shaping_paragraphs(&spec.html, &mut colours)?;
         self.validate_paragraphs(&paragraphs)?;
         apply_fill_override(&mut paragraphs, spec.fill_override.as_deref());
         let geometry = self.raster_geometry(spec, &paragraphs);
@@ -1096,6 +1101,9 @@ impl DegradedEngine {
         let margin_px = ((max_font_size(&paragraphs) * scale).ceil().max(0.0) as u32)
             .min(8192u32.saturating_sub(canvas_h) / 2);
         let mut canvas = Canvas::in_color(canvas_w, canvas_h + 2 * margin_px, working);
+        if spec.fill_override.as_deref().and_then(css_color_to_normalized_rgba).is_none() {
+            canvas.colours = colours;
+        }
         canvas.paint = spec.program.clone().map(paint::Capture::new);
         let mut inner = self.inner.lock().expect("degraded engine poisoned");
         if let Some(recording) = inner.recording.as_mut() {
@@ -1664,14 +1672,21 @@ impl DegradedEngine {
             for text in run.text.split(|ch| css_tabs && ch == '\t').filter(|text| !text.is_empty()) {
                 let list = attrs_list_for(&inner.font_system, text, &attrs);
                 let shape = ShapeLine::new(&mut inner.font_system, text, &list, Shaping::Advanced, 8);
+                let mut uncovered = Vec::new();
                 for glyph in shape.spans.iter().flat_map(|s| &s.words).flat_map(|w| &w.glyphs) {
                     let outside_face = self.authored_fonts.is_some() && matched_face(inner.font_system.db(), &attrs)
                         .is_some_and(|face| face.id != glyph.font_id);
                     if glyph.glyph_id == 0 || outside_face {
-                        for ch in text[glyph.start..glyph.end].chars() {
-                            if !missing.contains(ch) {
-                                missing.push(ch);
-                            }
+                        uncovered.push((glyph.start, glyph.end));
+                    }
+                }
+                // A mixed-direction run may enumerate glyphs in visual order.
+                // Report missing characters in their original logical order.
+                uncovered.sort_unstable();
+                for (start, end) in uncovered {
+                    for ch in text[start..end].chars() {
+                        if !missing.contains(ch) {
+                            missing.push(ch);
                         }
                     }
                 }
@@ -1686,6 +1701,10 @@ impl DegradedEngine {
     /// A style boundary inside a colour glyph belongs after that glyph. Keep its base's style
     /// and each character's original source index on the complex-script layout and raster lane.
     fn font_paragraphs(&self, html: &str) -> Result<Vec<Paragraph>, String> {
+        self.shaping_paragraphs(html, &mut HashMap::new())
+    }
+
+    fn shaping_paragraphs(&self, html: &str, colours: &mut HashMap<usize, [f64; 4]>) -> Result<Vec<Paragraph>, String> {
         let mut paragraphs = parse_rich_text_to_paragraphs(html);
         for paragraph in paragraphs.iter_mut().filter(|_| self.emoji_fonts.is_some()) {
             let text: String = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
@@ -1720,6 +1739,42 @@ impl DegradedEngine {
                 }
             }
             paragraph.runs = resolved;
+        }
+        // Shape across paint boundaries before fallback selection and wrapping.
+        // Source indices survive both wrapping and bidi reordering. A ligature
+        // takes the paint of its first logical source character.
+        for paragraph in &mut paragraphs {
+            if paragraph.runs.len() < 2 { continue; }
+            let mut previous_text = false;
+            for mut run in std::mem::take(&mut paragraph.runs) {
+                // Even a missing emoji face leaves a separate cluster with
+                // the base character's style. Keep both of its boundaries.
+                let text = run.style.emoji.is_none() && (self.emoji_fonts.is_none()
+                    || !crate::emoji::split_text_into_segments(&run.text).into_iter()
+                        .any(|segment| matches!(segment, crate::emoji::Segment::Emoji(_))));
+                if let Some(last) = paragraph.runs.last_mut().filter(|last| {
+                    previous_text && text
+                        && last.style.text_decoration.as_deref().is_none_or(|d| d == "none")
+                }) {
+                    let colour = std::mem::replace(&mut run.style.color, last.style.color.clone());
+                    let paint = std::mem::replace(&mut run.style.paint, last.style.paint);
+                    if last.style == run.style {
+                        if colour != last.style.color {
+                            let rgba = css_color_to_normalized_rgba(&colour).unwrap_or([0., 0., 0., 1.]);
+                            for cp in run.style.source.values().into_iter().flatten() {
+                                colours.insert(cp, rgba);
+                            }
+                        }
+                        last.text.push_str(&run.text);
+                        last.style.source.append(&run.style.source);
+                        continue;
+                    }
+                    run.style.color = colour;
+                    run.style.paint = paint;
+                }
+                previous_text = text;
+                paragraph.runs.push(run);
+            }
         }
         if let Some(fonts) = &self.authored_fonts {
             for paragraph in &mut paragraphs {
@@ -2366,14 +2421,15 @@ impl EngineInner {
     fn width_em(&mut self, text: &str, style: &InlineStyle) -> f64 {
         let key = (font_string_key(style), text.to_string());
         if let Some(w) = self.width_cache.get(&key) {
-            return *w;
+            return w;
         }
         let attrs = attrs_for_style(style, &self.family_aliases);
         let list = attrs_list_for(&self.font_system, text, &attrs);
         let shape = ShapeLine::new(&mut self.font_system, text, &list, Shaping::Advanced, 8);
         let lines = shape.layout(1.0, None, CosmicWrap::None, None, None, Hinting::Disabled);
         let w = lines.iter().map(|l| l.w as f64).fold(0.0, f64::max);
-        self.width_cache.insert(key, w);
+        let bytes = key.0.capacity() + key.1.capacity() + size_of_val(&key) + size_of_val(&w);
+        self.width_cache.insert_if_fits(key, w, bytes as u64);
         w
     }
 
@@ -2408,7 +2464,7 @@ impl EngineInner {
     fn canvas_font_box_em(&mut self, style: &InlineStyle) -> Option<(f64, f64)> {
         let key = font_string_key(style);
         if let Some(v) = self.metrics_cache.get(&key) {
-            *v
+            v
         } else {
             let attrs = attrs_for_style(style, &self.family_aliases);
             let list = AttrsList::new(&settle_weight(self.font_system.db(), attrs));
@@ -2424,7 +2480,8 @@ impl EngineInner {
                 .first()
                 .map(|l| (l.max_ascent as f64, l.max_descent as f64))
                 .filter(|(a, d)| *a > 0.0 || *d > 0.0);
-            self.metrics_cache.insert(key, v);
+            let bytes = key.capacity() + size_of_val(&key) + size_of_val(&v);
+            self.metrics_cache.insert_if_fits(key, v, bytes as u64);
             v
         }
     }
@@ -2543,6 +2600,7 @@ fn draw_shaped_run(
     let EngineInner {
         font_system,
         swash,
+        glyphs,
         family_aliases,
         recording,
         ..
@@ -2558,7 +2616,7 @@ fn draw_shaped_run(
         None,
         Hinting::Disabled,
     );
-    let source_bytes = canvas.paint.is_some().then(|| text.char_indices().map(|(byte,_)| byte).collect::<Vec<_>>());
+    let source_bytes = (canvas.paint.is_some() || !canvas.colours.is_empty()).then(|| text.char_indices().map(|(byte,_)| byte).collect::<Vec<_>>());
     for ll in &lines {
         for glyph in &ll.glyphs {
             if let Some(recording) = recording.as_mut() {
@@ -2576,15 +2634,28 @@ fn draw_shaped_run(
                 style.source.get(first_cp + bytes.partition_point(|&byte| byte < glyph.start))
             });
             let (cache_key, px, py) = glyph_raster_key(glyph, (x * scale) as f32, (baseline_y * scale) as f32, scale as f32);
-            let Some(img) = swash.get_image(font_system, cache_key).clone() else {
+            let image = glyphs.get(&cache_key).unwrap_or_else(|| {
+                let image = swash.get_image_uncached(font_system, cache_key).map(std::sync::Arc::new);
+                let bytes = size_of_val(&cache_key) + image.as_ref().map_or(0, |img| {
+                    size_of_val(img.as_ref()) + img.data.capacity()
+                });
+                glyphs.insert_if_fits(cache_key, image.clone(), bytes as u64);
+                image
+            });
+            let Some(img) = image else {
                 continue;
             };
             let gx = px + img.placement.left;
             let gy = py - img.placement.top;
             let gw = img.placement.width as i64;
             let gh = img.placement.height as i64;
+            let source_colour = cp.and_then(|index| canvas.colours.get(&index).copied());
+            let mut color = source_colour.unwrap_or(color);
             if canvas.paint.is_some() {
-                canvas.select_paint(cp, matches!(img.content, SwashContent::Color), alpha_from_color(&style.color) as f32);
+                let alpha = source_colour
+                    .map_or_else(|| alpha_from_color(&style.color), |rgba| rgba[3]);
+                canvas.select_paint(cp, matches!(img.content, SwashContent::Color), alpha as f32);
+                color[3] = 1.;
             }
             match img.content {
                 SwashContent::Mask => {
@@ -2873,6 +2944,7 @@ struct Canvas {
     data: Vec<u8>,
     working: Option<(moda_shaders::working_color::Conversion, Vec<[f32; 4]>)>,
     paint: Option<paint::Capture>,
+    colours: HashMap<usize, [f64; 4]>,
 }
 
 /// Source-over into the native straight RGBA8 raster. Keep coverage and fill
@@ -2907,6 +2979,7 @@ impl Canvas {
             w,
             h,
             paint: None,
+            colours: HashMap::new(),
             data: if working.is_some() { Vec::new() } else { vec![0; w as usize * h as usize * 4] },
         }
     }
@@ -3688,6 +3761,47 @@ mod tests {
              resolves to a generic sans instead of the typeface it had before"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn caption_engine() -> DegradedEngine {
+        DegradedEngine::from_font_data(vec![include_bytes!("../../vork-std/tests/fonts/NotoSansArabic-Regular.ttf").to_vec()])
+    }
+
+    #[test]
+    fn caption_session_bounds_measurements_and_reproduces_evicted_layout() {
+        let engine = caption_engine();
+        let mut inner = engine.inner.lock().unwrap();
+        let mut style = default_style();
+        style.font_family = "Noto Sans Arabic".into();
+        let width = inner.width_em("بب 0", &style);
+        let metrics = inner.canvas_font_box_em(&style);
+        for i in 0..10_000 {
+            inner.width_em(&format!("بب {i}"), &style);
+            let variant = InlineStyle { font_weight: format!("{i}"), ..style.clone() };
+            inner.canvas_font_box_em(&variant);
+        }
+        let sizes = (inner.width_cache.len(), inner.metrics_cache.len());
+        assert!(sizes.0 <= 2048 && sizes.1 <= 512, "{sizes:?}");
+        assert!(inner.width_cache.get(&(font_string_key(&style), "بب 0".into())).is_none());
+        assert!(inner.metrics_cache.get(&font_string_key(&style)).is_none());
+        assert_eq!(width, inner.width_em("بب 0", &style));
+        assert_eq!(metrics, inner.canvas_font_box_em(&style));
+    }
+
+    #[test]
+    fn caption_colour_preserves_joined_ink() {
+        let engine = caption_engine();
+        let draw = |body: &str| engine.render_node(&spec(
+            &format!("<p style='font-family:Noto Sans Arabic;font-size:48px'>{body}</p>"), 300., 100.
+        )).unwrap();
+        let reference = draw("ببب");
+        // Force every image to bypass the cache on the second draw.
+        engine.inner.lock().unwrap().glyphs = ByteLruCache::new(1, 1);
+        let split = draw("ب<span style='color:#ff0000'>ب</span>ب");
+        assert!(engine.inner.lock().unwrap().glyphs.is_empty());
+        assert!(split.rgba.chunks_exact(4).any(|p| p[0] > 100 && p[3] > 100));
+        assert!(split.rgba.chunks_exact(4).any(|p| p[0] == 0 && p[3] > 100));
+        assert!(reference.rgba.iter().skip(3).step_by(4).eq(split.rgba.iter().skip(3).step_by(4)));
     }
 
     fn spec(html: &str, w: f64, h: f64) -> TextNodeSpec {

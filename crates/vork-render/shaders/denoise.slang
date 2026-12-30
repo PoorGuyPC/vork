@@ -1,6 +1,6 @@
-// Shared OIDN workspace: three tightly packed RGB float planes.
+// Shared OIDN workspace: one RGB float plane plus two optional guide planes.
 import vork_constants;
-struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spectral; uint channel; float input_scale; uint grid; uint halo; };
+struct Params { uint count; uint samples; uint guide_alpha; uint width; uint spectral; uint channel; float input_scale; uint use_guides; uint2 origin; uint2 extent; };
 [[vk::binding(0,0)]] ConstantBuffer<Params> params : register(b0);
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> accumulation : register(u1);
 [[vk::binding(2,0)]] StructuredBuffer<float4> guides : register(t2);
@@ -27,7 +27,8 @@ void pack(uint3 id : SV_DispatchThreadID) {
     uint i=id.y*params.width+id.x; if(i>=params.count) return;
     // Unpack consumes filtered RGB exactly where the surface guide is positive.
     // Four maxima encode an exclusive bounding box; zero is the empty sentinel.
-    if ((id.x % DENOISE_GROUP) == 0u && params.channel == 0u) {
+    if (params.extent.x == 0u) {
+        if (id.x % DENOISE_GROUP != 0u) return;
         uint end = min(id.x + DENOISE_GROUP, params.width);
         for (uint x = id.x; x < end; ++x) {
             if (guides[2*(id.y*params.width+x)].a > 0.) {
@@ -38,23 +39,27 @@ void pack(uint3 id : SV_DispatchThreadID) {
                 break;
             }
         }
+        return;
     }
+    uint2 pos = id.xy - params.origin;
+    if (any(pos >= params.extent)) return;
+    uint j = pos.y * params.extent.x + pos.x;
+    uint pixels = params.extent.x * params.extent.y;
     float4 p=accumulation[i]/float(params.samples);
     // The denoiser takes associated colour, as Cycles gives OIDN: radiance with
     // no coverage is denoised like any other, and coverage is not filtered.
     float3 color=p.rgb;
+    if(params.spectral!=0u) color=float3(spectral_color(color,false)[params.channel]);
+    shared.Store3(j*12,asuint(color*params.input_scale));
+    if(params.use_guides==0u) return;
     float coverage=params.guide_alpha!=0 ? guides[2*i].a : float(params.samples);
     float3 albedo=coverage>0. ? guides[2*i].rgb/coverage : float3(0.);
-    if(params.spectral!=0u) {
-        color=float3(spectral_color(color,false)[params.channel]);
-        albedo=float3(spectral_color(albedo,false)[params.channel]);
-    }
-    shared.Store3(i*12,asuint(color*params.input_scale));
-    shared.Store3((params.count+i)*12,asuint(albedo));
+    if(params.spectral!=0u) albedo=float3(spectral_color(albedo,false)[params.channel]);
+    shared.Store3((pixels+j)*12,asuint(albedo));
     // Accumulate unit normals, then retain the anti-aliased average length.
     if(params.channel==0u) {
         float3 n=coverage>0. ? guides[2*i+1].rgb/coverage : float3(0.);
-        shared.Store3((2*params.count+i)*12,asuint(n));
+        shared.Store3((2*pixels+j)*12,asuint(n));
     }
 }
 
@@ -64,7 +69,12 @@ void unpack(uint3 id : SV_DispatchThreadID) {
     if(id.x>=params.width) return;
     uint i=id.y*params.width+id.x; if(i>=params.count) return;
     float4 p=accumulation[i]/float(params.samples);
-    float3 filtered=asfloat(shared.Load3(i*12));
+    uint2 pos = id.xy - params.origin;
+    if (any(pos >= params.extent)) {
+        output[i] = p;
+        return;
+    }
+    float3 filtered=asfloat(shared.Load3((pos.y * params.extent.x + pos.x)*12));
     if(params.spectral!=0u) {
         output[i][params.channel]=(filtered.r+filtered.g+filtered.b)/(3.*params.input_scale);
         if(params.channel<2u) return;
@@ -80,18 +90,7 @@ groupshared float light[DENOISE_GROUP];
 [shader("compute")]
 [numthreads(DENOISE_GROUP,1,1)]
 void meter(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
-    if (bounds[2] == 0u) return;
-    uint2 size = uint2(params.width, params.count / params.width);
-    // Anchor pooling at the full-image origin and round moving silhouettes
-    // outward so they can reuse committed filters.
-    uint2 lo = size - uint2(bounds[0],bounds[1]);
-    lo = (max(lo,params.halo) - params.halo) / params.grid * params.grid;
-    uint2 hi = uint2(bounds[2],bounds[3]) + params.halo;
-    hi = min(size, (hi + params.grid - 1u) / params.grid * params.grid);
-    if (cell.x == 0 && cell.y == 0 && lane == 0) {
-        bounds[4]=lo.x; bounds[5]=lo.y; bounds[6]=hi.x; bounds[7]=hi.y;
-    }
-    uint2 extent = hi - lo;
+    uint2 extent = params.extent;
     uint2 cells = (extent + 15u) / 16u;
     if (any(cell.xy >= cells)) return;
     uint2 begin = cell.xy * extent / cells;
@@ -104,8 +103,8 @@ void meter(uint3 cell : SV_GroupID, uint lane : SV_GroupIndex) {
     for (uint roundIndex=0; roundIndex<rounds; ++roundIndex) {
         uint j = roundIndex * DENOISE_GROUP + lane;
         if (j >= area) break;
-        uint2 p = lo + begin + uint2(j % span.x, j / span.x);
-        float3 rgb = asfloat(shared.Load3((p.y * params.width + p.x)*12));
+        uint2 p = begin + uint2(j % span.x, j / span.x);
+        float3 rgb = asfloat(shared.Load3((p.y * extent.x + p.x)*12));
         sum += dot(max(rgb,0.),float3(.212671,.715160,.072169));
     }
     light[lane] = sum;
